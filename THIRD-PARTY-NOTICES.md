@@ -5,6 +5,10 @@ Bloodmac adapts floppy encoding and drive protocol logic from
 thomas@thomasw.dev). See LICENSE for the permission and warranty terms.
 Snow's bus model and ROM symbols also informed the implementation.
 
+The 400K ASG pulse table and spindle behavior reference
+[Retrocore](https://github.com/JeremyKuhne/Retrocore) (MIT,
+Copyright (c) 2025 Jeremy W Kuhne). See LICENSE for the MIT terms.
+
 [Blood](https://github.com/anomalyco/blood/tree/v0.0.25) and its UI packages
 are fetched separately (MIT, Copyright (c) 2026 Anomaly). The source archive
 includes dependency metadata only.

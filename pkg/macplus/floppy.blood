@@ -1,6 +1,6 @@
 namespace macplus
 
-// Macintosh 800K GCR, checked against Snow's floppy/src/macformat.rs (MIT).
+// Macintosh 400K/800K GCR, checked against Snow's floppy/src/macformat.rs (MIT).
 // Store decoded sync bytes and encoded disk bytes in rotational order.
 // Each sector occupies 765 byte times, including both gaps.
 priv fn group(mut out: Vec<u8>, table: [u8], a: u64, b: u64, c: u64, short: bool) {
@@ -11,13 +11,13 @@ priv fn group(mut out: Vec<u8>, table: [u8], a: u64, b: u64, c: u64, short: bool
     if !short { out.push(table[c & 63]) }
 }
 
-priv fn sector(mut out: Vec<u8>, table: [u8], data: [u8], track: u64, side: u64, id: u64) {
+priv fn sector(mut out: Vec<u8>, table: [u8], data: [u8], track: u64, side: u64, id: u64, format: u64) {
     let high = (side << 5) | (track >> 6)
     let low = track & 63
     for _ in 0..36 { out.push(255) }
     out.push(0xd5); out.push(0xaa); out.push(0x96)
     out.push(table[low]); out.push(table[id]); out.push(table[high])
-    out.push(table[34]); out.push(table[low ^ id ^ high ^ 34])
+    out.push(table[format]); out.push(table[low ^ id ^ high ^ format])
     out.push(0xde); out.push(0xaa)
     for _ in 0..8 { out.push(255) }
     out.push(0xd5); out.push(0xaa); out.push(0xad); out.push(table[id])
@@ -45,7 +45,9 @@ priv fn sector(mut out: Vec<u8>, table: [u8], data: [u8], track: u64, side: u64,
 }
 
 pub fn encode_disk(data: [u8]) -> Vec<u8> {
-    assert data.len() == 819200
+    assert data.len() == 409600 || data.len() == 819200
+    let sides: u64 = data.len() / 409600
+    let format: u64 = if sides == 1 { 2 } else { 34 }
     let table: Vec<u8> = [
         0x96,0x97,0x9a,0x9b,0x9d,0x9e,0x9f,0xa6,0xa7,0xab,0xac,0xad,0xae,0xaf,0xb2,0xb3,
         0xb4,0xb5,0xb6,0xb7,0xb9,0xba,0xbb,0xbc,0xbd,0xbe,0xbf,0xcb,0xcd,0xce,0xcf,0xd3,
@@ -56,21 +58,32 @@ pub fn encode_disk(data: [u8]) -> Vec<u8> {
     let base: u64 = 0
     for track in 0..80 {
         let count = 12 - track / 16
-        for side in 0..2 {
+        for side in 0..sides {
             for slot in 0..count {
                 let id = slot / 2 + (slot & 1) * ((count + 1) / 2)
                 let offset = (base + id) * 512
-                sector(mut out, table, data[offset..offset + 512], track, side, id)
+                sector(mut out, table, data[offset..offset + 512], track, side, id, format)
             }
             base += count
         }
     }
-    assert out.len() == 1600 * 765
+    assert out.len() == sides * 800 * 765
     out
 }
 
 pub struct Drive {
     media: Vec<u8>,
+    sides: u64 = 2,
+    pwm_spindle: bool = false,
+    superdrive: bool = false,
+    high_density: bool = false,
+    mfm: bool = false,
+    pwm_sum: u64 = 0,
+    pwm_count: u64 = 0,
+    rpm: u64 = 394,
+    filtered_rpm: u64 = 100864,
+    tach_phase: u64 = 0,
+    tach_at: u64 = 0,
     track: u64 = 0,
     down: bool = false,
     motor: bool = false,
@@ -82,7 +95,61 @@ pub struct Drive {
     reads: u64 = 0,
 }
 
+pub fn mount_disk(mut d: Drive, data: [u8]) {
+    d.high_density = data.len() == 1474560
+    if !d.high_density {
+        d.media = encode_disk(data)
+        return
+    }
+    assert d.superdrive
+    d.media = Vec.with_capacity<u8>(4000000)
+    for cylinder in 0..80 {
+        for side in 0..2 {
+            let offset = (cylinder * 2 + side) * 9216
+            let track = encode_mfm_track(data[offset..offset + 9216], cylinder, side)
+            for byte in track.view_of() { d.media.push(byte) }
+        }
+    }
+}
+
+priv fn tach_advance(mut d: Drive, now: u64) {
+    if d.motor && now >= d.tach_at { d.tach_phase += (now - d.tach_at) * d.rpm }
+    d.tach_at = now
+}
+
+// Low steps of /PWM for each ASG register value. Start with the six-bit
+// sound byte and clock the PAL's LFSR ((v << 1) | (v ^ (v >> 5)) & 1)
+// until state 30, counting the load as one of the 44 steps per scanline.
+// See Retrocore's MIT-licensed MacDiskSpeed.cs for the PAL reference.
+priv const PWM_LOW_STEPS: [u8; 64] = [
+    0, 0, 0, 1, 0, 39, 0, 2,
+    0, 31, 0, 40, 0, 18, 34, 3,
+    0, 0, 29, 32, 0, 11, 13, 41,
+    0, 15, 26, 19, 35, 22, 43, 4,
+    0, 0, 38, 0, 30, 0, 17, 33,
+    0, 28, 10, 12, 14, 25, 21, 42,
+    0, 37, 0, 16, 27, 9, 24, 20,
+    36, 0, 8, 23, 0, 7, 6, 5,
+]
+
+pub fn drive_pwm(mut d: Drive, pulse: u64, now: u64) {
+    if !d.pwm_spindle { return }
+    tach_advance(mut d, now)
+    d.pwm_sum += PWM_LOW_STEPS[pulse & 63].to_u64()
+    d.pwm_count += 1
+    if d.pwm_count == 100 {
+        // Midpoints of the Sony 400K drive spec: 342.5 RPM at 9.4% duty,
+        // 702.5 RPM at 91%. Keep fractional RPM through motor settling.
+        let target = 77063 + d.pwm_sum * 360000 * 256 / (44 * 100 * 816)
+        d.filtered_rpm = (9 * d.filtered_rpm + target) / 10
+        d.rpm = d.filtered_rpm / 256
+        d.pwm_sum = 0
+        d.pwm_count = 0
+    }
+}
+
 pub fn strobe(mut d: Drive, reg: u64, now: u64) {
+    if d.pwm_spindle { tach_advance(mut d, now) }
     match reg {
         0 => { d.down = false },
         8 => { d.down = true },
@@ -91,6 +158,7 @@ pub fn strobe(mut d: Drive, reg: u64, now: u64) {
             if !d.down && d.track < 79 { d.track += 1 }
             d.stepped = now + 7834
         },
+        3 => { if d.superdrive { d.mfm = true } },
         4 => {
             if !d.motor {
                 d.motor = true
@@ -100,6 +168,7 @@ pub fn strobe(mut d: Drive, reg: u64, now: u64) {
             }
         },
         9 => { d.switched = false },
+        11 => { d.mfm = false },
         12 => { d.motor = false },
         14 => {
             if !d.media.is_empty() { d.switched = true }
@@ -118,22 +187,45 @@ pub fn sense(d: Drive, reg: u64, now: u64) -> bool {
         4 => !d.motor || d.media.is_empty(),
         5 => d.track != 0,
         6 => d.switched,
-        7 => d.motor && (((now - d.start) * 120 / (128 * 765 * (12 - d.track / 16))) & 1) != 0,
-        12 => true,
+        7 => d.motor && (if d.pwm_spindle {
+            ((d.tach_phase + (now - d.tach_at) * d.rpm) * 2 / 7833600) & 1
+        } else {
+            ((now - d.start) * 120 / (128 * 765 * (12 - d.track / 16))) & 1
+        }) != 0,
+        8 | 9 => if d.mfm && d.motor {
+            d.media.is_empty() || (now - d.start) % 1566720 >= 15667
+        } else if d.pwm_spindle && reg == 8 && d.motor && !d.media.is_empty() {
+            let phase = d.tach_phase + (now - d.tach_at) * d.rpm
+            let bit = phase * (12 - d.track / 16) / 76800
+            (gcr_at(d, 0, bit / 8) & (128 >> (bit & 7))) != 0
+        } else { d.superdrive && reg == 9 },
+        10 => d.superdrive,
+        11 => d.mfm,
+        12 => d.sides == 2,
         13 => d.motor && now < d.ready,
-        15 => true,
+        15 => d.sides == 2 && (!d.high_density || d.media.is_empty()),
         _ => false,
     }
 }
 
 pub fn disk_byte(mut d: Drive, side: u64, now: u64) -> u64 {
-    if !d.motor || d.media.is_empty() || now < d.ready || now < d.stepped { return 0 }
-    let position = (now - d.start) / 128
+    if d.high_density || !d.motor || d.media.is_empty() || side >= d.sides || now < d.ready || now < d.stepped { return 0 }
+    // The 400K byte stream and tachometer share a single angular phase.
+    let position = if d.pwm_spindle {
+        tach_advance(mut d, now)
+        // At the same RPM, an inner track has fewer bytes per revolution.
+        let zone_sectors = 12 - d.track / 16
+        d.tach_phase * zone_sectors / 614400
+    } else { (now - d.start) / 128 }
     if position == d.consumed { return 0 }
     d.consumed = position
     d.reads += 1
+    gcr_at(d, side, position)
+}
+
+pub fn gcr_at(d: Drive, side: u64, position: u64) -> u64 {
     let zone = d.track / 16
     let count = 12 - zone
-    let base = 16 * zone * (25 - zone) + (2 * (d.track & 15) + side) * count
+    let base = 8 * zone * (25 - zone) * d.sides + (d.sides * (d.track & 15) + side) * count
     d.media[base * 765 + position % (765 * count)].to_u64()
 }

@@ -182,6 +182,58 @@ test "IWM senses installed internal drive and absent external drive" {
     assert read_byte(mut b, 0xdff7ff, 5)? == 160
 }
 
+test "SE ADB transceiver clocks the VIA SR and returns a mouse identity" {
+    let b = machine(Vec.filled(262144, 0), .SE)?
+    b.via.direction_b = 0x30
+    b.via.output_b = 0
+    b.via.shift = 0x3f // Talk mouse register 3
+    adb_lines(mut b)
+    assert b.adb.state == 0 && b.adb.due == 700
+    b.cycles = 700
+    via_sync(mut b)
+    assert b.adb.command == 0x3f && (b.via.ifr & 4) != 0
+    b.via.ifr &= 251
+    b.via.output_b = 0x10
+    adb_lines(mut b)
+    assert b.adb.bus_due != 0
+    b.cycles = b.adb.bus_due
+    via_sync(mut b)
+    b.cycles = b.adb.due
+    via_sync(mut b)
+    assert b.via.shift == 0x63 && (b.via.ifr & 4) != 0
+    b.via.ifr &= 251
+    b.via.output_b = 0x20
+    adb_lines(mut b)
+    b.cycles = b.adb.due
+    via_sync(mut b)
+    assert b.via.shift == 1 && (b.via.ifr & 4) != 0
+    b.via.output_b = 0x30
+    adb_lines(mut b)
+    assert b.adb.autopoll == 0x3f && b.adb.phase == 0
+    b.adb.autopoll = 0x3c // ROM later configures mouse register 0
+    adb_motion(mut b, 5, -3)
+    b.cycles = b.adb.poll_due
+    via_sync(mut b)
+    assert b.adb.phase == 4 && (b.via.inputs_b & 8) == 0
+    b.cycles = b.adb.due
+    via_sync(mut b)
+    assert b.adb.phase == 5 && b.via.shift == 0x3c
+    b.via.output_b = 0x10
+    adb_lines(mut b)
+    b.cycles = b.adb.due
+    via_sync(mut b)
+    assert b.via.shift == 0xfd // button up, relative Y -3
+    b.via.output_b = 0x20
+    adb_lines(mut b)
+    b.cycles = b.adb.due
+    via_sync(mut b)
+    assert b.via.shift == 5 && !b.adb.mouse_pending
+    let held: u64 = 0
+    key_change(mut b, mut held, 8, true)
+    key_change(mut b, mut held, 8, false)
+    assert b.keys[0] == 8 && b.keys[1] == 136
+}
+
 test "GCR physical sector order, side selection and last track" {
     let raw: Vec<u8> = Vec.filled(819200, 0)
     let d = Drive { media: encode_disk(raw) }
@@ -196,6 +248,69 @@ test "GCR physical sector order, side selection and last track" {
     assert disk_byte(mut d, 1, now + 2) == 0
     strobe(mut d, 14, now + 10)
     assert !d.motor && d.switched && sense(d, 1, now + 11)
+}
+
+test "400K GCR image has a single side and the original format byte" {
+    let raw: Vec<u8> = Vec.filled(409600, 0)
+    let d = Drive { media: encode_disk(raw), sides: 1, motor: true }
+    assert d.media.len() == 800 * 765
+    assert d.media[42] == 0x9a && d.media[43] == 0x9a
+    assert disk_byte(mut d, 1, 42 * 128) == 0
+    assert disk_byte(mut d, 0, 42 * 128) == 0x9a
+    d.track = 79
+    assert d.media[799 * 765 + 39] == 0xb3
+    assert !sense(d, 12, 0) && !sense(d, 15, 0)
+}
+
+test "400K tach and byte cadence respond to the same PWM spindle" {
+    let raw: Vec<u8> = Vec.filled(409600, 0)
+    let d = Drive { media: encode_disk(raw), sides: 1, pwm_spindle: true }
+    strobe(mut d, 4, 0)
+    let t: u64 = 3133440
+    for i in 0..1600 { drive_pwm(mut d, 22, t + i * 352) }
+    let slow = d.rpm
+    assert slow > 415 && slow < 440
+    let start = d.tach_phase
+    let _ = disk_byte(mut d, 0, t + 1600 * 352)
+    assert d.tach_phase > start && d.consumed > 0
+    let earlier = d.consumed
+    for i in 0..1600 { drive_pwm(mut d, 26, t + (1600 + i) * 352) }
+    assert d.rpm > slow && d.rpm < 600
+    let _ = disk_byte(mut d, 0, t + 3200 * 352)
+    assert d.consumed > earlier
+    let phase = d.tach_phase
+    assert sense(d, 7, t + 3201 * 352) ==
+        ((((phase + d.rpm * 352) * 2 / 7833600) & 1) != 0)
+}
+
+test "1.44MB MFM track encodes 18 sector headers and CRCs" {
+    let raw: Vec<u8> = Vec.filled(9216, 0)
+    raw[0] = 0x4c
+    raw[1] = 0x4b
+    let track = encode_mfm_track(raw, 0, 0)
+    assert track.len() == 25000
+    let marks: u64 = 0
+    for i in 0..track.len() - 5 {
+        if track[i] == 0x44 && track[i + 1] == 0x89 &&
+            track[i + 2] == 0x44 && track[i + 3] == 0x89 &&
+            track[i + 4] == 0x44 && track[i + 5] == 0x89 {
+            marks += 1
+        }
+    }
+    assert marks == 36
+    // First header begins after index, gap and twelve zero bytes.
+    let start: u64 = 80 * 2 + 12 * 2 + 3 * 2 + 2 + 50 * 2 + 12 * 2
+    assert track[start] == 0x44 && track[start + 1] == 0x89
+    let decoded: Vec<u8> = []
+    for i in 0..7 {
+        let word = word_at(track, start + 6 + i * 2)
+        let byte: u64 = 0
+        for bit in 0..8 { byte = (byte << 1) | ((word >> (14 - bit * 2)) & 1) }
+        decoded.push(byte.to_u8())
+    }
+    assert decoded == [0xfe, 0, 0, 1, 2, 0xca, 0x6f]
+    let last = encode_mfm_track(raw, 79, 1)
+    assert last.len() == 25000 && last[start + 8] != track[start + 8]
 }
 
 test "screen page and audio page use independent VIA pins" {

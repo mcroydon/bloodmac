@@ -1,9 +1,22 @@
 # Bloodmac
 
-A Macintosh Plus emulator with a native Blood 0.0.25 window and headless tools.
-The unmodified Macintosh Plus v3 ROM boots a read-only 800K System 6.0.5
-System Tools image to Finder with 1 MiB of RAM. There are no ROM patches
-or Toolbox trap replacements.
+A compact Macintosh emulator with a native Blood 0.0.25 window and headless
+tools. The unmodified 128 KiB Plus ROM boots a read-only 800K System 6.0.5
+disk to Finder on the Plus (1 MiB RAM, SCSI) and 512Ke (512 KiB, no SCSI).
+The original Macintosh 128K and 512K ROMs boot a 400K System 1.1 disk
+to Finder using the PWM-controlled spindle. The 128K passes Finder
+mouse and keyboard checks. The test System 1.0 image still hits an
+unmapped bus access during startup.
+The Macintosh SE boots its unmodified 256 KiB ROM and read-only 800K
+System 6.0.5 disk to Finder, with ADB mouse and keyboard input.
+Drive writes, SCSI targets and full ADB bus timing remain future work.
+The SE FDHD boots both that 800K disk and a read-only 1.44MB System 6.0.8
+Startup disk through SWIM. Both pass the TeachText mouse and keyboard check.
+The separate `pkg/mac30` SE/30 core executes reset, ROM checksum,
+early RAM POST, and the startup sound register sequence. It currently stops
+at the first VIA1 Timer 2 write; there is no audio output.
+It has not reached a no-disk prompt, disk boot, or native UI.
+There are no ROM patches or Toolbox trap replacements.
 
 ## Interactive Macintosh
 
@@ -15,6 +28,12 @@ For other paths:
 blood pkg fetch
 sh scripts/build.sh
 ./target/bloodmac play /path/to/plus-v3.rom "/path/to/System Tools.img"
+./target/bloodmac --model 512ke play /path/to/plus-v3.rom "/path/to/System Tools.img"
+./target/bloodmac --model 512k play "/path/to/Macintosh 512K original.rom" "/path/to/System 1.1 400K.img"
+./target/bloodmac --model se play /path/to/Macintosh-SE.rom "/path/to/System Tools.img"
+./target/bloodmac --model se-fdhd play /path/to/Macintosh-SE-FDHD.rom "/path/to/System Tools.img"
+./target/bloodmac --model se-fdhd play /path/to/Macintosh-SE-FDHD.rom "/path/to/System 6.0.8 HD 1440K.img"
+./target/bloodmac --model 128k play /path/to/128k.rom "/path/to/System 1.1 400K.img"
 ```
 
 Use Blood 0.0.25 on Apple Silicon with macOS 15+ and Clang 16+.
@@ -28,15 +47,21 @@ The resizable window uses `ui.Window`, `ui.Scene` and a reusable RGBA image.
 The macOS window controls sit in a separate 36-point strip. A small AppKit
 helper (`cursor.m`) hides the host cursor over the active guest display.
 The Macintosh draws its own cursor, including text and busy cursors.
-Mouse motion feeds the SCC and VIA quadrature inputs. The host reads the
-guest's reported cursor position to compensate for acceleration. The US
-keyboard sends key transitions through the VIA shift register. Extended
+Mouse motion feeds SCC/VIA quadrature on early models and the ADB
+transceiver on the SE. The host reads the guest's reported cursor position
+to compensate for acceleration. The US keyboard uses the VIA shift register,
+directly on early models and through ADB on the SE. Extended
 keys, non-US layouts and shortcuts intercepted by macOS are limited.
 
 `sh tools/ui-test.sh` opens a temporary window, drives the disk and TeachText
 double-clicks, types `hello from bloodmac`, checks the guest screen hash and
 verifies that the native renderer returns a full buffer. It requires a desktop
 and uses the same media paths as `tools/boot-test.sh`.
+Use `BLOODMAC_MODEL=512ke sh tools/ui-test.sh` to test the 512Ke window.
+For the SE, pass its ROM and disk to `BLOODMAC_MODEL=se sh tools/ui-test.sh`.
+Use `BLOODMAC_MODEL=se-fdhd` with either of its boot images. Use
+`BLOODMAC_MODEL=128k` with its ROM and 400K System 1.1 image to open the
+disk, select the System Folder, and verify key press/release in the guest.
 
 ## Run
 
@@ -51,6 +76,12 @@ sh scripts/build.sh
 ./target/bloodmac bench
 python3 tools/conformance.py
 sh tools/boot-test.sh /path/to/plus-v3.rom "/path/to/System Tools.img"
+sh tools/model-test.sh /path/to/plus-v3.rom "/path/to/System Tools.img"
+sh tools/early-test.sh /path/to/128k.rom /path/to/512k.rom /path/to/400k.img
+sh tools/se-test.sh /path/to/Macintosh-SE.rom "/path/to/System Tools.img"
+sh tools/fdhd-test.sh /path/to/Macintosh-SE-FDHD.rom "/path/to/System Tools.img" "/path/to/System 6.0.8 HD 1440K.img"
+sh tools/se30-test.sh /path/to/SE30.rom /path/to/SE30-video.rom
+BLOODMAC_MODEL=se sh tools/ui-test.sh /path/to/Macintosh-SE.rom "/path/to/System Tools.img"
 ```
 
 The default command traces 64 instructions of the built-in diagnostic.
@@ -65,11 +96,15 @@ but skips pixel and audio capture and host pacing. Compare repeated runs
 of the same workload.
 
 `./target/bloodmac rom /path/to/plus-v3.rom` accepts a raw 128 KiB ROM.
+Use `--model 128k` or `--model 512k` with an original 64 KiB ROM.
+Use `--model se` or `--model se-fdhd` with the matching original 256 KiB ROM.
 Unsupported instructions and bus faults stop the trace with status 1.
 For longer runs use `boot ROM [STEPS]` (default 10 million instructions).
 `capture ROM STEPS PREFIX` also writes a 512×342 monochrome `PREFIX.pbm`
-and 22,255 Hz unsigned mono `PREFIX.wav`. `disk` adds an 819,200-byte raw
-image. Use a fresh output prefix; existing captures will be overwritten.
+and 22,255 Hz unsigned mono `PREFIX.wav`. `disk` accepts an 819,200-byte raw
+image on Plus/512Ke/SE/SE FDHD, or 409,600 bytes on 128K/512K.
+SE FDHD also accepts a raw 1,474,560-byte high-density image. Use a
+fresh output prefix; existing captures will be overwritten.
 
 ```sh
 media="$HOME/Library/Caches/bloodmac"
@@ -78,6 +113,12 @@ media="$HOME/Library/Caches/bloodmac"
 
 `tools/boot-test.sh` defaults to these media paths. It verifies the input
 hashes and compares complete PBM captures at three instruction counts:
+`tools/model-test.sh` exercises the 512Ke; `tools/early-test.sh` checks
+both original ROM no-disk prompts and System 1.1 Finder on each model.
+`tools/se-test.sh` and `tools/fdhd-test.sh` check the respective SE ROMs'
+no-disk prompts and 800K System 6.0.5 Finder. The FDHD test also checks
+1.44MB System 6.0.8 Finder. `tools/se30-test.sh` checks the experimental
+SE/30 reset path through ROM checksum via `se30-probe ROM VIDEO_ROM STEPS`.
 
 | Instructions | Disk | Expected display |
 | ---: | --- | --- |
@@ -160,3 +201,11 @@ Keep ROMs and disks outside the source tree. Reference images for local checks:
 | --- | --- |
 | [Macintosh Plus v3](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `dd908e2b65772a6b1f0c859c24e9a0d3dcde17b1c6a24f4abd8955846d7895e7` |
 | [System 6.0.5 System Tools, 800K](https://archive.org/details/apple-mac-os-6.0.5-3.5-800k.-7z) | `0ac4787916ee4dbe2193c2cd2cb720742b501c06b73e310806e96e6477a7e9e1` |
+| [Macintosh 128K original ROM (64 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `13fe8312cf6167a2bb4351297b48cc1ee29c523b788e58270434742bfeda864c` |
+| [Macintosh 512K original ROM (64 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `fe6a1ceff5b3eefe32f20efea967cdf8cd4cada291ede040600e7f6c9e2dfc0e` |
+| [Macintosh SE original ROM (256 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `0dea05180e66fddb5f5577c89418de31b97e2d9dc6affe84871b031df8245487` |
+| [Macintosh SE FDHD ROM (256 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `bb0cb4786e2e004b701dda9bec475598bc82a4f27eb7b11e6b78dfcee1434f71` |
+| [System 6.0.8 HD Startup (raw 1.44MB)](https://archive.org/details/mac_MacOS_6.0.8) | `6861a10e435b378c17fbbfb68502dca6ce563d874bf2a575b13e3f08cd9a6c9e` |
+| [Macintosh SE/30 main ROM (256 KiB, not yet supported)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `79fae48e2d5cfde68520e46616503963f8c16430903f410514b62c1379af20cb` |
+| [Macintosh SE/30 built-in video ROM (8 KiB, not yet supported)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `8af892fd7fff89c2151bb3027f3dc61e531f24e4adb0e3face95c90daece4409` |
+| [System 1.1 System Disk (raw 400K)](https://archive.org/details/mac-os-system-1.1-finder-1.1g-macintosh-system-disk-apr-1984-3.5-400k) | `b0a35cfb484dd91c70e5a5a16e382f1d1ec41b87b5f8ebeaddd8da643c8ce5ef` |

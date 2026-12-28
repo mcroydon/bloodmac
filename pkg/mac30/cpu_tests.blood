@@ -1,0 +1,24 @@
+namespace mac30
+
+test "68030 fetches a 32-bit branch displacement and updates CACR" {
+    let rom: Vec<u8> = Vec.filled(262144, 0)
+    // Reset to $40800010, then BRA.L across a gap and use MOVEC.
+    rom[4] = 0x40
+    rom[5] = 0x80
+    rom[7] = 0x10
+    let code: [u8; 6] = [0x60, 0xff, 0, 0, 0, 0x0e]
+    for i in 0..6 { rom[0x10 + i] = code[i] }
+    let body: [u8; 16] = [
+        0x20, 0x3c, 0, 0, 0x20, 0x0c, // MOVE.L #$200C,D0
+        0x4e, 0x7b, 0, 2,             // MOVEC D0,CACR
+        0x4e, 0x7a, 0x10, 2,          // MOVEC CACR,D1
+        0x4e, 0x71,
+    ]
+    for i in 0..16 { rom[0x20 + i] = body[i] }
+    let b = machine(rom, Vec.filled(8192, 0))?
+    let c = reset(b)?
+    step(mut c, mut b)?
+    assert c.pc == 0x40800020
+    for _ in 0..3 { step(mut c, mut b)? }
+    assert c.cacr == 0x2000 && c.d[1] == 0x2000
+}

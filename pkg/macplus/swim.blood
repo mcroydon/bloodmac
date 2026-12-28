@@ -1,0 +1,167 @@
+namespace macplus
+
+// SWIM ISM register and read FIFO behavior, referenced against Snow (MIT).
+// Raw track images are already aligned to MFM words; no flux PLL is needed.
+pub struct Swim {
+    sequence: u64 = 0,
+    mode: u64 = 0,
+    phase: u64 = 0xf0,
+    setup: u64 = 0,
+    error: u64 = 0,
+    params: [u8; 16] = [0; 16],
+    parameter: u64 = 0,
+    hold: u64 = 0,
+    position: u64 = 0,
+    synced: bool = false,
+    crc: u64 = 0xcdb4,
+    first: u64 = 0,
+    second: u64 = 0,
+    count: u64 = 0,
+}
+
+pub fn swim_switch(mut s: Swim, value: u64) {
+    let sequence: [u64; 4] = [0x57, 0x17, 0x57, 0x57]
+    if value != sequence[s.sequence] {
+        s.sequence = if value == 0x57 { 1 } else { 0 }
+        return
+    }
+    s.sequence += 1
+    if s.sequence == 4 {
+        s.mode |= 64
+        s.sequence = 0
+    }
+}
+
+priv fn swim_internal(s: Swim, now: u64) -> bool {
+    (s.mode & 6) == 2 && ((s.mode & 128) != 0 || now < s.hold)
+}
+
+priv fn swim_position(d: Drive, now: u64) -> u64 {
+    if !d.motor { return 0 }
+    if d.high_density { (now - d.start) * 12500 / 1566720 }
+    else { (now - d.start) / 128 }
+}
+
+priv fn swim_push(mut s: Swim, entry: u64) {
+    if s.count == 0 { s.first = entry; s.count = 1 }
+    else {
+        if s.count == 2 { s.error |= 1; s.first = s.second }
+        s.second = entry
+        s.count = 2
+    }
+}
+
+priv fn swim_receive(mut s: Swim, mut d: Drive, side: u64, now: u64) {
+    let end = swim_position(d, now)
+    if (s.mode & 25) != 8 || !swim_internal(s, now) || !d.motor ||
+        d.media.is_empty() || now < d.ready || now < d.stepped ||
+        (d.high_density && (!d.mfm || (s.setup & 4) != 0)) {
+        s.position = end
+        return
+    }
+    if end <= s.position { return }
+    // At most a revolution needs processing after a long interval without
+    // polling. The FIFO can only retain two bytes.
+    if end - s.position > 12500 { s.position = end - 12500 }
+    while s.position < end {
+        s.position += 1
+        if !d.high_density {
+            swim_push(mut s, gcr_at(d, side, s.position))
+        } else {
+            let offset = (d.track * 2 + side) * 25000 + s.position % 12500 * 2
+            let word = word_at(d.media, offset)
+            if word == 0x4489 {
+                s.synced = true
+                s.crc = 0xcdb4
+                swim_push(mut s, 0x1a1)
+            } else if s.synced {
+                let byte: u64 = 0
+                for bit in 0..8 { byte = (byte << 1) | ((word >> (14 - bit * 2)) & 1) }
+                s.crc = mfm_crc(s.crc, byte)
+                swim_push(mut s, byte | (if s.crc == 0 { 512 } else { 0 }))
+            }
+        }
+    }
+}
+
+pub fn swim_access(mut chip: Swim, mut drive: Drive, now: u64, addr: u64, write: bool, value: u64, port: u64) -> u64 {
+    let side = (port >> 5) & 1
+    let internal = (port & 16) == 0 && swim_internal(chip, now)
+    if internal { swim_receive(mut chip, mut drive, side, now) }
+    else { chip.position = swim_position(drive, now) }
+    let s = chip
+    let reg = (addr >> 9) & 7
+    let pins = (s.phase & 7) * 2 + side
+    if write {
+        match reg {
+            3 => {
+                let mask: u8 = if s.parameter == 14 { 240 } else { 255 }
+                s.params[s.parameter] = value.to_u8() & mask
+                s.parameter = (s.parameter + 1) & 15
+            },
+            4 => {
+                let outputs = (value >> 4) & value
+                if internal && (s.phase & 8) == 0 && (outputs & 8) != 0 {
+                    strobe(mut drive, (outputs & 7) * 2 + side, now)
+                    s.position = swim_position(drive, now)
+                }
+                s.phase = (value & 240) | outputs
+            },
+            5 => { s.setup = value },
+            6 => {
+                if (s.mode & value & 128) != 0 && (s.setup & 128) != 0 {
+                    s.hold = now + 4194304
+                }
+                s.mode &= 255 ^ value
+                s.parameter = 0
+            },
+            7 => {
+                if (value & 1) != 0 { s.count = 0 }
+                if (s.mode & 8) == 0 && (value & 8) != 0 {
+                    s.synced = false
+                    s.position = swim_position(drive, now)
+                }
+                s.mode |= value
+            },
+            _ => {},
+        }
+        chip = s
+        return 0
+    }
+    let reply = match reg {
+        0 | 1 => {
+            if (s.mode & 8) == 0 { 255 }
+            else if s.count == 0 { s.error |= 4; 255 }
+            else {
+                let entry = s.first
+                if reg == 0 && (entry & 256) != 0 { s.error |= 2 }
+                s.first = s.second
+                s.count -= 1
+                drive.reads += 1
+                entry & 255
+            }
+        },
+        2 => { let error = s.error; s.error = 0; error },
+        3 => {
+            let byte = s.params[s.parameter].to_u64()
+            let parameter = if s.parameter == 14 { byte | (s.params[12].to_u64() & 15) } else { byte }
+            s.parameter = (s.parameter + 1) & 15
+            parameter
+        },
+        4 => s.phase,
+        5 => s.setup,
+        6 => s.mode,
+        _ => {
+            let last = if s.count == 0 { 0 } else if s.count == 1 { s.first } else { s.second }
+            (if s.count > 0 && (s.first & 256) != 0 { 1 } else { 0 }) |
+            (if (last & 512) == 0 { 2 } else { 0 }) |
+            (if !internal || sense(drive, pins, now) { 8 } else { 0 }) |
+            (if (s.mode & 128) != 0 || now < s.hold { 16 } else { 0 }) |
+            (if s.error != 0 { 32 } else { 0 }) |
+            (if s.count == 2 { 64 } else { 0 }) |
+            (if s.count > 0 { 128 } else { 0 })
+        },
+    }
+    chip = s
+    reply
+}

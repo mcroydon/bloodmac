@@ -1,0 +1,66 @@
+namespace mac30
+
+// Apple Sound Chip v1 wavetable registers, referenced against Snow (MIT).
+// The reset interpreter does not yet connect PCM output or the FIFO IRQ.
+pub struct Sound {
+    table: [u8; 2048] = [0; 2048],
+    channels: [u64; 8] = [0; 8], // Four interleaved phase/increment pairs.
+    mode: u64 = 0,
+    clock: u64 = 0,
+    volume: u64 = 0,
+    control: u64 = 0,
+    sampled_at: u64 = 0,
+}
+
+priv fn sound_sync(mut s: Sound, now: u64) {
+    if s.mode != 2 || s.clock == 1 {
+        s.sampled_at = now
+        return
+    }
+    let period: u64 = if s.clock == 2 { 768 } else if s.clock == 3 { 384 } else { 704 }
+    let samples = (now - s.sampled_at) / period
+    if samples == 0 { return }
+    s.sampled_at += samples * period
+    for i in 0..4 {
+        s.channels[2 * i] = (s.channels[2 * i] + (samples & 0xffffffff) * s.channels[2 * i + 1]) & 0xffffffff
+    }
+}
+
+pub fn sound_read(mut s: Sound, addr: u64, now: u64) -> u64 {
+    sound_sync(mut s, now)
+    let offset = addr & 0xfff
+    if offset < 0x800 && s.mode == 2 { return s.table[offset].to_u64() }
+    if offset >= 0x810 && offset < 0x830 {
+        return (s.channels[(offset - 0x810) >> 2] >> (8 * (3 - (offset & 3)))) & 255
+    }
+    match offset {
+        0x801 => s.mode,
+        0x802 => s.control,
+        0x806 => s.volume,
+        0x807 => s.clock,
+        _ => 0,
+    }
+}
+
+pub fn sound_write(mut s: Sound, addr: u64, value: u64, now: u64) fails { Fault } {
+    sound_sync(mut s, now)
+    let offset = addr & 0xfff
+    if offset < 0x800 && s.mode == 2 {
+        s.table[offset] = value.to_u8()
+    } else if offset >= 0x810 && offset < 0x830 {
+        let channel = (offset - 0x810) >> 2
+        let shift = 8 * (3 - (offset & 3))
+        s.channels[channel] = (s.channels[channel] & (0xffffffff ^ (255 << shift))) | (value << shift)
+    } else {
+        match offset {
+            0x801 => {
+                if value == 1 { fail .Unmapped(addr) } // FIFO mode still needs a device.
+                s.mode = if value == 2 { 2 } else { 0 }
+            },
+            0x802 => { s.control = value },
+            0x806 => { s.volume = value },
+            0x807 => { s.clock = value & 3 },
+            _ => {},
+        }
+    }
+}

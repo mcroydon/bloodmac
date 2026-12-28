@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Add a Macintosh 512Ke model with 512 KiB RAM, mirrored 128 KiB ROM,
+  absent SCSI controller, and separate boot and UI regressions.
+- Add original Macintosh 128K and 512K profiles, 64 KiB ROM mapping, and
+  PWM-controlled 400K GCR support. Both boot System 1.1 to Finder; the 128K
+  has separate mouse and keyboard checks.
+- Boot the Macintosh SE's unmodified 256 KiB ROM and System 6.0.5 to
+  interactive Finder. Add SE overlay/bus timing, ADB keyboard/mouse and
+  separate no-disk, Finder and UI regressions.
+- Boot the Macintosh SE FDHD with both 800K GCR and 1.44MB MFM, including
+  TeachText input tests on both disks.
+- Add an experimental SE/30 reset probe that runs early RAM POST and
+  the startup sound register sequence. The SE/30 is not boot-supported yet.
+- Select with `--model plus|512ke|128k|512k|se|se-fdhd` (Plus remains the default).
+
 ## 0.1.0 — unreleased
 
 First Macintosh Plus source candidate for macOS on Apple Silicon.

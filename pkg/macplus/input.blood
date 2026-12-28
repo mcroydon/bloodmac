@@ -32,6 +32,7 @@ pub fn mouse_edge(mut b: Bus, axis: u64, positive: bool) {
 }
 
 pub fn mouse_button(mut b: Bus, down: bool) {
+    if b.model.is_se() { adb_button(mut b, down); return }
     if down { b.via.inputs_b &= 247 } else { b.via.inputs_b |= 8 }
 }
 
@@ -54,5 +55,6 @@ pub fn key_change(mut b: Bus, mut held: u64, code: u64, down: bool) {
     let mask: u64 = 1 << code
     if ((held & mask) != 0) == down { return }
     held ^= mask
-    b.keys.push((code * 2 + 1 + (if down { 0 } else { 128 })).to_u8())
+    b.keys.push((if b.model.is_se() { code + (if down { 0 } else { 128 }) }
+        else { code * 2 + 1 + (if down { 0 } else { 128 }) }).to_u8())
 }

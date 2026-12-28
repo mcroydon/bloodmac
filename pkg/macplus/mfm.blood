@@ -1,0 +1,72 @@
+namespace macplus
+
+// IBM 1.44MB MFM track layout. The A1 address marks use missing clock bits.
+// CRC framing follows Snow's MIT-licensed SWIM reference (core/src/mac/swim/ism.rs).
+priv fn mfm_byte(mut out: Vec<u8>, byte: u64) {
+    let previous = !out.is_empty() && (out[out.len() - 1] & 1) != 0
+    let word: u64 = 0
+    for bit in 0..8 {
+        let data = (byte & (128 >> bit)) != 0
+        word = (word << 2) | (if !previous && !data { 2 } else { 0 }) |
+            (if data { 1 } else { 0 })
+        previous = data
+    }
+    out.push((word >> 8).to_u8())
+    out.push((word & 255).to_u8())
+}
+
+priv fn mfm_gap(mut out: Vec<u8>, byte: u64, count: u64) {
+    for _ in 0..count { mfm_byte(mut out, byte) }
+}
+
+priv fn mfm_sync(mut out: Vec<u8>) {
+    for _ in 0..3 { out.push(0x44); out.push(0x89) }
+}
+
+pub fn mfm_crc(crc: u64, byte: u64) -> u64 {
+    let value = crc ^ (byte << 8)
+    for _ in 0..8 {
+        value = if (value & 0x8000) != 0 {
+            ((value << 1) ^ 0x1021) & 65535
+        } else { (value << 1) & 65535 }
+    }
+    value
+}
+
+priv fn mfm_field(mut out: Vec<u8>, mark: u64, payload: [u8]) {
+    mfm_sync(mut out)
+    mfm_byte(mut out, mark)
+    // CRC-CCITT initialized to FFFF after three A1 marks is CDB4.
+    let crc = mfm_crc(0xcdb4, mark)
+    for byte in payload {
+        mfm_byte(mut out, byte.to_u64())
+        crc = mfm_crc(crc, byte.to_u64())
+    }
+    mfm_byte(mut out, crc >> 8)
+    mfm_byte(mut out, crc & 255)
+}
+
+/// One cylinder/head from a raw 1.44MB disk, 18 sectors of 512 bytes.
+/// Returns 200,000 physical MFM bits (25,000 bytes), one 300 RPM revolution.
+pub fn encode_mfm_track(data: [u8], cylinder: u64, side: u64) -> Vec<u8> {
+    assert data.len() == 18 * 512 && cylinder < 80 && side < 2
+    let out = Vec.with_capacity<u8>(25000)
+    mfm_gap(mut out, 0x4e, 80)
+    mfm_gap(mut out, 0, 12)
+    for _ in 0..3 { out.push(0x52); out.push(0x24) } // missing-clock C2
+    mfm_byte(mut out, 0xfc) // index address mark
+    mfm_gap(mut out, 0x4e, 50)
+    for sector in 0..18 {
+        mfm_gap(mut out, 0, 12)
+        let header: Vec<u8> = [cylinder.to_u8(), side.to_u8(), (sector + 1).to_u8(), 2]
+        mfm_field(mut out, 0xfe, header)
+        mfm_gap(mut out, 0x4e, 22)
+        mfm_gap(mut out, 0, 12)
+        mfm_field(mut out, 0xfb, data[sector * 512..(sector + 1) * 512])
+        mfm_gap(mut out, 0x4e, 84)
+    }
+    assert out.len() <= 25000
+    mfm_gap(mut out, 0x4e, (25000 - out.len()) / 2)
+    assert out.len() == 25000
+    out
+}

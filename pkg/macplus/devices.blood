@@ -94,24 +94,35 @@ pub struct Iwm {
 }
 
 pub fn iwm_access(mut b: Bus, addr: u64, write: bool, value: u64) -> u64 {
-    let chip = b.iwm
+    if b.drive.pwm_spindle { sync_audio(mut b) }
+    let port = (b.via.output_a & b.via.direction_a) | (255 ^ b.via.direction_a)
+    floppy_access(mut b.iwm, mut b.swim, mut b.drive, b.cycles, addr, write, value, port)
+}
+
+pub fn floppy_access(mut iwm: Iwm, mut swim: Swim, mut drive: Drive, now: u64, addr: u64, write: bool, value: u64, port: u64) -> u64 {
+    let side = (port >> 5) & 1
+    if drive.superdrive && (swim.mode & 64) != 0 {
+        return swim_access(mut swim, mut drive, now, addr, write, value, port)
+    }
+    let chip = iwm
     let old = chip.lines
     let line: u64 = 1 << ((addr >> 10) & 7)
     if (addr & 512) == 0 { chip.lines &= 255 ^ line } else { chip.lines |= line }
     let active = (chip.lines & 16) != 0
     let select = chip.lines >> 6
-    if write && select == 3 && !active { chip.mode = value }
-    b.iwm = chip
-    let internal = active && (chip.lines & 32) == 0
-    let port = (b.via.output_a & b.via.direction_a) | (255 ^ b.via.direction_a)
-    let side = (port >> 5) & 1
+    if write && select == 3 && !active {
+        if drive.superdrive { swim_switch(mut swim, value) }
+        chip.mode = value
+    }
+    iwm = chip
+    let internal = active && (chip.lines & 32) == 0 && (!drive.superdrive || (port & 16) == 0)
     let reg = ((chip.lines & 7) << 1) | side
     if internal && (old & 8) == 0 && (chip.lines & 8) != 0 {
-        strobe(mut b.drive, reg, b.cycles)
+        strobe(mut drive, reg, now)
     }
-    let high = !internal || sense(b.drive, reg, b.cycles)
+    let high = !internal || sense(drive, reg, now)
     match select {
-        0 => if !active { 255 } else if internal && !write { disk_byte(mut b.drive, side, b.cycles) } else { 0 },
+        0 => if !active { 255 } else if internal && !write { disk_byte(mut drive, side, now) } else { 0 },
         1 => (chip.mode & 31) | (if active { 32 } else { 0 }) | (if high { 128 } else { 0 }),
         2 => 0xc0,
         _ => 255,
@@ -121,17 +132,30 @@ pub fn iwm_access(mut b: Bus, addr: u64, write: bool, value: u64) -> u64 {
 // Drain elapsed HBlanks before RAM or VIA writes can change the sample.
 // Internal CPU cycles may cross more than one event before a bus write.
 pub fn sync_audio(mut b: Bus) {
-    if !b.capture_audio { return }
-    while b.next_sample <= b.cycles { sample_audio(mut b) }
+    if !b.capture_audio && !b.drive.pwm_spindle { return }
+    while b.next_sample <= b.cycles {
+        if b.capture_audio { sample_audio(mut b) }
+        else {
+            sample_pwm(mut b)
+            b.next_sample += 352
+        }
+    }
+}
+
+priv fn sample_pwm(mut b: Bus) {
+    if !b.drive.pwm_spindle { return }
+    let line = (b.next_sample / 352) % 370
+    drive_pwm(mut b.drive, b.ram[b.ram.len() - 0x300 + 2 * line + 1].to_u64(), b.next_sample)
 }
 
 // Capture the upper sound byte at HBlank. The lower byte controls disk PWM.
 pub fn sample_audio(mut b: Bus) {
     let line = (b.next_sample / 352) % 370
     let port = (b.via.output_a & b.via.direction_a) | (255 ^ b.via.direction_a)
-    let offset: u64 = if (port & 8) != 0 { 0x300 } else { 0x5f00 }
+    let offset: u64 = if b.model.is_se() || (port & 8) != 0 { 0x300 } else { 0x5f00 }
     let enabled = (b.via.direction_b & 128) != 0 && (b.via.output_b & 128) == 0
     let sample: u8 = if enabled { b.ram[b.ram.len() - offset + 2 * line] } else { 128 }
+    sample_pwm(mut b)
     b.audio.push(sample)
     b.next_sample += 352
 }

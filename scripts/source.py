@@ -13,11 +13,12 @@ ALLOWED = set("""
 AGENTS.md CHANGELOG.md LICENSE README.md ROADMAP.md THIRD-PARTY-NOTICES.md
 workspace.blood package.lock play.command scripts/build.sh scripts/source.py
 app/cursor.m app/main.blood app/package.blood app/vectors.blood app/window.blood
-tools/boot-test.sh tools/conformance.py tools/extra.sha256 tools/ui-test.sh
+tools/boot-test.sh tools/conformance.py tools/early-test.sh tools/extra.sha256 tools/fdhd-test.sh tools/model-test.sh tools/se-test.sh tools/se30-test.sh tools/ui-test.sh
 """.split())
 ALLOWED.update(f"pkg/macplus/{name}.blood" for name in """
-bus core_tests cpu device_tests devices diagnostic floppy input package rtc rtc_tests
+    adb bus core_tests cpu device_tests devices diagnostic floppy input mfm model package rtc rtc_tests swim
 """.split())
+ALLOWED.update(f"pkg/mac30/{name}.blood" for name in "bus bus_tests cpu cpu_tests package sound".split())
 
 
 def git(*args):

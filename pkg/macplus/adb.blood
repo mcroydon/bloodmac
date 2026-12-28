@@ -1,0 +1,192 @@
+namespace macplus
+
+// SE ADB transceiver: PB4/PB5 select command, alternating data or idle;
+// it clocks the VIA shift register and raises its SR interrupt per byte.
+// Protocol and timing reference: Snow mac/adb/transceiver.rs (MIT).
+pub struct Adb {
+    state: u64 = 3,
+    command: u64 = 0,
+    phase: u64 = 0, // 0 idle, 1 command, 2 talk, 3 listen, 4 report, 5 report sent
+    due: u64 = 0,
+    bus_due: u64 = 0,
+    poll_due: u64 = 0,
+    autopoll: u64 = 0,
+    response: Vec<u8> = [],
+    pos: u64 = 0,
+    timeout: bool = false,
+    srq: bool = false,
+    interrupt: bool = false,
+    keyboard_address: u64 = 2,
+    mouse_address: u64 = 3,
+    listen_first: u64 = 0,
+    listen_count: u64 = 0,
+    dx: i64 = 0,
+    dy: i64 = 0,
+    button: bool = false,
+    mouse_pending: bool = false,
+}
+
+priv fn mouse_delta(value: i64) -> u8 {
+    if value < 0 { (128 + value).to_u8() } else { value.to_u8() }
+}
+
+pub fn adb_motion(mut b: Bus, x: i64, y: i64) {
+    b.adb.dx += x
+    b.adb.dy += y
+    if x != 0 || y != 0 { b.adb.mouse_pending = true }
+}
+
+pub fn adb_button(mut b: Bus, down: bool) {
+    if b.adb.button != down {
+        b.adb.button = down
+        b.adb.mouse_pending = true
+    }
+}
+
+priv fn adb_response(mut b: Bus) {
+    b.adb.response.clear()
+    b.adb.pos = 0
+    let address = b.adb.command >> 4
+    let reg = b.adb.command & 3
+    if address == b.adb.keyboard_address {
+        if reg == 3 {
+            b.adb.response.push((0x60 | address).to_u8())
+            b.adb.response.push(2)
+        } else if reg == 2 {
+            b.adb.response.push(255)
+            b.adb.response.push(255)
+        } else if reg == 0 && b.key_index < b.keys.len() {
+            b.adb.response.push(b.keys[b.key_index])
+            b.key_index += 1
+            b.adb.response.push(if b.key_index < b.keys.len() { b.keys[b.key_index] } else { 255 })
+            if b.key_index < b.keys.len() { b.key_index += 1 }
+            if b.key_index == b.keys.len() { b.keys.clear(); b.key_index = 0 }
+        }
+    } else if address == b.adb.mouse_address {
+        if reg == 3 {
+            b.adb.response.push((0x60 | address).to_u8())
+            b.adb.response.push(1)
+        } else if reg == 0 && b.adb.mouse_pending {
+            let x = if b.adb.dx < -31 { -31 } else if b.adb.dx > 31 { 31 } else { b.adb.dx }
+            let y = if b.adb.dy < -31 { -31 } else if b.adb.dy > 31 { 31 } else { b.adb.dy }
+            b.adb.dx -= x
+            b.adb.dy -= y
+            b.adb.mouse_pending = b.adb.dx != 0 || b.adb.dy != 0
+            b.adb.response.push((mouse_delta(y).to_u64() | (if b.adb.button { 0 } else { 128 })).to_u8())
+            b.adb.response.push(mouse_delta(x))
+        }
+    }
+    b.adb.srq = (address != b.adb.keyboard_address && b.key_index < b.keys.len()) ||
+        (address != b.adb.mouse_address && b.adb.mouse_pending)
+    b.adb.timeout = b.adb.response.len() < 2
+    if b.adb.timeout {
+        b.adb.response.clear()
+        b.adb.response.push(255)
+        b.adb.response.push(255)
+    }
+}
+
+priv fn adb_send(mut b: Bus) {
+    b.adb.interrupt = if b.adb.pos == 0 { b.adb.timeout }
+        else if b.adb.pos == 1 { b.adb.srq }
+        else { true }
+    b.via.inputs_b = (b.via.inputs_b & 247) | (if b.adb.interrupt { 0 } else { 8 })
+    b.adb.due = b.cycles + 700
+}
+
+pub fn adb_lines(mut b: Bus) {
+    let pins = (b.via.output_b & b.via.direction_b) | (b.via.inputs_b & (255 ^ b.via.direction_b))
+    let state = (pins >> 4) & 3
+    if state == b.adb.state { return }
+    b.adb.state = state
+    b.adb.interrupt = false
+    b.via.inputs_b |= 8
+    if state == 0 {
+        b.adb.phase = 1
+        b.adb.due = b.cycles + 700
+        b.adb.bus_due = 0
+    } else if state == 3 {
+        if b.adb.phase == 2 && ((b.adb.command >> 2) & 3) == 3 {
+            b.adb.autopoll = b.adb.command
+            b.adb.poll_due = b.cycles + 32000
+        }
+        if b.adb.phase == 3 && b.adb.listen_count >= 2 &&
+            (b.adb.command & 3) == 3 && ((b.adb.command >> 2) & 3) == 2 {
+            let address = b.adb.command >> 4
+            let replacement = b.adb.listen_first & 15
+            if replacement != 0 {
+                if address == b.adb.keyboard_address { b.adb.keyboard_address = replacement }
+                if address == b.adb.mouse_address { b.adb.mouse_address = replacement }
+            }
+        }
+        b.adb.phase = 0
+        b.adb.due = 0
+    } else if b.adb.phase == 5 && state == 1 {
+        b.adb.phase = 2
+        adb_response(mut b)
+        adb_send(mut b)
+    } else if b.adb.phase == 2 {
+        if b.adb.bus_due == 0 {
+            if b.adb.response.is_empty() { adb_response(mut b) }
+            adb_send(mut b)
+        }
+    } else if b.adb.phase == 3 {
+        b.adb.due = b.cycles + 700
+    }
+}
+
+pub fn adb_sync(mut b: Bus) {
+    if b.adb.poll_due != 0 && b.adb.state == 3 && b.adb.phase == 0 &&
+        b.cycles >= b.adb.poll_due {
+        b.adb.poll_due = b.cycles + 86000
+        if b.adb.autopoll != 0 && (b.key_index < b.keys.len() || b.adb.mouse_pending) {
+            b.adb.command = b.adb.autopoll
+            b.adb.phase = 4
+            b.adb.interrupt = true
+            b.via.inputs_b &= 247
+            b.adb.due = b.cycles + 700
+        }
+    }
+    if b.adb.bus_due != 0 && b.cycles >= b.adb.bus_due {
+        b.adb.bus_due = 0
+        if (b.adb.phase == 2 || b.adb.phase == 0) &&
+            b.adb.state != 3 {
+            b.adb.phase = 2
+            adb_response(mut b)
+            adb_send(mut b)
+        }
+    }
+    if b.adb.due == 0 || b.cycles < b.adb.due { return }
+    b.adb.due = 0
+    if b.adb.phase == 4 {
+        b.via.shift = b.adb.command
+        b.adb.phase = 5
+    } else if b.adb.phase == 1 {
+        b.adb.command = b.via.shift
+        b.via.shift = 255
+        let operation = (b.adb.command >> 2) & 3
+        b.adb.phase = if operation == 3 { 2 } else if operation == 2 { 3 } else { 0 }
+        b.adb.response.clear()
+        b.adb.listen_count = 0
+        if b.adb.phase == 2 { b.adb.bus_due = b.cycles + 17000 }
+        if operation == 0 {
+            if (b.adb.command & 3) == 0 {
+                b.adb.keyboard_address = 2
+                b.adb.mouse_address = 3
+            }
+            // Reset holds the ADB bus low for 3 ms; Flush and reserved
+            // commands still take a command time before the next phase.
+            b.adb.bus_due = b.cycles + (if (b.adb.command & 3) == 0 { 23500 } else { 15000 })
+        }
+    } else if b.adb.phase == 2 {
+        b.via.shift = if b.adb.pos < b.adb.response.len() {
+            b.adb.response[b.adb.pos].to_u64()
+        } else { 255 }
+        b.adb.pos += 1
+    } else if b.adb.phase == 3 {
+        if b.adb.listen_count == 0 { b.adb.listen_first = b.via.shift }
+        b.adb.listen_count += 1
+        b.via.shift = 255
+    }
+    b.via.ifr |= 4
+}

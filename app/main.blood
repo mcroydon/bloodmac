@@ -6,8 +6,8 @@ priv fn hex(x: u64, digits: u64) -> str {
     std.text.fmt_hex_u64_upper(x, digits)
 }
 
-priv fn inspect(move image: Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError, macplus.Fault } {
-    let b = macplus.plus(move image)?
+priv fn inspect(move image: Vec<u8>, model: macplus.Model) needs { std.sys.Stdio } fails { std.sys.IoError, macplus.Fault } {
+    let b = macplus.machine(move image, model)?
     b.tracing = true
     let c = macplus.reset(mut b)?
     std.sys.Stdio.write_out("SP=${hex(c.a[7],8)} PC=${hex(c.pc,8)}\n")?
@@ -23,9 +23,9 @@ priv fn inspect(move image: Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoE
     }
 }
 
-priv fn boot(move image: Vec<u8>, limit: u64, prefix: str, disk: [u8]) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, macplus.Fault } {
-    let b = macplus.plus(move image)?
-    if !disk.is_empty() { b.drive.media = macplus.encode_disk(disk) }
+priv fn boot(move image: Vec<u8>, model: macplus.Model, limit: u64, prefix: str, disk: [u8]) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, macplus.Fault } {
+    let b = macplus.machine(move image, model)?
+    if !disk.is_empty() { macplus.mount_disk(mut b.drive, disk) }
     b.capture_audio = !prefix.is_empty()
     if !prefix.is_empty() { b.raster = Vec.filled(21888, 0) }
     let c = macplus.reset(mut b)?
@@ -35,7 +35,7 @@ priv fn boot(move image: Vec<u8>, limit: u64, prefix: str, disk: [u8]) needs { s
         let op = c.ir
         let result = try macplus.step(mut c, mut b)
         if result is .Err(e) {
-            std.sys.Stdio.write_out("instructions=$executed cycles=${b.cycles} PC=${hex(pc,8)} IR=${hex(op,4)} SR=${hex(c.sr,4)}\n")?
+            std.sys.Stdio.write_out("instructions=$executed cycles=${b.cycles} PC=${hex(pc,8)} IR=${hex(op,4)} SR=${hex(c.sr,4)} SP=${hex(c.a[7],8)} A0=${hex(c.a[0],8)} A1=${hex(c.a[1],8)} D0=${hex(c.d[0],8)} overlay=${b.overlay}\n")?
             fail e
         }
         executed += 1
@@ -59,51 +59,102 @@ priv fn benchmark() needs { std.sys.Stdio } fails { std.sys.IoError, macplus.Fau
     std.sys.Stdio.write_out("10000000 instructions, $cycles cycles, $elapsed ns, ${cycles * 1000 / elapsed} MHz (synthetic CPU/bus only), PC=${hex(c.pc,8)} RAM=${hex(macplus.word_at(b.ram,0),4)}\n")?
 }
 
+priv fn probe_se30(rom: str, video: str, limit: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let image = std.sys.Fs.read(rom)?
+    let video_image = std.sys.Fs.read(video)?
+    try {
+        let b = mac30.machine(move image, move video_image)?
+        let c = mac30.reset(b)?
+        for n in 0..limit {
+            let pc = c.pc
+            let op = mac30.read(b, pc, 2)?
+            let outcome = try mac30.step(mut c, mut b)
+            if outcome is .Err(error) {
+                let detail = match error {
+                    mac30.Fault.Unmapped(addr) => "unmapped address ${hex(addr,8)}",
+                    mac30.Fault.Alignment(addr) => "misaligned fetch ${hex(addr,8)}",
+                    mac30.Fault.ReadOnly(addr) => "read-only address ${hex(addr,8)}",
+                    mac30.Fault.Unsupported(_) => "unsupported instruction",
+                    mac30.Fault.InvalidRom => "invalid ROM",
+                }
+                std.sys.Stdio.write_out("stopped after $n instructions: PC=${hex(pc,8)} opcode=${hex(op,4)} overlay=${b.overlay}: $detail\n")?
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out("instructions=$limit PC=${hex(c.pc,8)} VBR=${hex(c.vbr,8)} overlay=${b.overlay}\n")?
+        0
+    } catch {
+        mac30.Fault.InvalidRom => { std.sys.Stdio.eprintln("expected 256 KiB SE/30 ROM and 8 KiB video ROM"); 2 },
+        mac30.Fault.Unmapped(addr) | mac30.Fault.Alignment(addr) => {
+            std.sys.Stdio.eprintln("SE/30 fetch error at ${hex(addr,8)}")
+            1
+        },
+        mac30.Fault.ReadOnly(_) | mac30.Fault.Unsupported(_) => { 1 },
+        _ => ?,
+    }
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, ui.WindowHost, CursorHost } {
         let args = std.os.args()
+        let model: macplus.Model = .Plus
+        if args.len() > 0 && args[0] == "--model" {
+            if args.len() < 2 { std.sys.Stdio.eprintln("expected --model plus, 512ke, 128k, 512k, se or se-fdhd"); return 2 }
+            if args[1] == "512ke" { model = .Mac512Ke }
+            else if args[1] == "128k" { model = .Mac128K }
+            else if args[1] == "512k" { model = .Mac512K }
+            else if args[1] == "se" { model = .SE }
+            else if args[1] == "se-fdhd" { model = .SeFdhd }
+            else if args[1] != "plus" { std.sys.Stdio.eprintln("unknown model (use plus, 512ke, 128k, 512k, se or se-fdhd)"); return 2 }
+            args = args.slice(2, args.len())
+        }
         try {
             if args.len() == 0 {
-                inspect(macplus.diagnostic())?
+                inspect(macplus.diagnostic(), model)?
             } else if args.len() == 1 && args[0] == "--version" {
                 std.sys.Stdio.write_out("bloodmac $VERSION\n")?
             } else if args.len() == 1 && args[0] == "--help" {
-                std.sys.Stdio.write_out("bloodmac $VERSION\nusage: bloodmac [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH | ui-test ROM IMAGE OUTPUT]\n")?
+                std.sys.Stdio.write_out("bloodmac $VERSION\nusage: bloodmac [--model plus|512ke|128k|512k|se|se-fdhd] [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH | ui-test ROM IMAGE OUTPUT]\n")?
+                std.sys.Stdio.write_out("       bloodmac se30-probe ROM VIDEO_ROM STEPS\n")?
+            } else if args.len() == 4 && args[0] == "se30-probe" {
+                let limit = std.num.parse_u64(args[3]) ?? 0
+                if limit == 0 { return 2 }
+                return probe_se30(args[1], args[2], limit)?
             } else if args.len() == 1 && args[0] == "bench" {
                 benchmark()?
             } else if args.len() == 2 && args[0] == "rom" {
-                inspect(std.sys.Fs.read(args[1])?)?
+                inspect(std.sys.Fs.read(args[1])?, model)?
             } else if (args.len() == 2 || args.len() == 3) && args[0] == "boot" {
                 let limit = if args.len() == 3 { std.num.parse_u64(args[2]) ?? 0 } else { 10000000 }
                 if limit == 0 { return 2 }
-                boot(std.sys.Fs.read(args[1])?, limit, "", [])?
+                boot(std.sys.Fs.read(args[1])?, model, limit, "", [])?
             } else if args.len() == 4 && args[0] == "capture" {
                 let limit = std.num.parse_u64(args[2]) ?? 0
                 if limit == 0 || limit > 100000000 || args[3].is_empty() { return 2 }
-                boot(std.sys.Fs.read(args[1])?, limit, args[3], [])?
+                boot(std.sys.Fs.read(args[1])?, model, limit, args[3], [])?
             } else if args.len() == 5 && args[0] == "disk" {
                 let limit = std.num.parse_u64(args[3]) ?? 0
                 if limit == 0 || limit > 100000000 || args[4].is_empty() { return 2 }
                 let disk = std.sys.Fs.read(args[2])?
-                if disk.len() != 819200 {
-                    std.sys.Stdio.eprintln("expected a raw 800 KiB disk image")
+                if !model.accepts_disk(disk.len()) {
+                    std.sys.Stdio.eprintln("disk image size does not match selected machine")
                     return 2
                 }
-                boot(std.sys.Fs.read(args[1])?, limit, args[4], disk)?
+                boot(std.sys.Fs.read(args[1])?, model, limit, args[4], disk)?
             } else if (args.len() == 3 && args[0] == "play") ||
                 (args.len() == 4 && args[0] == "ui-test" && !args[3].is_empty()) {
                 let disk = std.sys.Fs.read(args[2])?
-                if disk.len() != 819200 {
-                    std.sys.Stdio.eprintln("expected a raw 800 KiB disk image")
+                if !model.accepts_disk(disk.len()) {
+                    std.sys.Stdio.eprintln("disk image size does not match selected machine")
                     return 2
                 }
                 let check = if args.len() == 4 { args[3] } else { "" }
-                return play(std.sys.Fs.read(args[1])?, disk, check)?
+                return play(std.sys.Fs.read(args[1])?, model, disk, check)?
             } else if args.len() == 2 && args[0] == "vectors" {
                 let data = std.sys.Fs.read(args[1])?
                 if !vectors(data)? { return 1 }
             } else {
-                std.sys.Stdio.eprintln("usage: bloodmac [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH]")
+                std.sys.Stdio.eprintln("usage: bloodmac [--model plus|512ke|128k|512k|se|se-fdhd] [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH]")
                 return 2
             }
         } catch {
@@ -128,7 +179,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 return 1
             },
             macplus.Fault.InvalidRom => {
-                std.sys.Stdio.eprintln("expected a 128 KiB Macintosh Plus ROM")
+                std.sys.Stdio.eprintln("ROM size does not match selected machine")
                 return 1
             },
             _ => ?,

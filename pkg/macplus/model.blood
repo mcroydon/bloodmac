@@ -1,0 +1,46 @@
+namespace macplus
+
+/// Compact 68000 machines with original, extended, or SE ROM and GCR drive.
+/// A model is only considered boot-supported after its own ROM regression.
+@derive(Copy, Eq)
+pub enum Model {
+    Plus,
+    Mac512Ke,
+    Mac128K,
+    Mac512K,
+    SE,
+    SeFdhd,
+}
+
+pub fn Model.ram_size(model: Model) -> u64 {
+    match model {
+        .Plus => 1048576,
+        .Mac512Ke => 524288,
+        .Mac128K => 131072,
+        .Mac512K => 524288,
+        .SE => 4194304,
+        .SeFdhd => 4194304,
+    }
+}
+
+pub fn Model.has_scsi(model: Model) -> bool {
+    model == .Plus || model.is_se()
+}
+
+pub fn Model.is_se(model: Model) -> bool {
+    model == .SE || model == .SeFdhd
+}
+
+pub fn Model.rom_size(model: Model) -> u64 {
+    if model.is_se() { 262144 }
+    else if model == .Mac128K || model == .Mac512K { 65536 }
+    else { 131072 }
+}
+
+pub fn Model.disk_size(model: Model) -> u64 {
+    if model == .Mac128K || model == .Mac512K { 409600 } else { 819200 }
+}
+
+pub fn Model.accepts_disk(model: Model, size: u64) -> bool {
+    size == model.disk_size() || (model == .SeFdhd && size == 1474560)
+}

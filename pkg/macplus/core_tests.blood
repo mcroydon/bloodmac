@@ -33,6 +33,81 @@ test "24 bit bus and overlay switch" {
     assert read_word(mut b, 0x400000, 6)? == 0x6f
 }
 
+test "512Ke has half a MiB of mirrored RAM and ROM where the Plus exposes SCSI" {
+    let ke = machine(diagnostic(), .Mac512Ke)?
+    assert ke.ram.len() == 524288 && !ke.model.has_scsi()
+    assert read_word(mut ke, 0x400000, 6)? == read_word(mut ke, 0x440000, 6)?
+    ke.overlay = false
+    assert read_word(mut ke, 0x440000, 6)? == read_word(mut ke, 0x400000, 6)?
+    write_word(mut ke, 0x600000, 0x1234, 5)?
+    assert read_word(mut ke, 0x680000, 5)? == 0x1234
+    assert read_word(mut ke, 0x80000, 5)? == 0x1234
+    let held = ke.latch
+    assert read_word(mut ke, 0x580000, 5)? == held
+    write_byte(mut ke, 0x580001, 1, 5)?
+    write_word(mut ke, 0x580000, 0x4567, 5)?
+    assert ke.scsi.initiator == 0
+}
+
+test "original 64 KiB ROM machines map their own RAM and ignore ROM writes" {
+    let rom = diagnostic().slice(0, 65536)
+    assert (try machine(diagnostic(), .Mac128K)).is_err()
+    let b = machine(move rom, .Mac128K)?
+    assert b.ram.len() == 131072 && b.rom.len() == 65536
+    assert b.drive.sides == 1 && b.model.disk_size() == 409600
+    let original = read_word(mut b, 0x4034ae, 6)?
+    write_byte(mut b, 0x4034ae, 255, 5)?
+    write_word(mut b, 0x4034ae, 0xffff, 5)?
+    assert read_word(mut b, 0x4034ae, 6)? == original
+    assert read_word(mut b, 0x410000, 6)? == read_word(mut b, 0x400000, 6)?
+    b.overlay = false
+    write_word(mut b, 0x600000, 0x1234, 5)?
+    assert read_word(mut b, 0x620000, 5)? == 0x1234
+    assert read_word(mut b, 0, 5)? == 0x1234
+    let ke = machine(diagnostic().slice(0, 65536), .Mac512K)?
+    assert ke.ram.len() == 524288 && ke.drive.sides == 1
+}
+
+test "SE ROM overlay and revised peripheral map" {
+    let b = machine(Vec.filled(262144, 0), .SE)?
+    assert b.ram.len() == 4194304 && b.drive.sides == 2 && b.model.has_scsi()
+    assert read_word(mut b, 0, 6)? == 0
+    assert b.overlay
+    assert read_word(mut b, 0x400000, 6)? == 0
+    assert !b.overlay
+    write_word(mut b, 0, 0x1234, 5)?
+    assert read_word(mut b, 0, 5)? == 0x1234
+    let rom = read_word(mut b, 0x400000, 6)?
+    assert read_word(mut b, 0x420000, 6)? == rom
+    let held = b.latch
+    assert read_word(mut b, 0x440000, 5)? == held
+    assert read_byte(mut b, 0x5ff010, 5)? == 0
+    assert read_byte(mut b, 0x5ff011, 5)? == (b.latch & 255)
+    write_byte(mut b, 0x5ff010, 0, 5)?
+    write_byte(mut b, 0x5ff011, 0, 5)?
+    assert read_word(mut b, 0x600000, 5)? == b.latch
+    assert read_word(mut b, 0x800000, 5)? == b.latch
+}
+
+test "SE FDHD uses a separate ROM and the SE bus with an 800K GCR drive" {
+    assert (try machine(Vec.filled(131072, 0), .SeFdhd)).is_err()
+    let b = machine(Vec.filled(262144, 0), .SeFdhd)?
+    assert b.model.is_se() && b.model.has_scsi()
+    assert b.ram.len() == 4194304 && b.drive.sides == 2
+    assert b.model.disk_size() == 819200
+    let _ = read_word(mut b, 0x400000, 6)?
+    assert !b.overlay
+}
+test "Plus SCSI decode and 1 MiB RAM mapping are unchanged" {
+    let b = plus(diagnostic())?
+    assert b.ram.len() == 1048576 && b.model.has_scsi()
+    b.overlay = false
+    write_byte(mut b, 0x580011, 0x19, 5)?
+    assert b.scsi.initiator == 0x19
+    assert read_byte(mut b, 0x580010, 5)? == 0x19
+    assert read_word(mut b, 0x440000, 6)? == b.latch
+}
+
 test "a taken word branch flushes both prefetch slots" {
     let image = diagnostic()
     put_word(mut image, 8, 0x6000)

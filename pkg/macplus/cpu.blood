@@ -190,6 +190,8 @@ pub fn reset(mut b: Bus) -> Cpu fails { Fault } {
     rtc_pins(mut b.rtc, 7, 0)
     b.via = Via {}
     b.iwm = Iwm {}
+    b.swim = Swim {}
+    b.adb = Adb {}
     b.audio.clear()
     b.next_sample = 256
     set_ipl(mut b, 0)
@@ -1113,6 +1115,7 @@ pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
             b.scc = new_scc()
             b.scsi = Scsi {}
             b.iwm = Iwm {}
+            b.swim = Swim {}
             b.cycles += 128
             advance(mut c, mut b)?
         }

@@ -1,4 +1,4 @@
-This is a Blood workspace. `pkg/macplus` is the capability-free machine;
+This is a Blood workspace. `pkg/macplus` is the capability-free compact-machine core;
 `app` owns the CLI, native UI, file access and platform integration.
 Run Blood commands sequentially from the root. Build with `sh scripts/build.sh`.
 Never stage ROMs, disk images, captures, fixture payloads or generated binaries.

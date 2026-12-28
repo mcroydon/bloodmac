@@ -94,6 +94,12 @@ priv fn follow(mut b: macplus.Bus, mut p: Pointer, mut c: macplus.Cpu) fails { m
     }
     let nx = if dx > 64 { 32 } else { (dx + 1) / 2 }
     let ny = if dy > 64 { 32 } else { (dy + 1) / 2 }
+    if b.model.is_se() {
+        macplus.adb_motion(mut b,
+            if tx > x { nx.to_i64() } else { 0 - nx.to_i64() },
+            if ty > y { ny.to_i64() } else { 0 - ny.to_i64() })
+        return
+    }
     for i in 0..32 {
         if i >= nx && i >= ny { break }
         if b.scc.pending == 0 {
@@ -105,12 +111,20 @@ priv fn follow(mut b: macplus.Bus, mut p: Pointer, mut c: macplus.Cpu) fails { m
     }
 }
 
-pub fn play(move image: Vec<u8>, disk: [u8], check: str) -> u8 needs { ui.WindowHost, CursorHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, std.sys.IoError } {
-    let b = macplus.plus(move image)?
-    b.drive.media = macplus.encode_disk(disk)
+pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str) -> u8 needs { ui.WindowHost, CursorHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, std.sys.IoError } {
+    let b = macplus.machine(move image, model)?
+    macplus.mount_disk(mut b.drive, disk)
     b.raster = Vec.filled(21888, 0)
     let c = macplus.reset(mut b)?
-    let sh = ui.Window.open(1024.0, 684.0 + TITLE_HEIGHT, "Bloodmac — Macintosh Plus", .Dark, .Standard { min_w_pt: 512.0, min_h_pt: 342.0 + TITLE_HEIGHT })
+    let title = match model {
+        .Plus => "Bloodmac — Macintosh Plus",
+        .Mac512Ke => "Bloodmac — Macintosh 512Ke",
+        .Mac128K => "Bloodmac — Macintosh 128K",
+        .Mac512K => "Bloodmac — Macintosh 512K",
+        .SE => "Bloodmac — Macintosh SE",
+        .SeFdhd => "Bloodmac — Macintosh SE FDHD",
+    }
+    let sh = ui.Window.open(1024.0, 684.0 + TITLE_HEIGHT, title, .Dark, .Standard { min_w_pt: 512.0, min_h_pt: 342.0 + TITLE_HEIGHT })
     if !sh.is_open() { std.sys.Stdio.eprintln("Could not open the Blood window"); return 2 }
     defer sh.close()
     defer CursorHost.update(0.0, 0.0, 0.0, 0.0)
@@ -121,6 +135,8 @@ pub fn play(move image: Vec<u8>, disk: [u8], check: str) -> u8 needs { ui.Window
     let p = Pointer { buttons: [] }
     let held: u64 = 0
     let frame: u64 = 0
+    let hd_check = !check.is_empty() && b.drive.high_density
+    let early_check = !check.is_empty() && model == .Mac128K
     let deadline = std.perf.now_ns()
     let turbo = true
     loop {
@@ -169,17 +185,40 @@ pub fn play(move image: Vec<u8>, disk: [u8], check: str) -> u8 needs { ui.Window
         if check.is_empty() { CursorHost.update(d.left, d.top, d.w, d.h) }
         // The optional UI regression drives the same mouse and key queues
         // without relying on desktop automation or guest memory writes.
-        if !check.is_empty() && (frame == 4600 || frame == 5600) {
-            let x: i32 = if frame == 4600 { 470 } else { 44 }
-            let y: i32 = if frame == 4600 { 41 } else { 155 }
+        let open_disk = frame == (if hd_check { 7000 } else { 4600 })
+        let open_editor = !early_check && frame == (if hd_check { 8000 } else { 5600 })
+        let select_folder = early_check && frame == 5600
+        if !check.is_empty() && (open_disk || open_editor || select_folder) {
+            let x: i32 = if open_disk { 470 } else if select_folder { 63 } else if hd_check { 51 } else { 44 }
+            let y: i32 = if open_disk { 41 } else if select_folder { 154 } else if hd_check { 224 } else { 155 }
             let original = Display { image: d.image }
-            for _ in 0..2 {
+            let clicks: u64 = if select_folder { 1 } else { 2 }
+            for _ in 0..clicks {
                 let host_y = TITLE_HEIGHT.to_i32() * 16 + y * 32 + 8
                 pointer_event(mut p, original, 4, x * 32 + 8, host_y)
                 pointer_event(mut p, original, 5, x * 32 + 8, host_y)
             }
         }
-        if !check.is_empty() && frame == 8400 {
+        if early_check {
+            // Finder 1.1 has no TeachText. Confirm a real keyboard inquiry
+            // delivers both edges to the guest OS's KeyMap.
+            let code = macplus.text_key(111)
+            let keymap = 0x174 + code / 8
+            let mask: u8 = (1 << (code & 7)).to_u8()
+            if frame == 8000 { macplus.key_change(mut b, mut held, code, true) }
+            if frame == 8012 {
+                if (b.ram[keymap] & mask) == 0 {
+                    std.sys.Stdio.eprintln("Finder did not receive the 128K key press")
+                    return 1
+                }
+                macplus.key_change(mut b, mut held, code, false)
+            }
+            if frame == 8024 && (b.ram[keymap] & mask) != 0 {
+                std.sys.Stdio.eprintln("Finder did not receive the 128K key release")
+                return 1
+            }
+        }
+        if !check.is_empty() && !early_check && frame == (if hd_check { 10000 } else { 8400 }) {
             let sample = "hello from bloodmac"
             for i in 0..sample.len() {
                 let code = macplus.text_key(sample.byte(i).to_u64())
@@ -199,7 +238,7 @@ pub fn play(move image: Vec<u8>, disk: [u8], check: str) -> u8 needs { ui.Window
         scene.invalidate()
         let kind = scene.step_host_with(d, mut sh, draw_display)
         let _ = sh.present(mut scene, kind, true)
-        if !check.is_empty() && frame >= 9000 {
+        if !check.is_empty() && frame >= (if hd_check { 10600 } else { 9000 }) {
             std.sys.Fs.write(check, macplus.screen(b))?
             let size = sh.pixel_size()
             let pixels: Vec<u8> = Vec.filled(size.w.to_u64() * size.h.to_u64() * 4, 0)

@@ -1,0 +1,63 @@
+namespace mac30
+
+test "SE/30 validates both original ROM chips before power on" {
+    assert (try machine(Vec.filled(262144, 0), Vec.filled(8191, 0))).is_err()
+    assert (try machine(Vec.filled(131072, 0), Vec.filled(8192, 0))).is_err()
+}
+
+test "SE/30 uses 32-bit ROM overlay and does not mirror RAM across 16MB" {
+    let rom: Vec<u8> = Vec.filled(262144, 0)
+    rom[0] = 0x00
+    rom[1] = 0x40
+    rom[2] = 0x10
+    rom[3] = 0x00
+    let b = machine(rom, Vec.filled(8192, 0))?
+    assert read(b, 0, 4)? == 0x00401000
+    assert read(b, 0x40000000, 4)? == 0x00401000
+    assert (try write(mut b, 0, 1, 0x55)).is_err()
+    assert read(b, 0x50f01e00, 1)? == 255
+    write(mut b, 0x50f00600, 1, 16)?
+    assert !b.overlay
+    write(mut b, 1, 4, 0x12345678)?
+    assert read(b, 1, 4)? == 0x12345678
+    assert read(b, 0x40040000, 4)? == 0x00401000
+    assert read(b, 0x01000000, 1)? == 255
+    write(mut b, 0x01000000, 1, 0)?
+    assert read(b, 0x01000000, 1)? == 255 && read(b, 1, 4)? == 0x12345678
+    assert (try read(b, 0x50000a00, 1)).is_err() // VIA1 T1 is not implemented.
+}
+
+test "SE/30 built-in slot E mirrors VRAM but not its separate video ROM" {
+    let video: Vec<u8> = Vec.filled(8192, 0)
+    video[0] = 0xab
+    video[1] = 0xcd
+    let b = machine(Vec.filled(262144, 0), video)?
+    assert read(b, 0xfefe0000, 2)? == 0xabcd
+    write(mut b, 0xfe000000, 2, 0x1234)?
+    assert read(b, 0xfee00000, 2)? == 0x1234
+    assert read(b, 0xfe000000, 2)? == 0x1234
+    assert (try read(b, 0xfe100000, 1)).is_err()
+    assert (try read(b, 0xf9000000, 1)).is_err()
+}
+
+test "SE/30 peripheral mirrors reach SCSI and SWIM" {
+    let b = machine(Vec.filled(262144, 0), Vec.filled(8192, 0))?
+    write(mut b, 0x50f10010, 1, 128)?
+    assert read_data(mut b, 0x50010040, 1)? == 128
+    let _ = read_data(mut b, 0x50f17a00, 1)? // Q6 high.
+    let modes: [u64; 4] = [0x57, 0x17, 0x57, 0x57]
+    for byte in modes {
+        write(mut b, 0x50f17e00, 1, byte)?
+    }
+    assert read_data(mut b, 0x50016c00, 1)? == 64
+}
+
+test "SE/30 ASC splits long writes across byte-wide wavetable registers" {
+    let b = machine(Vec.filled(262144, 0), Vec.filled(8192, 0))?
+    assert read_data(mut b, 0x50f14800, 1)? == 0
+    write(mut b, 0x50f14801, 1, 2)?
+    write(mut b, 0x50f14000, 4, 0x12345678)?
+    assert read_data(mut b, 0x50014000, 4)? == 0x12345678
+    write(mut b, 0x50f14814, 4, 0x00000100)?
+    assert read_data(mut b, 0x50014814, 4)? == 0x100
+}
