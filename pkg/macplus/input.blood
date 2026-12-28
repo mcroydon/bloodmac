@@ -1,0 +1,58 @@
+namespace macplus
+
+pub fn keyboard_reply(mut b: Bus) -> u64 {
+    let cmd = b.via.shift
+    if cmd == 0x16 { return 3 }
+    if cmd == 0x36 { return 0x7d }
+    if cmd != 16 && cmd != 20 { return 0 }
+    if b.key_index == b.keys.len() { return 0x7b }
+    let code = b.keys[b.key_index].to_u64()
+    b.key_index += 1
+    if b.key_index == b.keys.len() {
+        b.keys.clear()
+        b.key_index = 0
+    }
+    code
+}
+
+// One edge on each axis. DCD is phase one, VIA PB4/PB5 phase two.
+// The ROM samples both phases in its level-two handler.
+pub fn mouse_edge(mut b: Bus, axis: u64, positive: bool) {
+    let horizontal = axis == 0
+    let flag: u64 = if horizontal { 2 } else { 1 }
+    let pin: u64 = if horizontal { 16 } else { 32 }
+    let base: u64 = if horizontal { 16 } else { 0 }
+    let old = (b.scc.dcd & flag) != 0
+    if old == (positive == horizontal) { b.via.inputs_b |= pin }
+    else { b.via.inputs_b &= 255 ^ pin }
+    b.scc.dcd ^= flag
+    if (b.scc.registers[base + 1] & 1) != 0 && (b.scc.registers[base + 15] & 8) != 0 {
+        b.scc.pending |= flag
+    }
+}
+
+pub fn mouse_button(mut b: Bus, down: bool) {
+    if down { b.via.inputs_b &= 247 } else { b.via.inputs_b |= 8 }
+}
+
+// Blood's macOS host sends printable key-downs as Unicode and releases
+// as hardware codes. The M0110 protocol uses the US physical layout.
+pub fn text_key(ch: u64) -> u64 {
+    let lower = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+    if lower == 32 { return 49 }
+    let keys = "asdfhgzxcv bqweryt123465=97-80]ou[ip lj'k;\\,/nm.  `"
+    for i in 0..keys.len() { if keys.byte(i).to_u64() == lower { return i } }
+    let shifted = "!@#$^%+(&_*)}  {"
+    for i in 0..shifted.len() { if shifted.byte(i).to_u64() == lower { return 18 + i } }
+    let punctuation = "\" :|<?  >  ~"
+    for i in 0..punctuation.len() { if punctuation.byte(i).to_u64() == lower { return 39 + i } }
+    255
+}
+
+pub fn key_change(mut b: Bus, mut held: u64, code: u64, down: bool) {
+    if code > 58 { return }
+    let mask: u64 = 1 << code
+    if ((held & mask) != 0) == down { return }
+    held ^= mask
+    b.keys.push((code * 2 + 1 + (if down { 0 } else { 128 })).to_u8())
+}

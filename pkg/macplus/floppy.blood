@@ -1,0 +1,139 @@
+namespace macplus
+
+// Macintosh 800K GCR, checked against Snow's floppy/src/macformat.rs (MIT).
+// Store decoded sync bytes and encoded disk bytes in rotational order.
+// Each sector occupies 765 byte times, including both gaps.
+priv fn group(mut out: Vec<u8>, table: [u8], a: u64, b: u64, c: u64, short: bool) {
+    let top = ((a & 192) >> 2) | ((b & 192) >> 4) | ((c & 192) >> 6)
+    out.push(table[top])
+    out.push(table[a & 63])
+    out.push(table[b & 63])
+    if !short { out.push(table[c & 63]) }
+}
+
+priv fn sector(mut out: Vec<u8>, table: [u8], data: [u8], track: u64, side: u64, id: u64) {
+    let high = (side << 5) | (track >> 6)
+    let low = track & 63
+    for _ in 0..36 { out.push(255) }
+    out.push(0xd5); out.push(0xaa); out.push(0x96)
+    out.push(table[low]); out.push(table[id]); out.push(table[high])
+    out.push(table[34]); out.push(table[low ^ id ^ high ^ 34])
+    out.push(0xde); out.push(0xaa)
+    for _ in 0..8 { out.push(255) }
+    out.push(0xd5); out.push(0xaa); out.push(0xad); out.push(table[id])
+    // Raw images omit the 12-byte tag. Four zero groups leave all sums zero.
+    for _ in 0..16 { out.push(table[0]) }
+    let a: u64 = 0
+    let b: u64 = 0
+    let c: u64 = 0
+    for i in 0..171 {
+        let x = data[3 * i].to_u64()
+        let y = data[3 * i + 1].to_u64()
+        let carry = c >> 7
+        c = ((c << 1) & 255) | carry
+        a += x + carry
+        b += y + (a >> 8)
+        a &= 255
+        let last = i == 170
+        let z = if last { 0 } else { data[3 * i + 2].to_u64() }
+        group(mut out, table, x ^ c, y ^ a, if last { 0 } else { z ^ b }, last)
+        if !last { c = (c + z + (b >> 8)) & 255 }
+        b &= 255
+    }
+    group(mut out, table, a, b, c, false)
+    out.push(0xde); out.push(0xaa); out.push(255); out.push(255)
+}
+
+pub fn encode_disk(data: [u8]) -> Vec<u8> {
+    assert data.len() == 819200
+    let table: Vec<u8> = [
+        0x96,0x97,0x9a,0x9b,0x9d,0x9e,0x9f,0xa6,0xa7,0xab,0xac,0xad,0xae,0xaf,0xb2,0xb3,
+        0xb4,0xb5,0xb6,0xb7,0xb9,0xba,0xbb,0xbc,0xbd,0xbe,0xbf,0xcb,0xcd,0xce,0xcf,0xd3,
+        0xd6,0xd7,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf,0xe5,0xe6,0xe7,0xe9,0xea,0xeb,0xec,
+        0xed,0xee,0xef,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff,
+    ]
+    let out: Vec<u8> = []
+    let base: u64 = 0
+    for track in 0..80 {
+        let count = 12 - track / 16
+        for side in 0..2 {
+            for slot in 0..count {
+                let id = slot / 2 + (slot & 1) * ((count + 1) / 2)
+                let offset = (base + id) * 512
+                sector(mut out, table, data[offset..offset + 512], track, side, id)
+            }
+            base += count
+        }
+    }
+    assert out.len() == 1600 * 765
+    out
+}
+
+pub struct Drive {
+    media: Vec<u8>,
+    track: u64 = 0,
+    down: bool = false,
+    motor: bool = false,
+    switched: bool = false,
+    ready: u64 = 0,
+    stepped: u64 = 0,
+    start: u64 = 0,
+    consumed: u64 = 0,
+    reads: u64 = 0,
+}
+
+pub fn strobe(mut d: Drive, reg: u64, now: u64) {
+    match reg {
+        0 => { d.down = false },
+        8 => { d.down = true },
+        2 => {
+            if d.down && d.track > 0 { d.track -= 1 }
+            if !d.down && d.track < 79 { d.track += 1 }
+            d.stepped = now + 7834
+        },
+        4 => {
+            if !d.motor {
+                d.motor = true
+                d.start = now
+                d.consumed = 0
+                d.ready = now + 3133440
+            }
+        },
+        9 => { d.switched = false },
+        12 => { d.motor = false },
+        14 => {
+            if !d.media.is_empty() { d.switched = true }
+            d.media.clear()
+            d.motor = false
+        },
+        _ => {},
+    }
+}
+
+pub fn sense(d: Drive, reg: u64, now: u64) -> bool {
+    match reg {
+        0 => d.down,
+        1 => d.media.is_empty(),
+        2 => now >= d.stepped,
+        4 => !d.motor || d.media.is_empty(),
+        5 => d.track != 0,
+        6 => d.switched,
+        7 => d.motor && (((now - d.start) * 120 / (128 * 765 * (12 - d.track / 16))) & 1) != 0,
+        12 => true,
+        13 => d.motor && now < d.ready,
+        15 => true,
+        _ => false,
+    }
+}
+
+pub fn disk_byte(mut d: Drive, side: u64, now: u64) -> u64 {
+    if !d.motor || d.media.is_empty() || now < d.ready || now < d.stepped { return 0 }
+    let position = (now - d.start) / 128
+    if position == d.consumed { return 0 }
+    d.consumed = position
+    d.reads += 1
+    let zone = d.track / 16
+    let count = 12 - zone
+    let base = 16 * zone * (25 - zone) + (2 * (d.track & 15) + side) * count
+    d.media[base * 765 + position % (765 * count)].to_u64()
+}

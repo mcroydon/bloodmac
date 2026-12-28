@@ -1,0 +1,180 @@
+namespace macplus
+
+test "reset vectors and two word prefetch" {
+    let b = plus(diagnostic())?
+    b.tracing = true
+    let c = reset(mut b)?
+    assert c.pc == 0x400008 && c.a[7] == 0x6ffffc
+    assert c.ir == 0x41f9 && c.next_word == 0x60 && c.sr == 0x2700
+    assert b.trace.len() == 6 && b.cycles == 40
+    assert b.trace[4].address == c.pc && b.trace[5].address == c.pc + 2
+}
+
+test "diagnostic loop writes exactly 512 bytes in big endian bus order" {
+    let b = plus(diagnostic())?
+    let c = reset(mut b)?
+    b.tracing = true
+    for _ in 0..260 { step(mut c, mut b)? }
+    assert c.pc == 0x400008 && c.d[1] == 65535 && c.a[0] == 0x600200
+    assert b.cycles == 40 + 12 + 8 + 128 * 12 + 127 * 10 + 14 + 10
+    assert b.trace[5].write && b.trace[5].address == 0x600000 && b.trace[5].fc == 5
+    assert b.trace[6].write && b.trace[6].address == 0x600002
+    for i in 0..512 { assert b.ram[i] == 255 }
+    assert b.ram[512] == 0
+}
+
+test "24 bit bus and overlay switch" {
+    let b = plus(diagnostic())?
+    write_word(mut b, 0xff600000, 0x1234, 5)?
+    assert read_word(mut b, 0, 6)? == 0x6f
+    b.overlay = false
+    assert read_word(mut b, 0, 5)? == 0x1234
+    assert b.ram[0] == 0x12 && b.ram[1] == 0x34
+    assert read_word(mut b, 0x400000, 6)? == 0x6f
+}
+
+test "a taken word branch flushes both prefetch slots" {
+    let image = diagnostic()
+    put_word(mut image, 8, 0x6000)
+    put_word(mut image, 10, 4)
+    let b = plus(move image)?
+    let c = reset(mut b)?
+    b.tracing = true
+    step(mut c, mut b)?
+    assert c.pc == 0x40000e && c.ir == 0x70ff && c.next_word == 0x727f
+    assert b.trace.len() == 2 && b.trace[0].cycle == 42 && b.trace[1].cycle == 46
+}
+
+test "MOVEM reads RAM in mask order with an extra final bus cycle" {
+    let image = diagnostic()
+    put_word(mut image, 8, 0x4cf9)
+    put_word(mut image, 10, 0x0101)
+    put_word(mut image, 12, 0x0060)
+    put_word(mut image, 14, 0)
+    let b = plus(move image)?
+    put_word(mut b.ram, 0, 0x1234)
+    put_word(mut b.ram, 2, 0xabcd)
+    put_word(mut b.ram, 6, 0x5678)
+    let c = reset(mut b)?
+    b.tracing = true
+    step(mut c, mut b)?
+    assert c.d[0] == 0x1234abcd && c.a[0] == 0x5678
+    assert b.cycles == 76 && c.pc == 0x400010
+    assert b.trace[2].address == 0x400010
+    assert b.trace[3].address == 0x600000 && b.trace[7].address == 0x600008
+    assert b.trace[8].address == 0x400012
+}
+
+test "odd word writes stop before touching the bus" {
+    let b = plus(diagnostic())?
+    let result = try write_word(mut b, 0x600001, 0xffff, 5)
+    assert result.is_err()
+    assert b.cycles == 0 && b.ram[1] == 0
+}
+
+test "unsupported instruction leaves the PC at the fault" {
+    let image = diagnostic()
+    put_word(mut image, 8, 0x4e74)
+    let b = plus(move image)?
+    let c = reset(mut b)?
+    let result = try step(mut c, mut b)
+    assert result.is_err()
+    assert c.pc == 0x400008 && b.cycles == 40
+}
+
+test "STOP waits for an unmasked interrupt and stacks the following PC" {
+    let image = diagnostic()
+    put_word(mut image, 8, 0x4e72)
+    put_word(mut image, 10, 0x2100)
+    let b = plus(move image)?
+    let c = reset(mut b)?
+    b.overlay = false
+    c.a[7] = 0x1000
+    put_word(mut b.ram, 26 * 4 + 2, 0x200)
+    step(mut c, mut b)?
+    set_ipl(mut b, 1)
+    step(mut c, mut b)?
+    assert c.stopped && b.cycles == 48
+    set_ipl(mut b, 2)
+    step(mut c, mut b)?
+    assert !c.stopped && c.pc == 0x200 && word_at(b.ram, 0xffe) == 12
+}
+
+test "level two interrupt saves a user frame and RTE restores both stacks" {
+    let b = plus(diagnostic())?
+    let c = reset(mut b)?
+    b.overlay = false
+    put_word(mut b.ram, 26 * 4 + 2, 0x200)
+    put_word(mut b.ram, 0x200, 0x4e73)
+    c.sr = 0x0114
+    c.a[7] = 0x1234
+    c.inactive_sp = 0x1000
+    set_ipl(mut b, 2)
+    step(mut c, mut b)?
+    assert c.pc == 0x200 && c.ir == 0x4e73 && c.sr == 0x2214
+    assert c.a[7] == 0xffa && c.inactive_sp == 0x1234 && b.cycles == 84
+    assert word_at(b.ram, 0xffa) == 0x0114
+    assert word_at(b.ram, 0xffc) == 0x40 && word_at(b.ram, 0xffe) == 8
+    // The still-asserted level is masked inside the handler.
+    step(mut c, mut b)?
+    assert c.pc == 0x400008 && c.sr == 0x0114 && b.cycles == 104
+    assert c.a[7] == 0x1234 && c.inactive_sp == 0x1000
+    step(mut c, mut b)?
+    assert c.pc == 0x200
+}
+
+test "level seven needs a fresh edge even with the mask at seven" {
+    let b = plus(diagnostic())?
+    let c = reset(mut b)?
+    b.overlay = false
+    c.a[7] = 0x1000
+    put_word(mut b.ram, 31 * 4 + 2, 0x200)
+    put_word(mut b.ram, 0x200, 0x4e73)
+    set_ipl(mut b, 7)
+    step(mut c, mut b)?
+    assert c.pc == 0x200
+    step(mut c, mut b)?
+    set_ipl(mut b, 7)
+    step(mut c, mut b)?
+    assert c.pc == 0x40000e
+    set_ipl(mut b, 0)
+    set_ipl(mut b, 7)
+    step(mut c, mut b)?
+    assert c.pc == 0x200
+}
+
+test "address fault on an odd target records an aborted read and a 14 byte frame" {
+    let b = plus(diagnostic())?
+    let c = reset(mut b)?
+    b.overlay = false
+    b.tracing = true
+    c.a[7] = 0x1000
+    c.ir = 0x6001
+    put_word(mut b.ram, 14, 0x200)
+    step(mut c, mut b)?
+    assert b.trace[0].aborted && b.trace[0].address == 0x40000a
+    assert c.pc == 0x200 && c.a[7] == 0xff2 && b.cycles == 100
+    assert word_at(b.ram, 0xff2) == 0x6016
+    assert word_at(b.ram, 0xff6) == 11 && word_at(b.ram, 0xff8) == 0x6001
+    assert word_at(b.ram, 0xffe) == 10
+}
+
+test "byte strobes preserve the undriven lane" {
+    let b = plus(diagnostic())?
+    b.tracing = true
+    write_byte(mut b, 0x600000, 0xa5, 5)?
+    write_byte(mut b, 0x600001, 0x42, 5)?
+    assert b.trace[0].word == 0xa500 && b.trace[0].lanes == 2
+    assert b.trace[1].word == 0x42 && b.trace[1].lanes == 1
+    assert b.latch == 0xa542 && read_word(mut b, 0x600000, 5)? == 0xa542
+}
+
+test "VIA port B samples inputs only on pins configured for input" {
+    let b = plus(diagnostic())?
+    b.via.inputs_b = 0x5a
+    write_byte(mut b, 0xefe5fe, 0x87, 5)?
+    write_byte(mut b, 0xefe1fe, 0x85, 5)?
+    b.cycles = 256
+    assert read_byte(mut b, 0xefe1fe, 5)? == 0xdd
+    assert read_byte(mut b, 0xefe5fe, 5)? == 0x87
+}

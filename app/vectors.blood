@@ -1,0 +1,113 @@
+namespace bloodmac
+
+// SingleStepTests/m68000 v1. Read numeric fields explicitly: fixture data is
+// little endian even though guest memory is big endian.
+@derive(Copy)
+pub struct BadFixture {}
+
+priv fn number(mut r: std.bytes.Reader) -> u64 fails { BadFixture } {
+    let .Some(n) = r.u32_le() else { fail BadFixture {} }
+    n.to_u64()
+}
+
+priv fn header(mut r: std.bytes.Reader, magic: u64) -> u64 fails { BadFixture } {
+    let size = number(mut r)?
+    if number(mut r)? != magic || size < 8 || size - 8 > r.remaining() { fail BadFixture {} }
+    size - 8
+}
+
+priv fn state(mut r: std.bytes.Reader, mut b: macplus.Bus, initial: bool, mut memory_ok: bool) -> macplus.Cpu fails { BadFixture } {
+    let _ = header(mut r, 0x01234567)?
+    let c = macplus.Cpu {}
+    for i in 0..8 { c.d[i] = number(mut r)? }
+    for i in 0..7 { c.a[i] = number(mut r)? }
+    let usp = number(mut r)?
+    let ssp = number(mut r)?
+    c.sr = number(mut r)?
+    c.a[7] = if (c.sr & 0x2000) != 0 { ssp } else { usp }
+    c.inactive_sp = if (c.sr & 0x2000) != 0 { usp } else { ssp }
+    // The fixture's PC points past both prefetched words.
+    c.pc = (number(mut r)? + 0xfffffffc) & 0xffffffff
+    c.ir = number(mut r)?
+    c.next_word = number(mut r)?
+    let count = number(mut r)?
+    for _ in 0..count {
+        let index = number(mut r)?
+        let .Some(data) = r.u16_le() else { fail BadFixture {} }
+        if index > 0xfffffe { fail BadFixture {} }
+        if initial {
+            macplus.put_word(mut b.ram, index, data.to_u64())
+        } else {
+            if macplus.word_at(b.ram, index) != data.to_u64() { memory_ok = false }
+            // Byte stores may leave the other lane unspecified in the next
+            // fixture. Reset touched words without clearing 16 MiB per case.
+            macplus.put_word(mut b.ram, index, 0)
+        }
+    }
+    c
+}
+
+priv fn same_state(c: macplus.Cpu, expected: macplus.Cpu) -> bool {
+    for i in 0..8 {
+        if c.d[i] != expected.d[i] || c.a[i] != expected.a[i] { return false }
+    }
+    c.pc == expected.pc && c.sr == expected.sr && c.ir == expected.ir &&
+        c.next_word == expected.next_word && c.inactive_sp == expected.inactive_sp
+}
+
+pub fn vectors(data: [u8]) -> bool needs { std.sys.Stdio } fails { BadFixture, std.sys.IoError } {
+    let r = std.bytes.Reader.new(data)
+    if number(mut r)? != 0x1a3f5d71 { fail BadFixture {} }
+    let count = number(mut r)?
+    let b = macplus.Bus { ram: Vec.filled(0x1000000, 0), rom: [], rtc: macplus.new_rtc(), tracing: true, trace: [], audio: [] }
+    let failed: u64 = 0
+    for i in 0..count {
+        let _ = header(mut r, 0xabc12367)?
+        let size = header(mut r, 0x89abcdef)?
+        let .Some(_) = r.skip(size) else { fail BadFixture {} }
+        let memory_ok = true
+        let c = state(mut r, mut b, true, mut memory_ok)?
+        b.cycles = 0
+        b.trace.clear()
+        let op = c.ir
+        let result = try macplus.step(mut c, mut b)
+        let expected = state(mut r, mut b, false, mut memory_ok)?
+        let _ = header(mut r, 0x456789ab)?
+        let total = number(mut r)?
+        let transactions = number(mut r)?
+        let cycle: u64 = 0
+        let index: u64 = 0
+        let valid = true
+        for _ in 0..transactions {
+            let .Some(kind) = r.u8() else { fail BadFixture {} }
+            let clocks = number(mut r)?
+            if kind != 0 {
+                let fc = number(mut r)?
+                let addr = number(mut r)?
+                let word = number(mut r)?
+                let upper = number(mut r)?
+                let lower = number(mut r)?
+                if index < b.trace.len() {
+                    let t = b.trace[index]
+                    // An aborted read has no driven data; compare the attempted address and timing.
+                    if kind == 3 || kind > 5 || clocks != 4 || upper != (t.lanes >> 1) || lower != (t.lanes & 1) ||
+                        t.write != (kind == 1 || kind == 5) || t.aborted != (kind == 4 || kind == 5) ||
+                        t.fc != fc || t.address != addr || (kind != 4 && t.word != word) || t.cycle != cycle {
+                        valid = false
+                    }
+                }
+                index += 1
+            }
+            cycle += clocks
+        }
+        if result.is_err() || !memory_ok || !valid || index != b.trace.len() || b.cycles != total || !same_state(c, expected) {
+            if failed < 3 {
+                std.sys.Stdio.write_out("case $i op=${std.text.fmt_hex_u64(op,4)} cycles=${b.cycles}/$total state=${same_state(c,expected)} bus=$valid\n")?
+            }
+            failed += 1
+        }
+    }
+    if !r.is_empty() || count == 0 { fail BadFixture {} }
+    std.sys.Stdio.write_out("passed=${count - failed} failed=$failed\n")?
+    failed == 0
+}

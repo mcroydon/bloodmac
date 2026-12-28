@@ -1,0 +1,65 @@
+namespace macplus
+
+priv fn send_byte(mut b: Bus, byte: u64) fails { Fault } {
+    for i in 0..8 {
+        let bit = (byte >> (7 - i)) & 1
+        write_byte(mut b, 0xefe1fe, bit, 5)?
+        write_byte(mut b, 0xefe1fe, bit | 2, 5)?
+    }
+}
+
+priv fn receive_byte(mut b: Bus) -> u64 fails { Fault } {
+    let value: u64 = 0
+    write_byte(mut b, 0xefe5fe, 6, 5)?
+    for _ in 0..8 {
+        write_byte(mut b, 0xefe1fe, 0, 5)?
+        write_byte(mut b, 0xefe1fe, 2, 5)?
+        value = (value << 1) | (read_byte(mut b, 0xefe1fe, 5)? & 1)
+    }
+    write_byte(mut b, 0xefe1fe, 7, 5)?
+    write_byte(mut b, 0xefe5fe, 7, 5)?
+    value
+}
+
+test "RTC protection and extended PRAM addressing through the VIA" {
+    let b = plus(diagnostic())?
+    write_byte(mut b, 0xefe5fe, 7, 5)?
+    send_byte(mut b, 0x41)?
+    send_byte(mut b, 0xa8)?
+    assert b.rtc.pram[16] == 0
+    write_byte(mut b, 0xefe1fe, 7, 5)?
+    send_byte(mut b, 0x35)?
+    send_byte(mut b, 0)?
+    write_byte(mut b, 0xefe1fe, 7, 5)?
+    send_byte(mut b, 0x41)?
+    send_byte(mut b, 0xa8)?
+    write_byte(mut b, 0xefe1fe, 7, 5)?
+    send_byte(mut b, 0xc1)?
+    assert receive_byte(mut b)? == 0xa8
+    send_byte(mut b, 0x3f)?
+    send_byte(mut b, 0x7c)?
+    send_byte(mut b, 0x55)?
+    write_byte(mut b, 0xefe1fe, 7, 5)?
+    let _ = reset(mut b)?
+    assert b.rtc.pram[255] == 0x55
+    write_byte(mut b, 0xefe5fe, 7, 5)?
+    send_byte(mut b, 0xbf)?
+    send_byte(mut b, 0x7c)?
+    assert receive_byte(mut b)? == 0x55
+}
+
+test "deselect aborts the serial command and guest seconds wrap" {
+    let b = plus(diagnostic())?
+    b.rtc.seconds = 0xffffffff
+    b.cycles = 7833600
+    write_byte(mut b, 0xefe5fe, 7, 5)?
+    write_byte(mut b, 0xefe1fe, 0, 5)?
+    write_byte(mut b, 0xefe1fe, 2, 5)?
+    write_byte(mut b, 0xefe1fe, 7, 5)?
+    send_byte(mut b, 0x81)?
+    assert receive_byte(mut b)? == 0
+    assert b.rtc.transactions == 1 && b.rtc.seconds == 0
+    b.cycles += 7833600
+    send_byte(mut b, 0x81)?
+    assert receive_byte(mut b)? == 1
+}

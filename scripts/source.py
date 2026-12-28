@@ -1,0 +1,75 @@
+"""Check Git index blobs and optionally build a source-only candidate."""
+import argparse
+import gzip
+import hashlib
+import io
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+
+ALLOWED = set("""
+.gitattributes .gitignore .githooks/pre-commit .github/workflows/ci.yml
+AGENTS.md CHANGELOG.md LICENSE README.md ROADMAP.md THIRD-PARTY-NOTICES.md
+workspace.blood package.lock play.command scripts/build.sh scripts/source.py
+app/cursor.m app/main.blood app/package.blood app/vectors.blood app/window.blood
+tools/boot-test.sh tools/conformance.py tools/extra.sha256 tools/ui-test.sh
+""".split())
+ALLOWED.update(f"pkg/macplus/{name}.blood" for name in """
+bus core_tests cpu device_tests devices diagnostic floppy input package rtc rtc_tests
+""".split())
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def checked_files():
+    files = {}
+    if git("ls-files", "-u", "-z"):
+        raise SystemExit("Unmerged paths in the Git index")
+    for entry in git("ls-files", "--stage", "-z").split(b"\0")[:-1]:
+        meta, name = entry.decode().split("\t", 1)
+        mode, oid, stage = meta.split()
+        if name not in ALLOWED or stage != "0" or mode not in ("100644", "100755"):
+            raise SystemExit(f"Unreviewed path or mode: {name!r}")
+        data = git("cat-file", "blob", oid)
+        if (len(data) >= 100_000 or re.search(rb"[^\t\n\r\x20-\x7e\x80-\xff]", data)
+                or re.search(rb"[A-Za-z0-9+/]{256}", data)):
+            raise SystemExit(f"Binary, oversized or encoded content: {name}")
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SystemExit(f"Non-UTF-8 content: {name}") from exc
+        files[name] = (int(mode, 8) & 0o777, data)
+    return files
+
+
+def archive(files):
+    if ALLOWED != files.keys():
+        raise SystemExit(f"Missing source: {sorted(ALLOWED - files.keys())}")
+    root = "bloodmac-0.1.0"
+    path = Path("target") / f"{root}-source.tar.gz"
+    path.parent.mkdir(exist_ok=True)
+    with path.open("wb") as output:
+        with gzip.GzipFile(fileobj=output, mode="wb", filename="", mtime=0) as compressed:
+            with tarfile.open(fileobj=compressed, mode="w") as tar:
+                for name, (mode, data) in sorted(files.items()):
+                    info = tarfile.TarInfo(f"{root}/{name}")
+                    info.size, info.mode = len(data), mode
+                    tar.addfile(info, io.BytesIO(data))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    path.with_suffix(".gz.sha256").write_text(f"{digest}  {path.name}\n")
+    print(path, digest)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--archive", action="store_true")
+    args = parser.parse_args()
+    files = checked_files()
+    if ALLOWED != files.keys():
+        raise SystemExit(f"Missing reviewed source: {sorted(ALLOWED - files.keys())}")
+    print(f"Checked {len(files)} staged source files")
+    if args.archive:
+        archive(files)

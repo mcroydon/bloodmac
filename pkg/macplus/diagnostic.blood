@@ -1,0 +1,15 @@
+namespace macplus
+
+// Original test program: write 128 longwords through the high RAM alias and repeat.
+pub fn diagnostic() -> Vec<u8> {
+    let image: Vec<u8> = Vec.filled(131072, 0)
+    let code: Vec<u64> = [
+        0x006f, 0xfffc, 0x0040, 0x0008,
+        0x41f9, 0x0060, 0x0000, // LEA $600000,A0
+        0x70ff, 0x727f,         // MOVEQ #-1,D0; MOVEQ #127,D1
+        0x20c0, 0x51c9, 0xfffc, // MOVE.L D0,(A0)+; DBF D1,$400012
+        0x60ee, 0x4e71,         // BRA.S $400008; prefetch padding
+    ]
+    for i in 0..code.len() { put_word(mut image, i * 2, code[i]) }
+    image
+}

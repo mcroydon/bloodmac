@@ -1,0 +1,17 @@
+Package {
+    name: "bloodmac"
+    version: "0.1.0"
+    entry: "bloodmac.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["bloodmac_cursor"]
+        macos: Link {
+            c_sources: ["cursor.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit"]
+        }
+    } }
+    deps: [
+        Dep { name: "macplus" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

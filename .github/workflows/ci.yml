@@ -1,0 +1,19 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-15-arm64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: python3 scripts/source.py --archive
+      - uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46
+      - run: |
+          blood pkg fetch
+          blood --frozen check
+          blood --frozen lint
+          blood --frozen test --release
+          sh scripts/build.sh
+          test "$(target/bloodmac --version)" = "bloodmac 0.1.0"
+          python3 tools/conformance.py

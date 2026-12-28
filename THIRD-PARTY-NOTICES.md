@@ -1,0 +1,15 @@
+# Third-party notices
+
+Bloodmac adapts floppy encoding and drive protocol logic from
+[Snow](https://github.com/twvd/snow) (MIT, Copyright (c) Thomas W. -
+thomas@thomasw.dev). See LICENSE for the permission and warranty terms.
+Snow's bus model and ROM symbols also informed the implementation.
+
+[Blood](https://github.com/anomalyco/blood/tree/v0.0.25) and its UI packages
+are fetched separately (MIT, Copyright (c) 2026 Anomaly). The source archive
+includes dependency metadata only.
+
+The optional test runner fetches [SingleStepTests/m68000](https://github.com/SingleStepTests/m68000)
+fixtures (MIT, © 2024 SingleStepTests) into the user's cache. Only checksums
+and test code ship here. Apple ROMs, system software and derived captures
+are excluded. Bloodmac's license grants no rights to those materials.

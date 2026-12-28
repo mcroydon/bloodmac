@@ -1,0 +1,213 @@
+namespace macplus
+
+test "keyboard inquiry clocks out and returns queued key edges through VIA" {
+    let b = plus(diagnostic())?
+    let held: u64 = 0
+    key_change(mut b, mut held, text_key(97), true)
+    key_change(mut b, mut held, text_key(97), true)
+    key_change(mut b, mut held, text_key(97), false)
+    assert held == 0 && b.keys.len() == 2
+    for i in 0..3 {
+        write_byte(mut b, 0xeff7fe, 28, 5)?
+        write_byte(mut b, 0xeff5fe, 16, 5)?
+        b.cycles += 23500
+        assert (read_byte(mut b, 0xeffbfe, 5)? & 4) != 0
+        write_byte(mut b, 0xeff7fe, 12, 5)?
+        b.cycles += 23500
+        let expected: u64 = if i == 0 { 1 } else if i == 1 { 129 } else { 123 }
+        assert read_byte(mut b, 0xeff5fe, 5)? == expected
+        assert (b.via.ifr & 4) == 0
+    }
+}
+
+test "SCC delivers mouse X before Y and resets each channel independently" {
+    let b = plus(diagnostic())?
+    b.scc.registers[1] = 1
+    b.scc.registers[17] = 1
+    b.scc.registers[15] = 8
+    b.scc.registers[31] = 8
+    mouse_edge(mut b, 0, true)
+    mouse_edge(mut b, 1, true)
+    assert b.scc.pending == 3 && (b.via.inputs_b & 48) == 32
+    write_byte(mut b, 0xbffff9, 2, 5)?
+    assert read_byte(mut b, 0x9ffff8, 5)? == 10
+    write_byte(mut b, 0xbffffb, 16, 5)?
+    assert b.scc.pending == 1
+    write_byte(mut b, 0xbffff9, 2, 5)?
+    assert read_byte(mut b, 0x9ffff8, 5)? == 2
+    write_byte(mut b, 0xbffff9, 16, 5)?
+    assert b.scc.pending == 0
+}
+
+test "RAM waits inside video slots but ROM and blanking are uncontended" {
+    let b = plus(diagnostic())?
+    b.overlay = false
+    b.tracing = true
+    b.cycles = 9856
+    write_word(mut b, 0, 0x1234, 5)?
+    assert b.trace[0].cycle == 9860 && b.video_wait == 4
+    b.cycles += 2
+    assert read_byte(mut b, 1, 5)? == 0x34
+    assert b.trace[1].cycle == 9868 && b.video_wait == 6
+    let _ = read_word(mut b, 0x400000, 6)?
+    assert b.cycles == 9876
+    b.cycles = 9856 + 256
+    write_byte(mut b, 0, 0, 5)?
+    b.cycles = 130240
+    let _ = read_word(mut b, 0, 5)?
+    assert b.video_wait == 6 && b.cycles == 130244
+}
+
+test "VIA access aligns to E and PB6 follows horizontal blanking" {
+    let b = plus(diagnostic())?
+    b.cycles = 22
+    assert (read_byte(mut b, 0xefe1fe, 5)? & 64) == 0
+    assert b.cycles == 40 && b.vpa_wait == 14
+    b.cycles = 250
+    assert (read_byte(mut b, 0xefe1fe, 5)? & 64) == 64
+    assert b.cycles == 260
+    b.cycles = 350
+    assert (read_byte(mut b, 0xefe1fe, 5)? & 64) == 0
+}
+
+test "video fetch precedes colliding write and page flips affect subsequent words" {
+    let b = plus(diagnostic())?
+    b.overlay = false
+    b.raster = Vec.filled(21888, 0)
+    b.via.direction_a = 80
+    b.via.output_a = 64
+    put_word(mut b.ram, 0xfa700, 0xaabb)
+    put_word(mut b.ram, 0xf2700 + 6, 0xcdef)
+    b.cycles = 9856
+    write_word(mut b, 0xfa700, 0x1122, 5)?
+    assert word_at(b.raster, 0) == 0xaabb
+    write_byte(mut b, 0xefe3fe, 0, 5)?
+    b.cycles = 9880
+    sync_video(mut b)
+    assert word_at(b.raster, 6) == 0xcdef
+    b.cycles = 130240
+    sync_video(mut b)
+    assert b.next_fetch == 130240 + 9856 && b.fetch_index == 0
+    assert word_at(b.raster, 0) == 0xaabb
+}
+
+test "HBlank audio fetch observes the pre-write value and catches up in order" {
+    let b = plus(diagnostic())?
+    b.overlay = false
+    b.capture_audio = true
+    b.via.direction_b = 128
+    b.ram[0xffd00] = 24
+    b.ram[0xffd02] = 42
+    b.cycles = 256
+    write_byte(mut b, 0xffd00, 55, 5)?
+    b.cycles = 256 + 2 * 352
+    sync_audio(mut b)
+    assert b.audio.len() == 3 && b.audio[0] == 24 && b.audio[1] == 42
+    assert b.next_sample == 256 + 3 * 352
+}
+
+test "VIA T1 reloads and T2 interrupts once until rearmed" {
+    let b = plus(diagnostic())?
+    write_byte(mut b, 0xeff7fe, 64, 5)?
+    write_byte(mut b, 0xefe9fe, 8, 5)?
+    write_byte(mut b, 0xefebfe, 0, 5)?
+    write_byte(mut b, 0xeff1fe, 8, 5)?
+    write_byte(mut b, 0xeff3fe, 0, 5)?
+    b.cycles = 119
+    via_sync(mut b)
+    assert b.via.ifr == 0
+    b.cycles = 120
+    via_sync(mut b)
+    assert b.via.ifr == 64
+    b.cycles = 140
+    via_sync(mut b)
+    assert b.via.ifr == 96
+    let _ = read_byte(mut b, 0xefe9fe, 5)?
+    let _ = read_byte(mut b, 0xeff1fe, 5)?
+    assert b.via.ifr == 0
+    b.cycles = 1000
+    via_sync(mut b)
+    assert b.via.ifr == 64 && b.via.t1_deadline == 102
+}
+
+test "VBlank reaches level one without VIA polling and port A acknowledges" {
+    let b = plus(diagnostic())?
+    let c = reset(mut b)?
+    write_byte(mut b, 0xefe7fe, 16, 5)?
+    assert !b.overlay
+    put_word(mut b.ram, 102, 0x200)
+    put_word(mut b.ram, 0x200, 0x4e73)
+    write_byte(mut b, 0xeffdfe, 130, 5)?
+    c.sr = 0x2000
+    c.a[7] = 0x1000
+    b.cycles = 370 * 352
+    step(mut c, mut b)?
+    assert c.pc == 0x200 && c.sr == 0x2100
+    assert read_byte(mut b, 0xeffbfe, 5)? == 130
+    let _ = read_byte(mut b, 0xefe3fe, 5)?
+    assert b.via.ifr == 0
+    step(mut c, mut b)?
+    assert c.pc == 0x400008
+}
+
+test "SCC channel selection and simultaneous strobe reset" {
+    let b = plus(diagnostic())?
+    write_byte(mut b, 0xbffffb, 12, 5)?
+    write_byte(mut b, 0xbffffb, 123, 5)?
+    write_byte(mut b, 0xbffff9, 12, 5)?
+    assert read_byte(mut b, 0x9ffff8, 5)? == 0
+    write_byte(mut b, 0xbffffb, 12, 5)?
+    assert read_byte(mut b, 0x9ffffa, 5)? == 123
+    assert read_byte(mut b, 0x9ffffa, 5)? == 4
+    let _ = read_word(mut b, 0x9ffff8, 5)?
+    assert b.scc_resets == 1 && b.scc.registers[28] == 0
+}
+
+test "SCSI reset and bus free with no targets" {
+    let b = plus(diagnostic())?
+    write_byte(mut b, 0x580011, 128, 5)?
+    assert read_byte(mut b, 0x580040, 5)? == 128
+    write_byte(mut b, 0x580011, 0, 5)?
+    assert read_byte(mut b, 0x580040, 5)? == 0
+}
+
+test "IWM senses installed internal drive and absent external drive" {
+    let b = plus(diagnostic())?
+    b.via.direction_a = 32
+    let _ = read_byte(mut b, 0xdff3ff, 5)?
+    let _ = read_byte(mut b, 0xdfe3ff, 5)?
+    let _ = read_byte(mut b, 0xdfe7ff, 5)?
+    let _ = read_byte(mut b, 0xdfebff, 5)?
+    assert read_byte(mut b, 0xdffbff, 5)? == 32
+    assert read_byte(mut b, 0xdff7ff, 5)? == 160
+}
+
+test "GCR physical sector order, side selection and last track" {
+    let raw: Vec<u8> = Vec.filled(819200, 0)
+    let d = Drive { media: encode_disk(raw) }
+    assert word_at(d.media, 36) == 0xd5aa && d.media[38] == 0x96
+    assert d.media[40] == 0x96 && d.media[765 + 40] == 0x9f
+    assert d.media[12 * 765 + 41] == 0xd6
+    assert d.media[1599 * 765 + 39] == 0xb3 && d.media[1599 * 765 + 41] == 0xd7
+    strobe(mut d, 4, 0)
+    assert disk_byte(mut d, 0, 100) == 0
+    let now: u64 = (12 * 765 * 3 + 41) * 128
+    assert disk_byte(mut d, 1, now) == 0xd6
+    assert disk_byte(mut d, 1, now + 2) == 0
+    strobe(mut d, 14, now + 10)
+    assert !d.motor && d.switched && sense(d, 1, now + 11)
+}
+
+test "screen page and audio page use independent VIA pins" {
+    let b = plus(diagnostic())?
+    b.via.direction_a = 72
+    b.via.output_a = 64
+    b.via.direction_b = 128
+    b.ram[1048576 - 0x5900] = 0x55
+    b.ram[1048576 - 0x5f00] = 0x7e
+    sample_audio(mut b)
+    let pbm = screen(b)
+    let wav = wave(b.audio)
+    assert pbm.len() == 21899 && pbm[11] == 0x55
+    assert wav.len() == 46 && wav[40] == 1 && wav[44] == 0x7e && wav[45] == 0
+}

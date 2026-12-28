@@ -1,0 +1,220 @@
+namespace bloodmac
+
+pub extern service CursorHost {
+    fn update(left: f32, top: f32, width: f32, height: f32) = "bloodmac_cursor";
+}
+
+priv const TITLE_HEIGHT: f32 = 36.0
+
+@derive(Copy)
+priv struct Display {
+    image: ui.ImageId,
+    w: f32 = 1024.0,
+    h: f32 = 684.0,
+    left: f32 = 0.0,
+    top: f32 = TITLE_HEIGHT,
+}
+
+priv fn draw_display(d: Display, mut v: ui.View<u64>) {
+    v.col("display", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { top: TITLE_HEIGHT } }) { mut v =>
+        v.image("Macintosh Plus", ui.Size { w: d.w, h: d.h }, d.image)
+    }
+}
+
+priv fn expand_screen(bits: [u8], mut rgba: Vec<u8>) {
+    for i in 0..21888 {
+        let byte = bits[i].to_u64()
+        for j in 0..8 {
+            let p = i * 32 + j * 4
+            let shade: u8 = if (byte & (128 >> j)) == 0 { 255 } else { 0 }
+            rgba[p] = shade
+            rgba[p + 1] = shade
+            rgba[p + 2] = shade
+        }
+    }
+}
+
+priv struct Pointer {
+    x: u64 = 0,
+    y: u64 = 0,
+    active: bool = false,
+    pressed: bool = false,
+    buttons: Vec<Click>,
+    hold: u64 = 0,
+    settled: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Click {
+    x: u64,
+    y: u64,
+    down: bool,
+}
+
+priv fn pointer_event(mut p: Pointer, d: Display, kind: u32, a: i32, b: i32) {
+    let x = (a.to_f32() / 16.0 - d.left) * 512.0 / d.w
+    let y = (b.to_f32() / 16.0 - d.top) * 342.0 / d.h
+    if !p.pressed && (kind == 5 || x < 0.0 || y < 0.0 || x >= 512.0 || y >= 342.0) { return }
+    if kind != 3 { p.pressed = kind == 4 }
+    p.x = if x < 0.0 { 0 } else if x > 511.0 { 511 } else { x.to_u64() }
+    p.y = if y < 0.0 { 0 } else if y > 341.0 { 341 } else { y.to_u64() }
+    p.active = true
+    if kind != 3 { p.buttons.push(Click { x: p.x, y: p.y, down: kind == 4 }) }
+}
+
+test "title strip excludes clicks and display coordinates include its offset" {
+    let d = Display { image: ui.ImageId.none() }
+    let p = Pointer { buttons: [] }
+    pointer_event(mut p, d, 4, 240, 240)
+    pointer_event(mut p, d, 5, 240, 240)
+    assert !p.active && p.buttons.is_empty()
+    pointer_event(mut p, d, 4, 640, 16 * (TITLE_HEIGHT.to_i32() + 12))
+    assert p.pressed && p.x == 20 && p.y == 6
+    pointer_event(mut p, d, 5, 640, 240)
+    assert !p.pressed && p.buttons.len() == 2 && p.buttons[1].y == 0
+}
+
+// Read the system's reported pointer to correct for guest mouse acceleration.
+// All movement goes through SCC interrupts; the host never writes low memory.
+priv fn follow(mut b: macplus.Bus, mut p: Pointer, mut c: macplus.Cpu) fails { macplus.Fault } {
+    if !p.active { return }
+    let x = macplus.word_at(b.ram, 0x832)
+    let y = macplus.word_at(b.ram, 0x830)
+    let tx = if p.buttons.is_empty() { p.x } else { p.buttons[0].x }
+    let ty = if p.buttons.is_empty() { p.y } else { p.buttons[0].y }
+    let dx = if tx > x { tx - x } else { x - tx }
+    let dy = if ty > y { ty - y } else { y - ty }
+    if p.hold > 0 { p.hold -= 1 }
+    if dx == 0 && dy == 0 { p.settled += 1 } else { p.settled = 0 }
+    if p.settled >= 3 && p.hold == 0 && !p.buttons.is_empty() {
+        macplus.mouse_button(mut b, p.buttons[0].down)
+        for i in 1..p.buttons.len() { p.buttons[i - 1] = p.buttons[i] }
+        let _ = p.buttons.pop() ?? Click { x: tx, y: ty, down: false }
+        p.hold = 6
+    }
+    let nx = if dx > 64 { 32 } else { (dx + 1) / 2 }
+    let ny = if dy > 64 { 32 } else { (dy + 1) / 2 }
+    for i in 0..32 {
+        if i >= nx && i >= ny { break }
+        if b.scc.pending == 0 {
+            if i < nx { macplus.mouse_edge(mut b, 0, tx > x) }
+            if i < ny { macplus.mouse_edge(mut b, 1, ty > y) }
+        }
+        let next = b.cycles + 2816
+        while b.cycles < next { macplus.step(mut c, mut b)? }
+    }
+}
+
+pub fn play(move image: Vec<u8>, disk: [u8], check: str) -> u8 needs { ui.WindowHost, CursorHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, std.sys.IoError } {
+    let b = macplus.plus(move image)?
+    b.drive.media = macplus.encode_disk(disk)
+    b.raster = Vec.filled(21888, 0)
+    let c = macplus.reset(mut b)?
+    let sh = ui.Window.open(1024.0, 684.0 + TITLE_HEIGHT, "Bloodmac — Macintosh Plus", .Dark, .Standard { min_w_pt: 512.0, min_h_pt: 342.0 + TITLE_HEIGHT })
+    if !sh.is_open() { std.sys.Stdio.eprintln("Could not open the Blood window"); return 2 }
+    defer sh.close()
+    defer CursorHost.update(0.0, 0.0, 0.0, 0.0)
+    let scene = ui.Scene.open<u64>(32, 1024.0, 684.0 + TITLE_HEIGHT)
+    let d = Display { image: ui.ImageId.none() }
+    let rgba: Vec<u8> = Vec.filled(700416, 255)
+    let events = Vec.filled(128, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let p = Pointer { buttons: [] }
+    let held: u64 = 0
+    let frame: u64 = 0
+    let deadline = std.perf.now_ns()
+    let turbo = true
+    loop {
+        let now = std.perf.now_ns()
+        let wait = if now < deadline { (deadline - now + 999999) / 1000000 } else { 0 }
+        let count = sh.poll(wait, mut events)
+        for i in 0..count {
+            let e = events[i]
+            if e.kind == 10 { return 0 }
+            if e.kind == 2 && e.a > 0 && e.b > 0 {
+                let w = e.a.to_f32() / 16.0
+                let h = e.b.to_f32() / 16.0
+                scene = ui.Scene.open<u64>(32, w, h)
+                let available = h - TITLE_HEIGHT
+                if available <= 0.0 { continue }
+                let scale = if w / 512.0 < available / 342.0 { w / 512.0 } else { available / 342.0 }
+                d.w = scale * 512.0
+                d.h = scale * 342.0
+                d.left = (w - d.w) / 2.0
+                d.top = TITLE_HEIGHT + (available - d.h) / 2.0
+            }
+            if !check.is_empty() { continue }
+            if e.kind >= 3 && e.kind <= 5 {
+                pointer_event(mut p, d, e.kind, e.a, e.b)
+            }
+            if e.kind == 12 {
+                p.buttons.clear()
+                macplus.mouse_button(mut b, false)
+                p.active = false
+                p.pressed = false
+                for code in 0..59 { macplus.key_change(mut b, mut held, code, false) }
+            }
+            if e.kind == 14 || e.kind == 7 || e.kind == 8 || e.kind == 18 {
+                macplus.key_change(mut b, mut held, 55, (e.mods & 1) != 0)
+                macplus.key_change(mut b, mut held, 56, (e.mods & 2) != 0)
+                macplus.key_change(mut b, mut held, 58, (e.mods & 4) != 0)
+                if e.kind == 8 && e.b > 0 {
+                    macplus.key_change(mut b, mut held, macplus.text_key(e.b.to_u64()), true)
+                } else if e.kind != 14 && e.b >= 0 {
+                    macplus.key_change(mut b, mut held, e.b.to_u64(), e.kind == 7)
+                }
+            }
+        }
+        if std.perf.now_ns() < deadline && !turbo { continue }
+        if !sh.is_open() { return 0 }
+        if check.is_empty() { CursorHost.update(d.left, d.top, d.w, d.h) }
+        // The optional UI regression drives the same mouse and key queues
+        // without relying on desktop automation or guest memory writes.
+        if !check.is_empty() && (frame == 4600 || frame == 5600) {
+            let x: i32 = if frame == 4600 { 470 } else { 44 }
+            let y: i32 = if frame == 4600 { 41 } else { 155 }
+            let original = Display { image: d.image }
+            for _ in 0..2 {
+                let host_y = TITLE_HEIGHT.to_i32() * 16 + y * 32 + 8
+                pointer_event(mut p, original, 4, x * 32 + 8, host_y)
+                pointer_event(mut p, original, 5, x * 32 + 8, host_y)
+            }
+        }
+        if !check.is_empty() && frame == 8400 {
+            let sample = "hello from bloodmac"
+            for i in 0..sample.len() {
+                let code = macplus.text_key(sample.byte(i).to_u64())
+                macplus.key_change(mut b, mut held, code, true)
+                macplus.key_change(mut b, mut held, code, false)
+            }
+        }
+        frame += 1
+        let end = frame * 130240
+        follow(mut b, mut p, mut c)?
+        while b.cycles < end { macplus.step(mut c, mut b)? }
+        if turbo && frame % 16 != 0 { continue }
+        macplus.sync_video(mut b)
+        expand_screen(b.raster, mut rgba)
+        d.image = sh.replace_image(d.image, rgba, 512, 342)
+        if d.image.is_none() { std.sys.Stdio.eprintln("Display upload failed"); return 2 }
+        scene.invalidate()
+        let kind = scene.step_host_with(d, mut sh, draw_display)
+        let _ = sh.present(mut scene, kind, true)
+        if !check.is_empty() && frame >= 9000 {
+            std.sys.Fs.write(check, macplus.screen(b))?
+            let size = sh.pixel_size()
+            let pixels: Vec<u8> = Vec.filled(size.w.to_u64() * size.h.to_u64() * 4, 0)
+            let _ = sh.present_offscreen(mut scene, kind, true)
+            let n = sh.read_pixels(mut pixels)
+            std.sys.Stdio.write_out("size=${size.w}x${size.h} bytes=$n\n")?
+            if n == 0 || n != pixels.len() { return 1 }
+            std.sys.Fs.write("$check.bgra", pixels)?
+            return 0
+        }
+        if frame >= 4400 && check.is_empty() { turbo = false }
+        if !turbo {
+            let stamp = std.perf.now_ns()
+            if deadline + 50000000 < stamp { deadline = stamp }
+            deadline += 130240000000000 / 7833600
+        }
+    }
+}

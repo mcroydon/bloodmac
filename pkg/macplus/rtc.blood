@@ -1,0 +1,85 @@
+namespace macplus
+
+// The RTC is battery-backed across CPU resets. Time advances from guest
+// clocks only. Start at the Macintosh epoch for reproducible cold boots.
+pub struct Rtc {
+    pram: Vec<u8>,
+    seconds: u64 = 0,
+    epoch_cycle: u64 = 0,
+    protected: bool = true,
+    pins: u64 = 7,
+    bit_count: u64 = 0,
+    shift: u64 = 0,
+    command: u64 = 0,
+    address: u64 = 0,
+    data_out: u64 = 1,
+    reading: bool = false,
+    transactions: u64 = 0,
+}
+
+pub fn new_rtc() -> Rtc {
+    Rtc { pram: Vec.filled(256, 0) }
+}
+
+pub fn rtc_sync(mut rtc: Rtc, cycle: u64) {
+    let elapsed = (cycle - rtc.epoch_cycle) / 7833600
+    rtc.seconds = (rtc.seconds + elapsed) & 0xffffffff
+    rtc.epoch_cycle += elapsed * 7833600
+}
+
+priv fn rtc_data(mut rtc: Rtc, cycle: u64, extended: bool) {
+    let addr = rtc.address
+    let read = (rtc.command & 128) != 0
+    rtc.transactions += 1
+    rtc.reading = read
+    if !extended && addr < 8 {
+        rtc_sync(mut rtc, cycle)
+        let shift = (addr & 3) * 8
+        if read {
+            rtc.shift = (rtc.seconds >> shift) & 255
+        } else {
+            let mask: u64 = 255 << shift
+            rtc.seconds = (rtc.seconds & (0xffffffff ^ mask)) | (rtc.shift << shift)
+        }
+    } else if !extended && (addr == 12 || addr == 13) {
+        if read { rtc.shift = 0 }
+        else if addr == 13 { rtc.protected = (rtc.shift & 128) != 0 }
+    } else if read {
+        rtc.shift = rtc.pram[addr].to_u64()
+    } else if !rtc.protected {
+        rtc.pram[addr] = rtc.shift.to_u8()
+    }
+}
+
+// PB2 = active-low select, PB1 = clock, PB0 = bidirectional data.
+pub fn rtc_pins(mut rtc: Rtc, pins: u64, cycle: u64) {
+    let old = rtc.pins
+    rtc.pins = pins & 7
+    if (pins & 4) != 0 {
+        rtc.bit_count = 0
+        rtc.shift = 0
+        rtc.data_out = 1
+        rtc.reading = false
+        return
+    }
+    if (old & 2) != 0 || (pins & 2) == 0 { return }
+    if rtc.reading {
+        rtc.data_out = (rtc.shift >> 7) & 1
+        rtc.shift = (rtc.shift << 1) & 255
+        return
+    }
+    if rtc.bit_count >= 24 { return }
+    rtc.shift = ((rtc.shift << 1) | (pins & 1)) & 255
+    rtc.bit_count += 1
+    if rtc.bit_count == 8 {
+        rtc.command = rtc.shift
+        rtc.address = (rtc.command >> 2) & 31
+    }
+    let extended = (rtc.command & 0x78) == 0x38
+    if extended && rtc.bit_count == 16 {
+        rtc.address = ((rtc.command & 7) << 5) | ((rtc.shift >> 2) & 31)
+    }
+    let header: u64 = if extended { 16 } else { 8 }
+    let extra: u64 = if (rtc.command & 128) != 0 { 0 } else { 8 }
+    if rtc.bit_count == header + extra { rtc_data(mut rtc, cycle, extended) }
+}
