@@ -16,7 +16,7 @@ priv fn header(mut r: std.bytes.Reader, magic: u64) -> u64 fails { BadFixture } 
     size - 8
 }
 
-priv fn state(mut r: std.bytes.Reader, mut b: macplus.Bus, initial: bool, mut memory_ok: bool) -> macplus.Cpu fails { BadFixture } {
+priv fn state(mut r: std.bytes.Reader, mut b: macplus.Bus, initial: bool, mut memory_ok: bool, mut touched: Vec<u64>) -> macplus.Cpu fails { BadFixture } {
     let _ = header(mut r, 0x01234567)?
     let c = macplus.Cpu {}
     for i in 0..8 { c.d[i] = number(mut r)? }
@@ -37,6 +37,7 @@ priv fn state(mut r: std.bytes.Reader, mut b: macplus.Bus, initial: bool, mut me
         if index > 0xfffffe { fail BadFixture {} }
         if initial {
             macplus.put_word(mut b.ram, index, data.to_u64())
+            touched.push(index)
         } else {
             if macplus.word_at(b.ram, index) != data.to_u64() { memory_ok = false }
             // Byte stores may leave the other lane unspecified in the next
@@ -60,18 +61,26 @@ pub fn vectors(data: [u8]) -> bool needs { std.sys.Stdio } fails { BadFixture, s
     if number(mut r)? != 0x1a3f5d71 { fail BadFixture {} }
     let count = number(mut r)?
     let b = macplus.Bus { ram: Vec.filled(0x1000000, 0), rom: [], rtc: macplus.new_rtc(), tracing: true, trace: [], audio: [] }
+    let touched: Vec<u64> = []
     let failed: u64 = 0
     for i in 0..count {
         let _ = header(mut r, 0xabc12367)?
         let size = header(mut r, 0x89abcdef)?
         let .Some(_) = r.skip(size) else { fail BadFixture {} }
         let memory_ok = true
-        let c = state(mut r, mut b, true, mut memory_ok)?
+        touched.clear()
+        let c = state(mut r, mut b, true, mut memory_ok, mut touched)?
         b.cycles = 0
         b.trace.clear()
         let op = c.ir
         let result = try macplus.step(mut c, mut b)
-        let expected = state(mut r, mut b, false, mut memory_ok)?
+        let expected = state(mut r, mut b, false, mut memory_ok, mut touched)?
+        for addr in touched.view_of() { macplus.put_word(mut b.ram, addr, 0) }
+        for t in b.trace.view_of() {
+            if t.write && !t.aborted && t.address <= 0xfffffe {
+                macplus.put_word(mut b.ram, t.address, 0)
+            }
+        }
         let _ = header(mut r, 0x456789ab)?
         let total = number(mut r)?
         let transactions = number(mut r)?

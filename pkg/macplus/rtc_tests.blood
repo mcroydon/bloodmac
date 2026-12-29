@@ -63,3 +63,15 @@ test "deselect aborts the serial command and guest seconds wrap" {
     send_byte(mut b, 0x81)?
     assert receive_byte(mut b)? == 1
 }
+
+test "PRAM save and load round-trip preserves all 256 bytes across cold boots" {
+    let a = plus(diagnostic())?
+    a.rtc.pram[0x10] = 0xa5
+    a.rtc.pram[0x7c] = 0x5a
+    a.rtc.pram[0xff] = 0x99
+    let saved = save_pram(a.rtc)
+    assert saved.len() == 256
+    let b = plus(diagnostic())?
+    load_pram(mut b.rtc, saved)
+    assert b.rtc.pram[0x10] == 0xa5 && b.rtc.pram[0x7c] == 0x5a && b.rtc.pram[0xff] == 0x99
+}

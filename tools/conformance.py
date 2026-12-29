@@ -1,13 +1,18 @@
 """Verify and run every case in each pinned SingleStepTests fixture."""
 import hashlib
+import os
 from pathlib import Path
+import re
 import struct
 import subprocess
+import tempfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "64b253116a3de04aaac4346c43680960dc9b67e5"
 BASE = f"https://raw.githubusercontent.com/SingleStepTests/m68000/{PIN}/v1"
+MAX_FIXTURE_BYTES = 64 * 1024 * 1024
+NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 DIGESTS = {
     "AND.b": "dcc72a8ecf74ca6efc61a743ffdc475c448d8c0b517ae44b72044f6fc62246e4",
     "CMP.w": "628adb87b4aa54c8f050ceb5be543139204461eb56502c15abaaa68560785d38",
@@ -50,6 +55,8 @@ DIGESTS = {
 }
 for line in (ROOT / "tools/extra.sha256").read_text().splitlines():
     digest, name = line.split()
+    if not NAME_RE.fullmatch(name):
+        raise ValueError(f"Unsafe fixture name: {name!r}")
     DIGESTS[name] = digest
 
 
@@ -58,16 +65,27 @@ def main():
     cache.mkdir(parents=True, exist_ok=True)
     total = 0
     for name, digest in DIGESTS.items():
+        if not NAME_RE.fullmatch(name):
+            raise ValueError(f"Unsafe fixture name: {name!r}")
         path = cache / f"{name}.json.bin"
         if path.exists():
             data = path.read_bytes()
         else:
             with urllib.request.urlopen(f"{BASE}/{path.name}", timeout=30) as response:
-                data = response.read()
+                data = response.read(MAX_FIXTURE_BYTES + 1)
+            if len(data) > MAX_FIXTURE_BYTES:
+                raise ValueError(f"Oversized fixture download: {path.name}")
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Fixture hash mismatch: {path}")
         if not path.exists():
-            path.write_bytes(data)
+            fd, tmp = tempfile.mkstemp(dir=cache, prefix=f".{name}.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                os.replace(tmp, path)
+            except BaseException:
+                os.unlink(tmp)
+                raise
         total += struct.unpack_from("<I", data, 4)[0]
         print(name, end=" ", flush=True)
         subprocess.run([ROOT / "target/bloodmac", "vectors", path], check=True)

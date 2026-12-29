@@ -1,0 +1,175 @@
+namespace mac30
+
+// Apple Macintosh II Video Card ("Toby Frame Buffer", 342-0008-a.bin).
+// 512 KiB VRAM, 640x480 at 1/2/4/8 bpp indexed through a Bt453 256-entry CLUT.
+// Data bus to the card's declaration ROM, TFB registers, and CLUT is inverted.
+pub struct Toby {
+    present: bool = false,
+    rom: Vec<u8> = [],
+    vram: Vec<u8> = [],
+    regs: [u8; 16] = [0; 16],
+    clut: [u8; 768] = [0; 768],
+    clut_addr: u64 = 0,
+    clut_comp: u64 = 0,
+    vbl_enabled: bool = false,
+    vbl_irq: bool = false,
+}
+
+pub fn empty_toby() -> Toby {
+    Toby {}
+}
+
+pub fn new_toby(move rom: Vec<u8>) -> Toby {
+    let t = Toby {
+        present: true,
+        rom: move rom,
+        vram: Vec.filled(524288, 0),
+    }
+    t.regs[0] = 0x20
+    t.regs[3] = 0x08
+    // Default white/black endpoints at CLUT 255/254 until the driver loads gamma.
+    t.clut[255 * 3] = 255
+    t.clut[255 * 3 + 1] = 255
+    t.clut[255 * 3 + 2] = 255
+    t
+}
+
+pub fn toby_read_byte(t: Toby, offset: u64, cycles: u64) -> u64 {
+    if offset < 0x80000 { return t.vram[offset].to_u64() }
+    if offset >= 0x80000 && offset < 0x90000 {
+        return (t.regs[(offset >> 2) & 15] ^ 255).to_u64()
+    }
+    if offset >= 0xd0000 && offset < 0xe0000 {
+        // Vertical retrace status bit polled by WaitVSync via MOVE.L (A0),D0; BTST #0,D0.
+        if (offset & 3) == 3 && (cycles % 260480) < 20000 { return 1 }
+        return 0
+    }
+    if offset >= 0xffc000 && (offset & 3) == 0 && t.rom.len() == 4096 {
+        return (t.rom[0xfff - ((offset >> 2) & 0xfff)] ^ 255).to_u64()
+    }
+    0
+}
+
+pub fn toby_write_byte(mut t: Toby, offset: u64, value: u64) -> bool {
+    let byte = value & 255
+    if offset < 0x80000 {
+        t.vram[offset] = byte.to_u8()
+        return false
+    }
+    if offset >= 0x80000 && offset < 0x90000 {
+        if (offset & 3) == 0 {
+            t.regs[(offset >> 2) & 15] = (byte ^ 255).to_u8()
+        }
+        return false
+    }
+    if offset >= 0x90000 && offset < 0xa0000 {
+        let reg = offset & 0x1c
+        if reg == 0x1c {
+            t.clut_addr = byte ^ 255
+            t.clut_comp = 0
+        } else if reg == 0x18 {
+            t.clut[t.clut_addr * 3 + t.clut_comp] = (byte ^ 255).to_u8()
+            t.clut_comp += 1
+            if t.clut_comp == 3 {
+                t.clut_comp = 0
+                t.clut_addr = (t.clut_addr + 1) & 255
+            }
+        }
+        return false
+    }
+    if offset >= 0xa0000 && offset < 0xb0000 {
+        t.vbl_irq = false
+        t.vbl_enabled = (offset & 4) == 0
+        return true
+    }
+    false
+}
+
+priv fn toby_bpp(t: Toby) -> u64 {
+    match t.regs[0] & 0xe0 {
+        0x20 => 1,
+        0x40 => 2,
+        0x80 => 4,
+        _ => 8,
+    }
+}
+
+priv fn toby_base(t: Toby) -> u64 {
+    (((t.regs[2].to_u64() << 8) | t.regs[3].to_u64()) << 2) & 0x7ffff
+}
+
+pub fn toby_render_rgba(t: Toby, mut rgba: Vec<u8>) {
+    if !t.present || rgba.len() < 640 * 480 * 4 { return }
+    let bpp = toby_bpp(t)
+    let stride: u64 = 128 * bpp
+    let base = toby_base(t)
+    let p: u64 = 0
+    for y in 0..480 {
+        let row = base + y * stride
+        if bpp == 1 {
+            for col in 0..80 {
+                let addr = row + col
+                let byte: u64 = if addr < t.vram.len() { t.vram[addr].to_u64() } else { 0 }
+                for bit in 0..8 {
+                    let px = (byte >> (7 - bit)) & 1
+                    let ci = ((1 - px) << 7) * 3
+                    rgba[p] = t.clut[ci]
+                    rgba[p + 1] = t.clut[ci + 1]
+                    rgba[p + 2] = t.clut[ci + 2]
+                    rgba[p + 3] = 255
+                    p += 4
+                }
+            }
+        } else if bpp == 2 {
+            for col in 0..160 {
+                let addr = row + col
+                let byte: u64 = if addr < t.vram.len() { t.vram[addr].to_u64() } else { 0 }
+                for sub in 0..4 {
+                    let px = (byte >> (6 - sub * 2)) & 3
+                    let ci = ((3 - px) << 6) * 3
+                    rgba[p] = t.clut[ci]
+                    rgba[p + 1] = t.clut[ci + 1]
+                    rgba[p + 2] = t.clut[ci + 2]
+                    rgba[p + 3] = 255
+                    p += 4
+                }
+            }
+        } else if bpp == 4 {
+            for col in 0..320 {
+                let addr = row + col
+                let byte: u64 = if addr < t.vram.len() { t.vram[addr].to_u64() } else { 0 }
+                let hi = ((15 - (byte >> 4)) << 4) * 3
+                rgba[p] = t.clut[hi]; rgba[p + 1] = t.clut[hi + 1]; rgba[p + 2] = t.clut[hi + 2]; rgba[p + 3] = 255
+                let lo = ((15 - (byte & 15)) << 4) * 3
+                rgba[p + 4] = t.clut[lo]; rgba[p + 5] = t.clut[lo + 1]; rgba[p + 6] = t.clut[lo + 2]; rgba[p + 7] = 255
+                p += 8
+            }
+        } else {
+            for col in 0..640 {
+                let addr = row + col
+                let px: u64 = if addr < t.vram.len() { t.vram[addr].to_u64() } else { 0 }
+                let ci = (255 - px) * 3
+                rgba[p] = t.clut[ci]
+                rgba[p + 1] = t.clut[ci + 1]
+                rgba[p + 2] = t.clut[ci + 2]
+                rgba[p + 3] = 255
+                p += 4
+            }
+        }
+    }
+}
+
+pub fn toby_screen_ppm(t: Toby) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(15 + 640 * 480 * 3)
+    out.push_str("P6\n640 480\n255\n")
+    let rgba: Vec<u8> = Vec.filled(640 * 480 * 4, 255)
+    toby_render_rgba(t, mut rgba)
+    let p: u64 = 0
+    for _ in 0..640 * 480 {
+        out.push_byte(rgba[p])
+        out.push_byte(rgba[p + 1])
+        out.push_byte(rgba[p + 2])
+        p += 4
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

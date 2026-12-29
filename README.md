@@ -9,25 +9,35 @@ window and headless tools. For a more fully featured, stable emulator, try
 
 ## Supported boot configurations
 
-The unmodified 128 KiB Plus ROM boots a read-only 800K System 6.0.5
+The unmodified 128 KiB Plus ROM boots a 800K System 6.0.5
 disk to Finder on the Plus (1 MiB RAM, SCSI) and 512Ke (512 KiB, no SCSI).
-The original Macintosh 128K and 512K ROMs boot a 400K System 1.1 disk
-to Finder using the PWM-controlled spindle. The 128K passes Finder
-mouse and keyboard checks. The test System 1.0 image still hits an
-unmapped bus access during startup.
-The Macintosh SE boots its unmodified 256 KiB ROM and read-only 800K
+The original Macintosh 128K and 512K ROMs boot both 400K System 1.0 and
+System 1.1 disks to Finder using the PWM-controlled spindle. The 128K passes
+Finder mouse and keyboard checks.
+The Macintosh SE boots its unmodified 256 KiB ROM and 800K
 System 6.0.5 disk to Finder, with ADB mouse and keyboard input.
-Drive writes, SCSI targets and full ADB bus timing remain future work.
-The SE FDHD boots both that 800K disk and a read-only 1.44MB System 6.0.8
-Startup disk through SWIM. Both pass the TeachText mouse and keyboard check.
-The Macintosh SE/30 uses the separate `pkg/mac30` core and original main
-and built-in video ROMs. It reaches the no-disk prompt and boots both
-the 1.44MB System 6.0.8 Startup disk and the 800K System 6.0.5 Tools
-disk to Finder. The 1.44MB native-window regression selects the startup
-disk with the ADB mouse and opens it with Command-O.
-SE/30 CPU, MMU and FPU coverage is limited to the paths implemented so far;
-timing is approximate and the 68000 conformance suite does not cover it.
-There are no ROM patches or Toolbox trap replacements.
+The SE FDHD and Macintosh Classic (`--model classic`, 512 KiB ROM) boot both
+the 800K disk and a 1.44MB System 6.0.8 Startup disk through SWIM and pass
+the TeachText mouse and keyboard checks.
+The `pkg/mac30` 68030 core boots unmodified ROMs for four desktop and compact
+68030 machines:
+- **Macintosh SE/30** (`se30-play` / `se30-probe`): 512×342 slot-E monochrome,
+  800K System 6.0.5 and 1.44MB System 6.0.8 Finder, and native ADB UI check.
+- **Macintosh IIcx** (`iicx-play` / `iicx-probe`): NuBus slot 9 Toby 640×480
+  color video (1/2/4/8bpp CLUT), 800K and 1.44MB Finder, and native UI check.
+- **Macintosh IIci** (`iici-play` / `iici-probe`): built-in RBV + VDAC 640×480
+  color video, ASC FIFO audio, 68882 FPU, long-format MMU, 800K and 1.44MB
+  Finder, and native UI check.
+- **Macintosh Classic II** (`classic2-play` / `classic2-probe`): 68030 without
+  FPU on the 24-bit Eagle/VISA bus, 512×342 monochrome video, Egret 3-wire
+  ADB/RTC/PRAM controller, no-disk prompt, 1.44MB startup-disk model check,
+  and native Egret mouse/keyboard check.
+
+Both Macintosh Plus and Macintosh SE/30 also boot directly to Finder from an
+emulated NCR 5380 SCSI-1 hard disk (`--scsi`, no floppy inserted; verified by
+`tools/scsi-test.sh`).
+68030 timing is approximate and the separate 68000 SingleStepTests suite covers
+only `pkg/macplus`. There are no ROM patches or Toolbox trap replacements.
 
 ## Interactive Macintosh
 
@@ -45,17 +55,26 @@ sh scripts/build.sh
 ./target/bloodmac --model se-fdhd play /path/to/Macintosh-SE-FDHD.rom "/path/to/System Tools.img"
 ./target/bloodmac --model se-fdhd play /path/to/Macintosh-SE-FDHD.rom "/path/to/System 6.0.8 HD 1440K.img"
 ./target/bloodmac --model 128k play /path/to/128k.rom "/path/to/System 1.1 400K.img"
+./target/bloodmac --model classic play "/path/to/Macintosh Classic.rom" "/path/to/System 6.0.8 HD 1440K.img"
 ./target/bloodmac se30-play /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System 6.0.8 HD 1440K.img"
+./target/bloodmac iicx-play /path/to/SE30.rom /path/to/Toby-Video.rom "/path/to/System 6.0.8 HD 1440K.img"
+./target/bloodmac iici-play "/path/to/Macintosh IIci.rom" "/path/to/System 6.0.8 HD 1440K.img"
+./target/bloodmac classic2-play "/path/to/Macintosh Classic II.rom"
 ```
+
+Optional device flags before any subcommand: `--pram PATH` (persistent 256-byte
+PRAM), `--floppy-overlay PATH` (non-destructive writable GCR/MFM sector diff
+overlay), `--scsi PATH` (SCSI ID 0 hard disk image), and `--serial-loopback`
+(Z8530 SCC local serial loopback).
 
 Use Blood 0.0.25 on Apple Silicon with macOS 15+ and Clang 16+.
 `blood pkg fetch` installs the locked dependencies before the frozen build.
 If a newer launcher rejects the workspace pin, set `BLOOD_TOOLCHAIN=0.0.25`
 to use the pinned toolchain explicitly.
-Startup runs accelerated for 4,400 guest frames, then targets the Plus
-refresh rate. Double-click System Tools, then TeachText, to try typing.
-Close the window to stop. The disk is **read-only**. Unsaved documents
-disappear when you quit. Live audio output is not connected yet.
+Startup runs accelerated for 4,400 guest frames, then targets the Mac
+refresh rate with live CoreAudio output (`app/audio.m`) honoring guest VIA and
+ASC volume levels. Floppies remain read-only unless `--floppy-overlay PATH` is
+supplied. Close the window to stop.
 
 The resizable window uses `ui.Window`, `ui.Scene` and a reusable RGBA image.
 The macOS window controls sit in a separate 36-point strip. A small AppKit
@@ -96,7 +115,12 @@ sh tools/model-test.sh /path/to/plus-v3.rom "/path/to/System Tools.img"
 sh tools/early-test.sh /path/to/128k.rom /path/to/512k.rom /path/to/400k.img
 sh tools/se-test.sh /path/to/Macintosh-SE.rom "/path/to/System Tools.img"
 sh tools/fdhd-test.sh /path/to/Macintosh-SE-FDHD.rom "/path/to/System Tools.img" "/path/to/System 6.0.8 HD 1440K.img"
+sh tools/classic-test.sh "/path/to/Macintosh Classic.rom" "/path/to/System Tools.img" "/path/to/System 6.0.8 HD 1440K.img"
 sh tools/se30-test.sh /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System 6.0.8 HD 1440K.img" "/path/to/System Tools.img"
+sh tools/iicx-test.sh /path/to/SE30.rom /path/to/Toby-Video.rom "/path/to/System 6.0.8 HD 1440K.img" "/path/to/System Tools.img"
+sh tools/iici-test.sh "/path/to/Macintosh IIci.rom" "/path/to/System 6.0.8 HD 1440K.img" "/path/to/System Tools.img"
+sh tools/classic2-test.sh "/path/to/Macintosh Classic II.rom" "/path/to/System 6.0.8 HD 1440K.img"
+sh tools/scsi-test.sh /path/to/plus-v3.rom /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System Tools.img"
 BLOODMAC_MODEL=se sh tools/ui-test.sh /path/to/Macintosh-SE.rom "/path/to/System Tools.img"
 ```
 
@@ -227,4 +251,8 @@ Keep ROMs and disks outside the source tree. Reference images for local checks:
 | [System 6.0.8 HD Startup (raw 1.44MB)](https://archive.org/details/mac_MacOS_6.0.8) | `6861a10e435b378c17fbbfb68502dca6ce563d874bf2a575b13e3f08cd9a6c9e` |
 | Macintosh SE/30 main ROM (256 KiB) | `79fae48e2d5cfde68520e46616503963f8c16430903f410514b62c1379af20cb` |
 | Macintosh SE/30 built-in video ROM (8 KiB) | `8af892fd7fff89c2151bb3027f3dc61e531f24e4adb0e3face95c90daece4409` |
+| Macintosh Classic ROM (512 KiB) | `c1c47260bacac2473e21849925fbfdf48e5ab584aaef7c6d54569d0cb6b41cce` |
+| Toby Frame Buffer Card ROM (4 KiB) | `02261d5b8739352ead945de0fdccd3a364890fb67d75eb5449e4bd19e18c06fc` |
+| Macintosh IIci ROM (512 KiB) | `0419966cfd7445680c0dd6ca78e8b1f4bc212e75caf56f4a5f523afa576ad3f2` |
+| Macintosh Classic II ROM (512 KiB) | `5e27acb45173a87e9dfd2c2a411f7cf521ff3cc8bfab083963cf4757d6ca289c` |
 | [System 1.1 System Disk (raw 400K)](https://archive.org/details/mac-os-system-1.1-finder-1.1g-macintosh-system-disk-apr-1984-3.5-400k) | `b0a35cfb484dd91c70e5a5a16e382f1d1ec41b87b5f8ebeaddd8da643c8ce5ef` |

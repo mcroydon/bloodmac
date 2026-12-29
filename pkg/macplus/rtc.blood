@@ -21,7 +21,19 @@ pub fn new_rtc() -> Rtc {
     Rtc { pram: Vec.filled(256, 0) }
 }
 
+pub fn load_pram(mut rtc: Rtc, data: [u8]) {
+    let n = if data.len() < 256 { data.len() } else { 256 }
+    for i in 0..n { rtc.pram[i] = data[i] }
+}
+
+pub fn save_pram(rtc: Rtc) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(256, 0)
+    for i in 0..256 { out[i] = rtc.pram[i] }
+    out
+}
+
 pub fn rtc_sync(mut rtc: Rtc, cycle: u64) {
+    if cycle <= rtc.epoch_cycle { return }
     let elapsed = (cycle - rtc.epoch_cycle) / 7833600
     rtc.seconds = (rtc.seconds + elapsed) & 0xffffffff
     rtc.epoch_cycle += elapsed * 7833600

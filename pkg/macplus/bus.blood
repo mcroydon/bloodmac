@@ -28,6 +28,13 @@ pub struct Bus {
     cycles: u64 = 0,
     video_wait: u64 = 0,
     vpa_wait: u64 = 0,
+    frame_start: u64 = 0,
+    frame_end: u64 = 130240,
+    line_start: u64 = 0,
+    line_end: u64 = 352,
+    next_vblank: u64 = 130240,
+    next_sec: u64 = 7833600,
+    via_next_event: u64 = 0,
     raster: Vec<u8> = [],
     next_fetch: u64 = 9856,
     fetch_index: u64 = 0,
@@ -108,6 +115,29 @@ priv fn via_read(v: Via, addr: u64) -> u64 fails { Fault } {
     }
 }
 
+pub fn via_schedule(mut b: Bus) {
+    let next = b.next_vblank
+    if b.next_sec < next { next = b.next_sec }
+    if b.via.t1_armed {
+        let t1 = b.via.t1_deadline * 10
+        if t1 < next { next = t1 }
+    }
+    if b.via.t2_armed {
+        let t2 = b.via.t2_deadline * 10
+        if t2 < next { next = t2 }
+    }
+    if b.model.is_se() {
+        if b.adb.due != 0 && b.adb.due < next { next = b.adb.due }
+        if b.adb.bus_due != 0 && b.adb.bus_due < next { next = b.adb.bus_due }
+        if b.adb.poll_due != 0 && b.adb.state == 3 && b.adb.phase == 0 && b.adb.poll_due < next {
+            next = b.adb.poll_due
+        }
+    } else if b.key_due != 0 && b.key_due < next {
+        next = b.key_due
+    }
+    b.via_next_event = next
+}
+
 pub fn via_sync(mut b: Bus) {
     if b.model.is_se() { adb_sync(mut b) }
     if !b.model.is_se() && b.key_due != 0 && b.cycles >= b.key_due {
@@ -131,14 +161,32 @@ pub fn via_sync(mut b: Bus) {
             b.via.t1_deadline += (1 + (ticks - b.via.t1_deadline) / period) * period
         } else { b.via.t1_armed = false }
     }
-    if b.via.t2_armed && b.cycles / 10 >= b.via.t2_deadline {
+    if b.via.t2_armed && ticks >= b.via.t2_deadline {
         b.via.ifr |= 32
         b.via.t2_armed = false
     }
     // 704 pixels per line at two pixels per CPU cycle, 370 lines per frame.
-    if b.cycles / 130240 != b.via.last_cycle / 130240 { b.via.ifr |= 2 }
-    if b.cycles / 7833600 != b.via.last_cycle / 7833600 { b.via.ifr |= 1 }
+    if b.cycles >= b.via.last_cycle {
+        if b.cycles >= b.next_vblank {
+            b.via.ifr |= 2
+            b.next_vblank = if b.cycles < b.next_vblank + 130240 {
+                b.next_vblank + 130240
+            } else { (b.cycles / 130240 + 1) * 130240 }
+        }
+        if b.cycles >= b.next_sec {
+            b.via.ifr |= 1
+            b.next_sec = if b.cycles < b.next_sec + 7833600 {
+                b.next_sec + 7833600
+            } else { (b.cycles / 7833600 + 1) * 7833600 }
+        }
+    } else {
+        if b.cycles / 130240 != b.via.last_cycle / 130240 { b.via.ifr |= 2 }
+        if b.cycles / 7833600 != b.via.last_cycle / 7833600 { b.via.ifr |= 1 }
+        b.next_vblank = (b.cycles / 130240 + 1) * 130240
+        b.next_sec = (b.cycles / 7833600 + 1) * 7833600
+    }
     b.via.last_cycle = b.cycles
+    via_schedule(mut b)
 }
 
 priv fn via_write(mut b: Bus, addr: u64, byte: u64) fails { Fault } {
@@ -201,6 +249,7 @@ priv fn via_write(mut b: Bus, addr: u64, byte: u64) fails { Fault } {
     if !b.model.is_se() && (reg == 1 || reg == 3 || reg == 15) {
         b.overlay = (port_a(b.via) & 16) != 0
     }
+    via_schedule(mut b)
 }
 
 priv fn via_selected(b: Bus, addr: u64) -> bool {
@@ -217,7 +266,7 @@ pub fn machine(move image: Vec<u8>, model: Model) -> Bus fails { Fault } {
     if image.len() != model.rom_size() { fail .InvalidRom }
     Bus { model, ram: Vec.filled(model.ram_size(), 0), rom: move image, rtc: new_rtc(),
         drive: Drive { media: [], sides: model.disk_size() / 409600,
-            pwm_spindle: model == .Mac128K || model == .Mac512K, superdrive: model == .SeFdhd },
+            pwm_spindle: model == .Mac128K || model == .Mac512K, superdrive: model.has_superdrive() },
         trace: [], audio: [] }
 }
 
@@ -260,6 +309,7 @@ priv fn ram_offset(b: Bus, addr: u64) -> u64 fails { Fault } {
 priv fn rom_selected(b: Bus, addr: u64) -> bool {
     if b.rom.is_empty() { return false }
     if addr >= 0x400000 && addr < 0x440000 { return true }
+    if b.model == .Classic && addr >= 0x440000 && addr < 0x500000 { return true }
     if b.model.is_se() {
         return b.overlay && (addr < 0x100000 || (addr >= 0x200000 && addr < 0x300000))
     }
@@ -272,15 +322,44 @@ priv fn rom_selected(b: Bus, addr: u64) -> bool {
 // On a busy slot the 68000 retries DTACK every two clocks.
 priv fn ram_grant(mut b: Bus) {
     if b.rom.is_empty() || (b.cycles & 4) != 0 { return }
-    let position = b.cycles % 130240
-    if position < 9856 || position % 352 >= 256 { return }
     if b.model.is_se() && (b.cycles & 15) >= 4 { return }
+    if b.cycles >= b.frame_end || b.cycles < b.frame_start {
+        if b.cycles >= b.frame_end && b.cycles < b.frame_end + 130240 {
+            b.frame_start = b.frame_end
+            b.frame_end += 130240
+        } else {
+            b.frame_start = (b.cycles / 130240) * 130240
+            b.frame_end = b.frame_start + 130240
+        }
+        b.line_start = 0
+        b.line_end = 352
+    }
+    let position = b.cycles - b.frame_start
+    if position < 9856 { return }
+    if position >= b.line_end || position < b.line_start {
+        if position >= b.line_end && position < b.line_end + 352 {
+            b.line_start = b.line_end
+            b.line_end += 352
+        } else {
+            b.line_start = (position / 352) * 352
+            b.line_end = b.line_start + 352
+        }
+    }
+    if position - b.line_start >= 256 { return }
     let wait = 4 - (b.cycles & 2)
     b.cycles += wait
     b.video_wait += wait
 }
 
 priv fn memory_word(mut b: Bus, addr: u64) -> u64 fails { Fault } {
+    if !b.overlay && addr < 0x400000 {
+        let offset = if b.ram.len() == 0x1000000 { addr } else { addr & (b.ram.len() - 1) }
+        ram_grant(mut b)
+        return word_at(b.ram, offset)
+    }
+    if !b.rom.is_empty() && addr >= 0x400000 && addr < 0x440000 {
+        return word_at(b.rom, addr & (b.rom.len() - 1))
+    }
     if rom_selected(b, addr) {
         word_at(b.rom, addr & (b.rom.len() - 1))
     } else if b.model.is_se() && ((addr >= 0x440000 && addr < 0x580000) ||
@@ -294,7 +373,7 @@ priv fn memory_word(mut b: Bus, addr: u64) -> u64 fails { Fault } {
     } else if !b.rom.is_empty() && ((addr & 0xe80000) == 0xe00000) {
         // Provisional phase-read value; clock synchronization is still pending.
         0
-    } else if !b.rom.is_empty() && ((addr >= 0xf80000 && addr < 0xfa0000) ||
+    } else if !b.rom.is_empty() && (addr >= 0xf80000 ||
         (addr >= 0x440000 && addr < 0x500000)) {
         // No diagnostic ROM is installed; both lanes retain their last value.
         b.latch
@@ -324,7 +403,19 @@ priv fn end_overlay(mut b: Bus, addr: u64, write: bool) {
 pub fn read_word(mut b: Bus, address: u64, fc: u64) -> u64 fails { Fault } {
     let addr = address & 0xffffff
     if (addr & 1) != 0 { fail .Address(addr) }
+    if !b.overlay && addr < 0x400000 {
+        let offset = if b.ram.len() == 0x1000000 { addr } else { addr & (b.ram.len() - 1) }
+        ram_grant(mut b)
+        let value = word_at(b.ram, offset)
+        record(mut b, addr, value, fc, false)
+        return value
+    }
     end_overlay(mut b, addr, false)
+    if !b.rom.is_empty() && addr >= 0x400000 && addr < 0x440000 {
+        let value = word_at(b.rom, addr & (b.rom.len() - 1))
+        record(mut b, addr, value, fc, false)
+        return value
+    }
     peripheral_grant(mut b, addr)
     let value = if !b.rom.is_empty() && (if b.model.is_se() {
         addr >= 0x900000 && addr < 0xa00000
@@ -332,6 +423,10 @@ pub fn read_word(mut b: Bus, address: u64, fc: u64) -> u64 fails { Fault } {
         b.scc = new_scc()
         b.scc_resets += 1
         0xff00 | (b.latch & 255)
+    } else if !b.rom.is_empty() && b.model.has_scsi() && !b.scsi.disk.is_empty() && (addr & 0xf80200) == 0x580200 {
+        let hi = scsi_dma_read(mut b.scsi)
+        let lo = scsi_dma_read(mut b.scsi)
+        (hi << 8) | lo
     } else { memory_word(mut b, addr)? }
     record(mut b, addr, value, fc, false)
     value
@@ -347,7 +442,8 @@ pub fn read_byte(mut b: Bus, address: u64, fc: u64) -> u64 fails { Fault } {
     } else { addr >= 0xc00000 && addr < 0xe00000 }) {
         iwm_access(mut b, addr, false, 0)
     } else if !b.rom.is_empty() && b.model.has_scsi() && !odd && (addr & 0xf80000) == 0x580000 {
-        scsi_read(b.scsi, addr) << 8
+        let v = if !b.scsi.disk.is_empty() && (addr & 0x200) != 0 { scsi_dma_read(mut b.scsi) } else { scsi_read(b.scsi, addr) }
+        v << 8
     } else if !b.rom.is_empty() && b.model.has_scsi() && odd && (addr & 0xf80000) == 0x580000 {
         // The NCR 5380 drives the upper lane only; odd reads float.
         b.latch
@@ -409,20 +505,23 @@ pub fn write_byte(mut b: Bus, address: u64, value: u64, fc: u64) fails { Fault }
     } else if !b.rom.is_empty() && b.model.has_scsi() &&
         addr >= 0x580000 && addr < 0x600000 && (addr & 1) == 0 {
         // NCR /IOR is selected by the even address even on a CPU write.
-        let _ = scsi_read(b.scsi, addr)
+        let _ = if !b.scsi.disk.is_empty() && (addr & 0x200) != 0 { scsi_dma_read(mut b.scsi) } else { scsi_read(b.scsi, addr) }
     } else if !b.rom.is_empty() && b.model.has_scsi() && (addr & 0xf80001) == 0x580001 {
-        scsi_write(mut b.scsi, addr, byte)
+        if !b.scsi.disk.is_empty() && (addr & 0x200) != 0 { scsi_dma_write(mut b.scsi, byte) }
+        else { scsi_write(mut b.scsi, addr, byte) }
     } else if via_selected(b, addr) {
         via_write(mut b, addr, byte)?
     } else if rom_selected(b, addr) {
         // ROM ignores the write strobes, while the CPU still drives its bus.
     } else if !b.rom.is_empty() && !b.model.has_scsi() && addr >= 0x580000 && addr < 0x600000 {
         // The empty SCSI aperture has no device to accept this write.
+    } else if !b.rom.is_empty() && addr >= 0xf80000 {
+        // Unpopulated diagnostic ROM / upper bus space ignores writes (no BERR on compact Macs).
     } else {
         let offset = ram_offset(b, addr)?
         ram_grant(mut b)
-        sync_audio(mut b)
-        if !b.rom.is_empty() && offset >= b.ram.len() - 0xd900 { sync_video(mut b) }
+        if (b.capture_audio || b.drive.pwm_spindle) && b.next_sample <= b.cycles { sync_audio(mut b) }
+        if !b.raster.is_empty() && b.next_fetch <= b.cycles && offset >= b.ram.len() - 0xd900 { sync_video(mut b) }
         b.ram[offset] = byte.to_u8()
     }
     byte_cycle(mut b, addr, fc, byte, true)
@@ -431,6 +530,15 @@ pub fn write_byte(mut b: Bus, address: u64, value: u64, fc: u64) fails { Fault }
 pub fn write_word(mut b: Bus, address: u64, value: u64, fc: u64) fails { Fault } {
     let addr = address & 0xffffff
     if (addr & 1) != 0 { fail .Address(addr) }
+    if !b.overlay && addr < 0x400000 {
+        let offset = if b.ram.len() == 0x1000000 { addr } else { addr & (b.ram.len() - 1) }
+        ram_grant(mut b)
+        if (b.capture_audio || b.drive.pwm_spindle) && b.next_sample <= b.cycles { sync_audio(mut b) }
+        if !b.raster.is_empty() && b.next_fetch <= b.cycles && offset >= b.ram.len() - 0xd900 { sync_video(mut b) }
+        put_word(mut b.ram, offset, value)
+        record(mut b, addr, value & 65535, fc, true)
+        return
+    }
     end_overlay(mut b, addr, true)
     if rom_selected(b, addr) {
         record(mut b, addr, value & 65535, fc, true)
@@ -446,10 +554,20 @@ pub fn write_word(mut b: Bus, address: u64, value: u64, fc: u64) fails { Fault }
         record(mut b, addr, value & 65535, fc, true)
         return
     }
+    if !b.rom.is_empty() && b.model.has_scsi() && !b.scsi.disk.is_empty() && (addr & 0xf80200) == 0x580200 {
+        scsi_dma_write(mut b.scsi, (value >> 8) & 255)
+        scsi_dma_write(mut b.scsi, value & 255)
+        record(mut b, addr, value & 65535, fc, true)
+        return
+    }
+    if !b.rom.is_empty() && addr >= 0xf80000 {
+        record(mut b, addr, value & 65535, fc, true)
+        return
+    }
     let offset = ram_offset(b, addr)?
     ram_grant(mut b)
-    sync_audio(mut b)
-    if !b.rom.is_empty() && offset >= b.ram.len() - 0xd900 { sync_video(mut b) }
+    if (b.capture_audio || b.drive.pwm_spindle) && b.next_sample <= b.cycles { sync_audio(mut b) }
+    if !b.raster.is_empty() && b.next_fetch <= b.cycles && offset >= b.ram.len() - 0xd900 { sync_video(mut b) }
     put_word(mut b.ram, offset, value)
     record(mut b, addr, value & 65535, fc, true)
 }

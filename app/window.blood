@@ -4,11 +4,32 @@ pub extern service CursorHost {
     fn update(left: f32, top: f32, width: f32, height: f32) = "bloodmac_cursor";
 }
 
+pub extern service AudioHost {
+    fn push8(packed: u64, count: u64) = "bloodmac_audio_push8";
+    fn close() = "bloodmac_audio_close";
+}
+
+priv fn stream_audio(samples: [u8]) needs { AudioHost } {
+    let i: u64 = 0
+    while i < samples.len() {
+        let count = if samples.len() - i >= 8 { 8 } else { samples.len() - i }
+        let packed: u64 = 0
+        for j in 0..count {
+            packed |= samples[i + j].to_u64() << (j * 8)
+        }
+        AudioHost.push8(packed, count)
+        i += count
+    }
+}
+
 priv const TITLE_HEIGHT: f32 = 36.0
+priv const MAX_CLICKS: u64 = 64
 
 @derive(Copy)
 priv struct Display {
     image: ui.ImageId,
+    guest_w: u64 = 512,
+    guest_h: u64 = 342,
     w: f32 = 1024.0,
     h: f32 = 684.0,
     left: f32 = 0.0,
@@ -22,15 +43,27 @@ priv fn draw_display(d: Display, mut v: ui.View<u64>) {
 }
 
 priv fn expand_screen(bits: [u8], mut rgba: Vec<u8>) {
+    if bits.len() < 21888 || rgba.len() < 21888 * 32 { return }
+    let p: u64 = 0
     for i in 0..21888 {
         let byte = bits[i].to_u64()
-        for j in 0..8 {
-            let p = i * 32 + j * 4
-            let shade: u8 = if (byte & (128 >> j)) == 0 { 255 } else { 0 }
-            rgba[p] = shade
-            rgba[p + 1] = shade
-            rgba[p + 2] = shade
-        }
+        let s0: u8 = if (byte & 128) == 0 { 255 } else { 0 }
+        let s1: u8 = if (byte & 64) == 0 { 255 } else { 0 }
+        let s2: u8 = if (byte & 32) == 0 { 255 } else { 0 }
+        let s3: u8 = if (byte & 16) == 0 { 255 } else { 0 }
+        let s4: u8 = if (byte & 8) == 0 { 255 } else { 0 }
+        let s5: u8 = if (byte & 4) == 0 { 255 } else { 0 }
+        let s6: u8 = if (byte & 2) == 0 { 255 } else { 0 }
+        let s7: u8 = if (byte & 1) == 0 { 255 } else { 0 }
+        rgba[p] = s0; rgba[p + 1] = s0; rgba[p + 2] = s0
+        rgba[p + 4] = s1; rgba[p + 5] = s1; rgba[p + 6] = s1
+        rgba[p + 8] = s2; rgba[p + 9] = s2; rgba[p + 10] = s2
+        rgba[p + 12] = s3; rgba[p + 13] = s3; rgba[p + 14] = s3
+        rgba[p + 16] = s4; rgba[p + 17] = s4; rgba[p + 18] = s4
+        rgba[p + 20] = s5; rgba[p + 21] = s5; rgba[p + 22] = s5
+        rgba[p + 24] = s6; rgba[p + 25] = s6; rgba[p + 26] = s6
+        rgba[p + 28] = s7; rgba[p + 29] = s7; rgba[p + 30] = s7
+        p += 32
     }
 }
 
@@ -52,14 +85,22 @@ priv struct Click {
 }
 
 priv fn pointer_event(mut p: Pointer, d: Display, kind: u32, a: i32, b: i32) {
-    let x = (a.to_f32() / 16.0 - d.left) * 512.0 / d.w
-    let y = (b.to_f32() / 16.0 - d.top) * 342.0 / d.h
-    if !p.pressed && (kind == 5 || x < 0.0 || y < 0.0 || x >= 512.0 || y >= 342.0) { return }
+    if d.w <= 0.0 || d.h <= 0.0 || d.guest_w == 0 || d.guest_h == 0 { return }
+    let gw = d.guest_w.to_f32()
+    let gh = d.guest_h.to_f32()
+    let x = (a.to_f32() / 16.0 - d.left) * gw / d.w
+    let y = (b.to_f32() / 16.0 - d.top) * gh / d.h
+    if x != x || y != y { return }
+    if !p.pressed && (kind == 5 || x < 0.0 || y < 0.0 || x >= gw || y >= gh) { return }
     if kind != 3 { p.pressed = kind == 4 }
-    p.x = if x < 0.0 { 0 } else if x > 511.0 { 511 } else { x.to_u64() }
-    p.y = if y < 0.0 { 0 } else if y > 341.0 { 341 } else { y.to_u64() }
+    let max_x = d.guest_w - 1
+    let max_y = d.guest_h - 1
+    p.x = if x < 0.0 { 0 } else if x > max_x.to_f32() { max_x } else { x.to_u64() }
+    p.y = if y < 0.0 { 0 } else if y > max_y.to_f32() { max_y } else { y.to_u64() }
     p.active = true
-    if kind != 3 { p.buttons.push(Click { x: p.x, y: p.y, down: kind == 4 }) }
+    if kind != 3 && p.buttons.len() < MAX_CLICKS {
+        p.buttons.push(Click { x: p.x, y: p.y, down: kind == 4 })
+    }
 }
 
 test "title strip excludes clicks and display coordinates include its offset" {
@@ -72,6 +113,19 @@ test "title strip excludes clicks and display coordinates include its offset" {
     assert p.pressed && p.x == 20 && p.y == 6
     pointer_event(mut p, d, 5, 640, 240)
     assert !p.pressed && p.buttons.len() == 2 && p.buttons[1].y == 0
+}
+
+test "pointer_event ignores zero display bounds and caps queued clicks" {
+    let zero = Display { image: ui.ImageId.none(), w: 0.0, h: 0.0 }
+    let p = Pointer { buttons: [] }
+    pointer_event(mut p, zero, 4, 640, 640)
+    assert !p.active && p.buttons.is_empty()
+    let d = Display { image: ui.ImageId.none() }
+    for _ in 0..80 {
+        pointer_event(mut p, d, 4, 640, 16 * (TITLE_HEIGHT.to_i32() + 12))
+        pointer_event(mut p, d, 5, 640, 16 * (TITLE_HEIGHT.to_i32() + 12))
+    }
+    assert p.buttons.len() == MAX_CLICKS
 }
 
 // Read the system's reported pointer to correct for guest mouse acceleration.
@@ -132,6 +186,8 @@ priv trait WindowGuest {
     fn pixels(mut g: Self, mut rgba: Vec<u8>);
     fn capture(g: Self) -> Vec<u8>;
     fn keymap(g: Self, index: u64) -> u8;
+    fn set_audio_capture(mut g: Self, on: bool);
+    fn drain_audio(mut g: Self, mut out: Vec<u8>);
 }
 
 priv struct CompactGuest {
@@ -154,7 +210,20 @@ impl WindowGuest for CompactGuest {
         expand_screen(g.bus.raster, mut rgba)
     }
     fn capture(g: CompactGuest) -> Vec<u8> { macplus.screen(g.bus) }
-    fn keymap(g: CompactGuest, index: u64) -> u8 { g.bus.ram[0x174 + index] }
+    fn keymap(g: CompactGuest, index: u64) -> u8 {
+        let addr = 0x174 + index
+        if addr < g.bus.ram.len() { g.bus.ram[addr] } else { 0 }
+    }
+    fn set_audio_capture(mut g: CompactGuest, on: bool) {
+        g.bus.capture_audio = on
+        if on { g.bus.next_sample = g.bus.cycles + 352 }
+        g.bus.audio.clear()
+    }
+    fn drain_audio(mut g: CompactGuest, mut out: Vec<u8>) {
+        macplus.sync_audio(mut g.bus)
+        for s in g.bus.audio.view_of() { out.push(s) }
+        g.bus.audio.clear()
+    }
 }
 
 priv struct Se30Guest {
@@ -174,29 +243,75 @@ impl WindowGuest for Se30Guest {
     }
     fn tick_frame(mut g: Se30Guest, mut pointer: Pointer, frame: u64) fails { macplus.Fault, mac30.Fault } {
         if pointer.active {
-            let motion = pointer_motion(mut pointer,
-                macplus.word_at(g.bus.ram, 0x832), macplus.word_at(g.bus.ram, 0x830), 3)
+            // Read MTemp ($082A/$0828) so ADB feedback reflects delivered packets immediately without 1-VBL overshoot.
+            let mx = mac30.instruction_word(g.cpu, g.bus, 0x82a, 2) ?? 0
+            let my = mac30.instruction_word(g.cpu, g.bus, 0x828, 2) ?? 0
+            let motion = pointer_motion(mut pointer, mx, my, 3)
             if motion.button is .Some(down) {
                 g.bus.adb.button = down
                 g.bus.adb.mouse_pending = true
             }
-            g.bus.adb.dx += if motion.right { motion.x.to_i64() } else { 0 - motion.x.to_i64() }
-            g.bus.adb.dy += if motion.down { motion.y.to_i64() } else { 0 - motion.y.to_i64() }
-            if motion.x != 0 || motion.y != 0 { g.bus.adb.mouse_pending = true }
+            let step_x = if g.bus.model == .ClassicII {
+                if motion.x > 30 { 15 } else if motion.x > 1 { motion.x / 2 } else { motion.x }
+            } else { motion.x }
+            let step_y = if g.bus.model == .ClassicII {
+                if motion.y > 30 { 15 } else if motion.y > 1 { motion.y / 2 } else { motion.y }
+            } else { motion.y }
+            g.bus.adb.dx += if motion.right { step_x.to_i64() } else { 0 - step_x.to_i64() }
+            g.bus.adb.dy += if motion.down { step_y.to_i64() } else { 0 - step_y.to_i64() }
+            if step_x != 0 || step_y != 0 { g.bus.adb.mouse_pending = true }
         }
         let end = frame * 260480
         while g.bus.cycles < end { mac30.step(mut g.cpu, mut g.bus)? }
     }
     fn pixels(mut g: Se30Guest, mut rgba: Vec<u8>) {
-        expand_screen(mac30.frame_bits(g.bus), mut rgba)
+        if g.bus.model == .IIcx || g.bus.model == .IIci { mac30.render_rgba(g.bus, mut rgba) }
+        else { expand_screen(mac30.frame_bits(g.bus), mut rgba) }
     }
     fn capture(g: Se30Guest) -> Vec<u8> { mac30.screen(g.bus) }
-    fn keymap(g: Se30Guest, index: u64) -> u8 { g.bus.ram[0x174 + index] }
+    fn keymap(g: Se30Guest, index: u64) -> u8 {
+        (mac30.instruction_word(g.cpu, g.bus, 0x174 + index, 1) ?? 0).to_u8()
+    }
+    fn set_audio_capture(mut g: Se30Guest, on: bool) {
+        g.bus.sound.capture_audio = on
+        g.bus.sound.sampled_at = g.bus.cycles
+        g.bus.sound.audio.clear()
+    }
+    fn drain_audio(mut g: Se30Guest, mut out: Vec<u8>) {
+        mac30.sound_sync(mut g.bus.sound, g.bus.cycles)
+        for s in g.bus.sound.audio.view_of() { out.push(s) }
+        g.bus.sound.audio.clear()
+    }
 }
 
-pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str) -> u8 needs { ui.WindowHost, CursorHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+pub struct RunOpts {
+    pram_path: str = "",
+    overlay_path: str = "",
+    scsi_path: str = "",
+    serial_loopback: bool = false,
+}
+
+priv fn read_optional(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } {
+    if path.is_empty() { return [] }
+    let r = try std.sys.Fs.read_regular_bounded(path, max_bytes)
+    if r is .Ok(bytes) { std.bytes.Bytes.into_vec(move bytes) } else { [] }
+}
+
+pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let b = macplus.machine(move image, model)?
-    macplus.mount_disk(mut b.drive, disk)
+    let pram_in = read_optional(opts.pram_path, 4096)
+    if !pram_in.is_empty() { macplus.load_pram(mut b.rtc, pram_in) }
+    if !opts.scsi_path.is_empty() {
+        let scsi_img = read_optional(opts.scsi_path, 67108864)
+        if !scsi_img.is_empty() { macplus.mount_scsi_disk(mut b.scsi, scsi_img) }
+    }
+    b.scc.loopback = opts.serial_loopback
+    if !opts.overlay_path.is_empty() {
+        let ov = read_optional(opts.overlay_path, 2097152)
+        macplus.mount_writable_disk(mut b.drive, disk, ov)
+    } else {
+        macplus.mount_disk(mut b.drive, disk)
+    }
     b.raster = Vec.filled(21888, 0)
     let c = macplus.reset(mut b)?
     let title = match model {
@@ -206,29 +321,78 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str) -
         .Mac512K => "Bloodmac — Macintosh 512K",
         .SE => "Bloodmac — Macintosh SE",
         .SeFdhd => "Bloodmac — Macintosh SE FDHD",
+        .Classic => "Bloodmac — Macintosh Classic",
     }
     let hd = b.drive.high_density
     let guest = CompactGuest { bus: move b, cpu: move c }
-    play_window(mut guest, title, check, hd, model == .Mac128K, false)?
+    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, 512, 342)?
+    if !opts.pram_path.is_empty() { std.sys.Fs.write(opts.pram_path, macplus.save_pram(guest.bus.rtc))? }
+    if !opts.overlay_path.is_empty() && guest.bus.drive.dirty {
+        std.sys.Fs.write(opts.overlay_path, macplus.export_overlay(guest.bus.drive, disk))?
+    }
+    rc
 }
 
-pub fn play_se30(move image: Vec<u8>, move video: Vec<u8>, disk: [u8], check: str) -> u8 needs { ui.WindowHost, CursorHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
-    let b = mac30.machine(move image, move video)?
-    if !disk.is_empty() { macplus.mount_disk(mut b.drive, disk) }
+pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+    let b = match model {
+        .IIcx => mac30.iicx(move image, move video)?,
+        .IIci => mac30.iici(move image)?,
+        .ClassicII => mac30.classic2(move image)?,
+        .Se30 => mac30.machine(move image, move video)?,
+    }
+    let pram_in = read_optional(opts.pram_path, 4096)
+    if !pram_in.is_empty() {
+        if model == .ClassicII { mac30.egret_load_pram(mut b.egret, pram_in) }
+        else { macplus.load_pram(mut b.rtc, pram_in) }
+    }
+    if !opts.scsi_path.is_empty() {
+        let scsi_img = read_optional(opts.scsi_path, 67108864)
+        if !scsi_img.is_empty() { macplus.mount_scsi_disk(mut b.scsi, scsi_img) }
+    }
+    b.scc.loopback = opts.serial_loopback
+    if !disk.is_empty() {
+        if !opts.overlay_path.is_empty() {
+            let ov = read_optional(opts.overlay_path, 2097152)
+            macplus.mount_writable_disk(mut b.drive, disk, ov)
+        } else {
+            macplus.mount_disk(mut b.drive, disk)
+        }
+    }
     let c = mac30.reset(b)?
     let hd = b.drive.high_density
+    let gw = mac30.display_width(b)
+    let gh = mac30.display_height(b)
+    let title = match model {
+        .IIcx => "Bloodmac — Macintosh IIcx",
+        .IIci => "Bloodmac — Macintosh IIci",
+        .ClassicII => "Bloodmac — Macintosh Classic II",
+        .Se30 => "Bloodmac — Macintosh SE/30",
+    }
     let guest = Se30Guest { bus: move b, cpu: move c }
-    play_window(mut guest, "Bloodmac — Macintosh SE/30", check, hd, false, true)?
+    let rc = play_window(mut guest, title, check, hd, false, true, gw, gh)?
+    if !opts.pram_path.is_empty() {
+        let data = if model == .ClassicII { mac30.egret_save_pram(guest.bus.egret) } else { macplus.save_pram(guest.bus.rtc) }
+        std.sys.Fs.write(opts.pram_path, data)?
+    }
+    if !opts.overlay_path.is_empty() && !disk.is_empty() && guest.bus.drive.dirty {
+        std.sys.Fs.write(opts.overlay_path, macplus.export_overlay(guest.bus.drive, disk))?
+    }
+    rc
 }
 
-priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool) -> u8 needs { ui.WindowHost, CursorHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
-    let sh = ui.Window.open(1024.0, 684.0 + TITLE_HEIGHT, title, .Dark, .Standard { min_w_pt: 512.0, min_h_pt: 342.0 + TITLE_HEIGHT })
+priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+    let init_scale: f32 = if guest_w > 512 { 1.5 } else { 2.0 }
+    let init_w = guest_w.to_f32() * init_scale
+    let init_h = guest_h.to_f32() * init_scale
+    let sh = ui.Window.open(init_w, init_h + TITLE_HEIGHT, title, .Dark, .Standard { min_w_pt: guest_w.to_f32(), min_h_pt: guest_h.to_f32() + TITLE_HEIGHT })
     if !sh.is_open() { std.sys.Stdio.eprintln("Could not open the Blood window"); return 2 }
     defer sh.close()
     defer CursorHost.update(0.0, 0.0, 0.0, 0.0)
-    let scene = ui.Scene.open<u64>(32, 1024.0, 684.0 + TITLE_HEIGHT)
-    let d = Display { image: ui.ImageId.none() }
-    let rgba: Vec<u8> = Vec.filled(700416, 255)
+    defer AudioHost.close()
+    let scene = ui.Scene.open<u64>(32, init_w, init_h + TITLE_HEIGHT)
+    let d = Display { image: ui.ImageId.none(), guest_w, guest_h, w: init_w, h: init_h }
+    let rgba: Vec<u8> = Vec.filled(guest_w * guest_h * 4, 255)
+    let audio_buf: Vec<u8> = []
     let events = Vec.filled(128, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let p = Pointer { buttons: [] }
     let held: u64 = 0
@@ -250,9 +414,11 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                 scene = ui.Scene.open<u64>(32, w, h)
                 let available = h - TITLE_HEIGHT
                 if available <= 0.0 { continue }
-                let scale = if w / 512.0 < available / 342.0 { w / 512.0 } else { available / 342.0 }
-                d.w = scale * 512.0
-                d.h = scale * 342.0
+                let gw = guest_w.to_f32()
+                let gh = guest_h.to_f32()
+                let scale = if w / gw < available / gh { w / gw } else { available / gh }
+                d.w = scale * gw
+                d.h = scale * gh
                 d.left = (w - d.w) / 2.0
                 d.top = TITLE_HEIGHT + (available - d.h) / 2.0
             }
@@ -287,9 +453,9 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
         let open_editor = !early_check && !se30 && frame == (if hd_check { 8000 } else { 5600 })
         let select_folder = early_check && frame == 5600
         if !check.is_empty() && (open_disk || open_editor || select_folder) {
-            let x: i32 = if open_disk { 470 } else if select_folder { 63 } else if hd_check { 51 } else { 44 }
+            let x: i32 = if open_disk { (guest_w - 42).to_i32() } else if select_folder { 63 } else if hd_check { 51 } else { 44 }
             let y: i32 = if open_disk { 41 } else if select_folder { 154 } else if hd_check { 224 } else { 155 }
-            let original = Display { image: d.image }
+            let original = Display { image: d.image, guest_w, guest_h, w: guest_w.to_f32() * 2.0, h: guest_h.to_f32() * 2.0 }
             let clicks: u64 = if select_folder || se30 { 1 } else { 2 }
             for _ in 0..clicks {
                 let host_y = TITLE_HEIGHT.to_i32() * 16 + y * 32 + 8
@@ -345,7 +511,7 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
         guest.tick_frame(mut p, frame)?
         if turbo && frame % 16 != 0 { continue }
         guest.pixels(mut rgba)
-        d.image = sh.replace_image(d.image, rgba, 512, 342)
+        d.image = sh.replace_image(d.image, rgba, guest_w, guest_h)
         if d.image.is_none() { std.sys.Stdio.eprintln("Display upload failed"); return 2 }
         scene.invalidate()
         let kind = scene.step_host_with(d, mut sh, draw_display)
@@ -361,8 +527,14 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
             std.sys.Fs.write("$check.bgra", pixels)?
             return 0
         }
-        if frame >= 4400 && check.is_empty() { turbo = false }
-        if !turbo {
+        if frame >= 4400 && check.is_empty() && turbo {
+            turbo = false
+            guest.set_audio_capture(true)
+        }
+        if !turbo && check.is_empty() {
+            audio_buf.clear()
+            guest.drain_audio(mut audio_buf)
+            if !audio_buf.is_empty() { stream_audio(audio_buf) }
             let stamp = std.perf.now_ns()
             if deadline + 50000000 < stamp { deadline = stamp }
             deadline += 130240000000000 / 7833600

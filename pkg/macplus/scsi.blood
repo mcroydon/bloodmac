@@ -1,0 +1,415 @@
+namespace macplus
+
+// NCR 5380 SCSI initiator and SCSI-1 hard disk target (ID 0).
+// When no disk image is mounted (disk.is_empty()), bus behavior matches an
+// empty SCSI bus so existing bus-free traces and frame hashes stay bit-exact.
+pub struct Scsi {
+    data: u64 = 0,
+    initiator: u64 = 0,
+    mode: u64 = 0,
+    target: u64 = 0,
+    select_enable: u64 = 0,
+    target_id: u64 = 0,
+    disk: Vec<u8> = [],
+    dirty: bool = false,
+    reads: u64 = 0,
+    writes: u64 = 0,
+    // Target bus state: 0=Free, 1=DataOut, 2=DataIn, 3=Command, 4=Status, 5=MsgOut, 6=MsgIn
+    phase: u64 = 0,
+    target_bsy: bool = false,
+    target_req: bool = false,
+    dma_dir: u64 = 0, // 0=none, 1=send(out), 2=recv(in)
+    cdb: [u8; 12] = [0; 12],
+    cdb_len: u64 = 0,
+    cdb_pos: u64 = 0,
+    buf: Vec<u8> = [],
+    buf_pos: u64 = 0,
+    write_lba: u64 = 0,
+    status: u8 = 0,
+    message: u8 = 0,
+    sense_key: u8 = 0,
+    sense_asc: u8 = 0,
+}
+
+pub fn mount_scsi_disk(mut s: Scsi, data: [u8]) {
+    s.disk = Vec.with_capacity<u8>(data.len())
+    for b in data { s.disk.push(b) }
+    s.dirty = false
+    s.reads = 0
+    s.writes = 0
+    scsi_reset_bus(mut s)
+}
+
+pub fn scsi_reset_controller(mut s: Scsi) {
+    s.data = 0
+    s.initiator = 0
+    s.mode = 0
+    s.target = 0
+    s.select_enable = 0
+    scsi_reset_bus(mut s)
+}
+
+priv fn scsi_reset_bus(mut s: Scsi) {
+    s.phase = 0
+    s.target_bsy = false
+    s.target_req = false
+    s.dma_dir = 0
+    s.cdb_len = 0
+    s.cdb_pos = 0
+    s.buf.clear()
+    s.buf_pos = 0
+    s.status = 0
+    s.message = 0
+}
+
+priv fn scsi_phase_bits(phase: u64) -> u64 {
+    // Bit 0 = I/O, Bit 1 = C/D, Bit 2 = MSG (matches TCR bits 0..2).
+    match phase {
+        1 => 0, // DATA OUT
+        2 => 1, // DATA IN
+        3 => 2, // COMMAND
+        4 => 3, // STATUS
+        5 => 6, // MESSAGE OUT
+        6 => 7, // MESSAGE IN
+        _ => 0,
+    }
+}
+
+priv fn scsi_cdb_length(opcode: u64) -> u64 {
+    let group = opcode >> 5
+    if group == 0 { 6 }
+    else if group == 1 || group == 2 { 10 }
+    else if group == 5 { 12 }
+    else { 6 }
+}
+
+priv fn scsi_enter_status(mut s: Scsi, status: u8) {
+    s.status = status
+    s.message = 0
+    s.phase = 4
+    s.target_req = true
+}
+
+priv fn scsi_push_str(mut out: Vec<u8>, text: str) {
+    for i in 0..text.len() { out.push(text.byte(i)) }
+}
+
+priv fn scsi_execute(mut s: Scsi) {
+    let op = s.cdb[0].to_u64()
+    let blocks = s.disk.len() / 512
+    s.buf.clear()
+    s.buf_pos = 0
+    s.sense_key = 0
+    s.sense_asc = 0
+    match op {
+        0x00 | 0x01 | 0x1e | 0x2f => {
+            // TEST UNIT READY, REZERO UNIT, PREVENT/ALLOW MEDIUM REMOVAL, VERIFY(10)
+            scsi_enter_status(mut s, 0)
+        },
+        0x03 => {
+            // REQUEST SENSE
+            let alloc = s.cdb[4].to_u64()
+            let len = if alloc == 0 { 4 } else if alloc < 18 { alloc } else { 18 }
+            let resp: Vec<u8> = Vec.filled(18, 0)
+            resp[0] = 0x70
+            resp[2] = s.sense_key
+            resp[7] = 10
+            resp[12] = s.sense_asc
+            for i in 0..len { s.buf.push(resp[i]) }
+            s.phase = 2
+            s.target_req = true
+        },
+        0x08 | 0x28 => {
+            // READ(6) / READ(10)
+            let lba = if op == 0x08 {
+                ((s.cdb[1].to_u64() & 0x1f) << 16) | (s.cdb[2].to_u64() << 8) | s.cdb[3].to_u64()
+            } else {
+                (s.cdb[2].to_u64() << 24) | (s.cdb[3].to_u64() << 16) |
+                (s.cdb[4].to_u64() << 8) | s.cdb[5].to_u64()
+            }
+            let count = if op == 0x08 {
+                let c = s.cdb[4].to_u64()
+                if c == 0 { 256 } else { c }
+            } else {
+                (s.cdb[7].to_u64() << 8) | s.cdb[8].to_u64()
+            }
+            if count == 0 {
+                scsi_enter_status(mut s, 0)
+                return
+            }
+            if lba + count > blocks {
+                s.sense_key = 5
+                s.sense_asc = 0x21
+                scsi_enter_status(mut s, 2)
+                return
+            }
+            let off = lba * 512
+            let bytes = count * 512
+            s.buf = Vec.with_capacity<u8>(bytes)
+            for i in 0..bytes { s.buf.push(s.disk[off + i]) }
+            s.reads += count
+            s.phase = 2
+            s.target_req = true
+        },
+        0x0a | 0x2a => {
+            // WRITE(6) / WRITE(10)
+            let lba = if op == 0x0a {
+                ((s.cdb[1].to_u64() & 0x1f) << 16) | (s.cdb[2].to_u64() << 8) | s.cdb[3].to_u64()
+            } else {
+                (s.cdb[2].to_u64() << 24) | (s.cdb[3].to_u64() << 16) |
+                (s.cdb[4].to_u64() << 8) | s.cdb[5].to_u64()
+            }
+            let count = if op == 0x0a {
+                let c = s.cdb[4].to_u64()
+                if c == 0 { 256 } else { c }
+            } else {
+                (s.cdb[7].to_u64() << 8) | s.cdb[8].to_u64()
+            }
+            if count == 0 {
+                scsi_enter_status(mut s, 0)
+                return
+            }
+            if lba + count > blocks {
+                s.sense_key = 5
+                s.sense_asc = 0x21
+                scsi_enter_status(mut s, 2)
+                return
+            }
+            s.write_lba = lba
+            s.buf = Vec.filled(count * 512, 0)
+            s.buf_pos = 0
+            s.phase = 1
+            s.target_req = true
+        },
+        0x12 => {
+            // INQUIRY
+            let alloc = s.cdb[4].to_u64()
+            let full: Vec<u8> = []
+            full.push(0); full.push(0); full.push(1); full.push(1)
+            full.push(31); full.push(0); full.push(0); full.push(0)
+            scsi_push_str(mut full, "APPLE   ")
+            scsi_push_str(mut full, "BLOODMAC HD     ")
+            scsi_push_str(mut full, "1.0 ")
+            let len = if alloc < full.len() { alloc } else { full.len() }
+            if len == 0 {
+                scsi_enter_status(mut s, 0)
+                return
+            }
+            for i in 0..len { s.buf.push(full[i]) }
+            s.phase = 2
+            s.target_req = true
+        },
+        0x1a => {
+            // MODE SENSE(6)
+            let page = s.cdb[2].to_u64() & 0x3f
+            let alloc = s.cdb[4].to_u64()
+            let full: Vec<u8> = []
+            // 4-byte mode header + 8-byte block descriptor.
+            full.push(0); full.push(0); full.push(0); full.push(8)
+            full.push(0)
+            full.push(((blocks >> 16) & 255).to_u8())
+            full.push(((blocks >> 8) & 255).to_u8())
+            full.push((blocks & 255).to_u8())
+            full.push(0); full.push(0); full.push(2); full.push(0) // 512 B/block
+            if page == 0x30 || page == 0x3f {
+                full.push(0x30)
+                full.push(22)
+                scsi_push_str(mut full, "APPLE COMPUTER, INC   ")
+            }
+            full[0] = (full.len() - 1).to_u8()
+            let len = if alloc < full.len() { alloc } else { full.len() }
+            if len == 0 {
+                scsi_enter_status(mut s, 0)
+                return
+            }
+            for i in 0..len { s.buf.push(full[i]) }
+            s.phase = 2
+            s.target_req = true
+        },
+        0x25 => {
+            // READ CAPACITY(10)
+            let last = if blocks > 0 { blocks - 1 } else { 0 }
+            s.buf.push(((last >> 24) & 255).to_u8())
+            s.buf.push(((last >> 16) & 255).to_u8())
+            s.buf.push(((last >> 8) & 255).to_u8())
+            s.buf.push((last & 255).to_u8())
+            s.buf.push(0); s.buf.push(0); s.buf.push(2); s.buf.push(0)
+            s.phase = 2
+            s.target_req = true
+        },
+        _ => {
+            s.sense_key = 5
+            s.sense_asc = 0x20
+            scsi_enter_status(mut s, 2)
+        },
+    }
+}
+
+priv fn scsi_finish_data_out(mut s: Scsi) {
+    let off = s.write_lba * 512
+    if off + s.buf.len() <= s.disk.len() {
+        for i in 0..s.buf.len() { s.disk[off + i] = s.buf[i] }
+        s.dirty = true
+        s.writes += s.buf.len() / 512
+    }
+    scsi_enter_status(mut s, 0)
+}
+
+priv fn scsi_advance_host_byte(mut s: Scsi, byte: u8) {
+    if s.phase == 5 {
+        // MESSAGE OUT (e.g. IDENTIFY): move to COMMAND phase.
+        s.phase = 3
+        s.cdb_len = 0
+        s.cdb_pos = 0
+        s.target_req = true
+    } else if s.phase == 3 {
+        if s.cdb_pos == 0 { s.cdb_len = scsi_cdb_length(byte.to_u64()) }
+        if s.cdb_pos < 12 { s.cdb[s.cdb_pos] = byte }
+        s.cdb_pos += 1
+        if s.cdb_pos >= s.cdb_len {
+            scsi_execute(mut s)
+        } else {
+            s.target_req = true
+        }
+    } else if s.phase == 1 {
+        if s.buf_pos < s.buf.len() {
+            s.buf[s.buf_pos] = byte
+            s.buf_pos += 1
+        }
+        if s.buf_pos >= s.buf.len() {
+            scsi_finish_data_out(mut s)
+        } else {
+            s.target_req = true
+        }
+    }
+}
+
+priv fn scsi_advance_target_byte(mut s: Scsi) {
+    if s.phase == 2 {
+        s.buf_pos += 1
+        if s.buf_pos >= s.buf.len() {
+            scsi_enter_status(mut s, 0)
+        } else {
+            s.target_req = true
+        }
+    } else if s.phase == 4 {
+        s.phase = 6
+        s.target_req = true
+    } else if s.phase == 6 {
+        scsi_reset_bus(mut s)
+    }
+}
+
+priv fn scsi_current_byte(s: Scsi) -> u64 {
+    match s.phase {
+        2 => if s.buf_pos < s.buf.len() { s.buf[s.buf_pos].to_u64() } else { 0 },
+        4 => s.status.to_u64(),
+        6 => s.message.to_u64(),
+        _ => 0,
+    }
+}
+
+pub fn scsi_dma_read(mut s: Scsi) -> u64 {
+    if !s.target_bsy || !s.target_req { return 0 }
+    let b = scsi_current_byte(s)
+    scsi_advance_target_byte(mut s)
+    b
+}
+
+pub fn scsi_dma_write(mut s: Scsi, byte: u64) {
+    if !s.target_bsy || !s.target_req { return }
+    scsi_advance_host_byte(mut s, (byte & 255).to_u8())
+}
+
+pub fn scsi_write(mut s: Scsi, addr: u64, byte: u64) {
+    let reg = (addr >> 4) & 7
+    match reg {
+        0 => { s.data = byte & 255 },
+        1 => {
+            let old = s.initiator
+            let next = byte & 0x9f
+            s.initiator = next
+            if s.disk.is_empty() { return }
+            if (next & 0x80) != 0 {
+                scsi_reset_bus(mut s)
+                return
+            }
+            let sel = (next & 4) != 0
+            let init_bsy = (next & 8) != 0
+            let target_mask: u64 = 1 << s.target_id
+            // Target responds to Selection when SEL is asserted, initiator BSY is clear, and target ID bit is on data bus.
+            if !s.target_bsy && sel && !init_bsy && (s.data & target_mask) != 0 {
+                s.target_bsy = true
+                s.phase = 0
+                s.target_req = false
+            }
+            // Once initiator releases SEL after target asserted BSY, enter COMMAND (or MESSAGE OUT if ATN set).
+            if s.target_bsy && s.phase == 0 && !sel {
+                s.phase = if (next & 2) != 0 { 5 } else { 3 }
+                s.cdb_len = 0
+                s.cdb_pos = 0
+                s.target_req = true
+            }
+            // PIO handshake via ICR ACK (bit 4).
+            let old_ack = (old & 16) != 0
+            let new_ack = (next & 16) != 0
+            if s.target_bsy && s.phase != 0 {
+                if !old_ack && new_ack && s.target_req {
+                    s.target_req = false
+                    if s.phase == 1 || s.phase == 3 || s.phase == 5 {
+                        // Latch byte on rising edge of ACK; advance on falling edge (or stay ready).
+                        s.cdb[11] = (s.data & 255).to_u8()
+                    }
+                } else if old_ack && !new_ack && !s.target_req {
+                    if s.phase == 1 || s.phase == 3 || s.phase == 5 {
+                        let latched = s.cdb[11]
+                        scsi_advance_host_byte(mut s, latched)
+                    } else {
+                        scsi_advance_target_byte(mut s)
+                    }
+                }
+            }
+        },
+        2 => {
+            s.mode = byte & 255
+            if (s.mode & 2) == 0 { s.dma_dir = 0 }
+        },
+        3 => { s.target = byte & 15 },
+        4 => { s.select_enable = byte & 255 },
+        5 => { if !s.disk.is_empty() && (s.mode & 2) != 0 { s.dma_dir = 1 } },
+        7 => { if !s.disk.is_empty() && (s.mode & 2) != 0 { s.dma_dir = 2 } },
+        _ => {},
+    }
+}
+
+pub fn scsi_read(s: Scsi, addr: u64) -> u64 {
+    let arb = (s.mode & 1) != 0
+    let phase_bits = if s.target_bsy && s.phase != 0 { scsi_phase_bits(s.phase) } else { 0 }
+    let phase_match = (s.target & 7) == phase_bits
+    match (addr >> 4) & 7 {
+        0 => {
+            if s.target_bsy && (s.phase == 2 || s.phase == 4 || s.phase == 6) {
+                scsi_current_byte(s)
+            } else if (s.initiator & 1) != 0 || arb { s.data } else { 0 }
+        },
+        6 => {
+            if !s.disk.is_empty() && s.target_bsy && (s.phase == 2 || s.phase == 4 || s.phase == 6) {
+                scsi_current_byte(s)
+            } else { 0 }
+        },
+        1 => s.initiator | (if arb { 0x40 } else { 0 }),
+        2 => s.mode,
+        3 => s.target,
+        4 => {
+            let bsy: u64 = if s.target_bsy || (s.initiator & 8) != 0 || arb { 0x40 } else { 0 }
+            let req: u64 = if s.target_bsy && s.target_req { 0x20 } else { 0 }
+            (s.initiator & 128) | bsy | req | (phase_bits << 2) | ((s.initiator & 4) >> 1)
+        },
+        5 => {
+            let drq: u64 = if (s.mode & 2) != 0 && s.dma_dir != 0 && s.target_bsy &&
+                (s.dma_dir == 1 || (s.target_req && phase_match)) { 0x40 } else { 0 }
+            ((s.initiator & 16) >> 4) | (s.initiator & 2) | (if phase_match { 8 } else { 0 }) | drq
+        },
+        _ => 0,
+    }
+}

@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.1.2
+
+- Add **Macintosh Classic** (`--model classic`) with 512 KiB ROM, 800K GCR and
+  1.44MB MFM Finder boot and native ADB UI regression (`tools/classic-test.sh`).
+- Add **Macintosh IIcx** (`iicx-play`, `iicx-probe`) with NuBus slot 9 Toby
+  color video (`pkg/mac30/nubus.blood`), 640×480 CLUT rendering, and native UI
+  regression (`tools/iicx-test.sh`).
+- Add **Macintosh IIci** (`iici-play`, `iici-probe`) with RBV + VDAC built-in
+  640×480 color video (`pkg/mac30/rbv.blood`), ASC FIFO mode, 68882 FPU
+  (`pkg/mac30/fpu.blood`), long-format 68030 MMU descriptors, and native UI
+  regression (`tools/iici-test.sh`).
+- Add **Macintosh Classic II** (`classic2-play`, `classic2-probe`) with Eagle
+  24-bit bus, `$009F9A80` monochrome display, and Apple Egret 3-wire
+  ADB/RTC/PRAM controller (`pkg/mac30/egret.blood`), verified by
+  `tools/classic2-test.sh` and `BLOODMAC_MODEL=classic2 sh tools/ui-test.sh`.
+- Fix Macintosh 128K System 1.0 `$FFFFFE` boot failure while preserving System
+  1.1 regressions.
+- Expand 68030 instruction, MMU, and FPU coverage (`MOVEC`, `MOVE USP`,
+  `MOVES`, `CAS`, `CAS2`, `CHK.L`, `CHK2`/`CMP2`, `TRAPcc`, `TAS`, `PACK`/`UNPK`,
+  memory shifts, `TT0`/`TT1`, `PLOAD`/`PFLUSH`/`PTEST`, 68882 FPU) and add
+  SE/30 timing, `RESET`, Sony drive, and audio volume unit tests.
+- Add live macOS CoreAudio output (`app/audio.m`) respecting compact Mac VIA
+  Port A and 68030 ASC hardware volume levels.
+- Add non-destructive writable GCR/MFM floppy diff overlays (`--floppy-overlay`),
+  persistent 256-byte PRAM (`--pram`), and Z8530 SCC TX/RX FIFOs with WR14
+  local loopback (`--serial-loopback`).
+- Add NCR 5380 SCSI-1 disk target (`pkg/macplus/scsi.blood`, `--scsi`) with
+  Pseudo-DMA and verify unmodified Macintosh Plus and SE/30 Finder boot
+  directly from SCSI without a floppy (`tools/scsi-test.sh`).
+- Security hardening (bounded host reads, display/pointer validation, `RTE`
+  frame loop cap) and performance optimization (event-driven IRQ scheduling,
+  68030 TLB, fast-path memory access) preserving all deterministic hashes.
+
 ## 0.1.1
 
 - Add a Macintosh 512Ke model with 512 KiB RAM, mirrored 128 KiB ROM,

@@ -1,0 +1,349 @@
+namespace mac30
+
+// Apple Egret (68HC05) ADB/RTC/PRAM controller for Macintosh Classic II.
+// Wired to VIA1 Port B: PB3=TREQ (input, active low), PB4=BYTEACK (output), PB5=TIP (output, active high)
+// plus VIA1 Shift Register (SR) and CB1 shift-complete interrupt.
+pub struct Egret {
+    pram: [u8; 256] = [0; 256],
+    seconds: u64 = 0x83da4f80,
+    last_sec_cycle: u64 = 0,
+    rx: [u8; 32] = [0; 32],
+    rx_len: u64 = 0,
+    tx: [u8; 32] = [0; 32],
+    tx_len: u64 = 0,
+    tx_pos: u64 = 0,
+    phase: u64 = 0, // 0=idle, 1=host->egret, 2=egret->host
+    treq: bool = true, // true = high (idle), false = low (requesting transaction)
+    last_tip: bool = false,
+    last_byteack: bool = false,
+    autopoll: bool = false,
+    auto_rate: u64 = 11,
+    poll_due: u64 = 0,
+    due: u64 = 0,
+    pending_sr: u64 = 0,
+    sr_pending: bool = false,
+    pending_treq_high: bool = false,
+    kbd_addr: u64 = 2,
+    kbd_handler: u64 = 2,
+    mouse_addr: u64 = 3,
+    mouse_handler: u64 = 1,
+}
+
+pub fn new_egret() -> Egret {
+    let e = Egret {}
+    // Default Classic II PRAM validation signature ("NuLk" at 0x0C..0x0F? Leave 0 so ROM initializes PRAM cleanly).
+    e
+}
+
+pub fn egret_load_pram(mut e: Egret, data: [u8]) {
+    let n = if data.len() < 256 { data.len() } else { 256 }
+    for i in 0..n { e.pram[i] = data[i] }
+}
+
+pub fn egret_save_pram(e: Egret) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(256, 0)
+    for i in 0..256 { out[i] = e.pram[i] }
+    out
+}
+
+priv fn egret_push_tx(mut e: Egret, b: u64) {
+    if e.tx_len < 32 {
+        e.tx[e.tx_len] = (b & 255).to_u8()
+        e.tx_len += 1
+    }
+}
+
+priv fn egret_adb_cmd(mut e: Egret, mut adb: macplus.Adb, mut keys: Vec<u8>, mut key_index: u64, cmd: u64) {
+    let addr = (cmd >> 4) & 15
+    let op = (cmd >> 2) & 3
+    let reg = cmd & 3
+    e.tx_len = 0
+    e.tx_pos = 0
+    egret_push_tx(mut e, 0)
+    egret_push_tx(mut e, 0)
+    egret_push_tx(mut e, cmd)
+    if cmd == 0 {
+        // SendReset
+        e.kbd_addr = 2
+        e.kbd_handler = 2
+        e.mouse_addr = 3
+        e.mouse_handler = 1
+        adb.dx = 0
+        adb.dy = 0
+        adb.button = false
+        adb.mouse_pending = false
+        key_index = keys.len()
+        return
+    }
+    if op == 0 { return } // Flush
+    if op == 2 {
+        // Listen
+        if reg == 3 && e.rx_len >= 4 {
+            let next_addr = e.rx[2].to_u64() & 15
+            let next_handler = e.rx[3].to_u64()
+            if addr == e.kbd_addr {
+                if next_handler == 0xfe { e.kbd_addr = next_addr }
+                else if next_handler != 0 && next_handler != 0xff { e.kbd_handler = next_handler }
+            } else if addr == e.mouse_addr {
+                if next_handler == 0xfe { e.mouse_addr = next_addr }
+                else if next_handler != 0 && next_handler != 0xff { e.mouse_handler = next_handler }
+            }
+        }
+        return
+    }
+    if op == 3 {
+        // Talk
+        if addr == e.kbd_addr {
+            if reg == 3 {
+                egret_push_tx(mut e, 0x60 | e.kbd_addr)
+                egret_push_tx(mut e, e.kbd_handler)
+            } else if reg == 2 {
+                egret_push_tx(mut e, 255)
+                egret_push_tx(mut e, 255)
+            } else if reg == 0 && key_index < keys.len() {
+                let first = keys[key_index].to_u64()
+                key_index += 1
+                let second: u64 = if key_index < keys.len() {
+                    let k = keys[key_index].to_u64()
+                    key_index += 1
+                    k
+                } else { 0xff }
+                egret_push_tx(mut e, first)
+                egret_push_tx(mut e, second)
+            }
+        } else if addr == e.mouse_addr {
+            if reg == 3 {
+                egret_push_tx(mut e, 0x60 | e.mouse_addr)
+                egret_push_tx(mut e, e.mouse_handler)
+            } else if reg == 0 && adb.mouse_pending {
+                let dx = if adb.dx > 15 { 15 } else if adb.dx < -15 { -15 } else { adb.dx }
+                let dy = if adb.dy > 15 { 15 } else if adb.dy < -15 { -15 } else { adb.dy }
+                adb.dx -= dx
+                adb.dy -= dy
+                if adb.dx == 0 && adb.dy == 0 { adb.mouse_pending = false }
+                let b0: u64 = (if adb.button { 0 } else { 128 }) | ((dy & 127).to_u64())
+                let b1: u64 = 128 | ((dx & 127).to_u64())
+                egret_push_tx(mut e, b0)
+                egret_push_tx(mut e, b1)
+            }
+        }
+    }
+}
+
+priv fn egret_execute(mut e: Egret, mut adb: macplus.Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    if e.rx_len < 2 {
+        e.tx_len = 0
+        e.tx_pos = 0
+        return
+    }
+    let pkt = e.rx[0].to_u64()
+    let cmd = e.rx[1].to_u64()
+    if pkt == 0 {
+        egret_adb_cmd(mut e, mut adb, mut keys, mut key_index, cmd)
+        e.treq = false
+        return
+    }
+    if pkt != 1 {
+        e.tx_len = 0
+        e.tx_pos = 0
+        egret_push_tx(mut e, 2)
+        egret_push_tx(mut e, 0)
+        egret_push_tx(mut e, pkt)
+        e.treq = false
+        return
+    }
+    // Pseudo command.
+    if now > e.last_sec_cycle {
+        let secs = (now - e.last_sec_cycle) / 15667200
+        if secs > 0 {
+            e.seconds = (e.seconds + secs) & 0xffffffff
+            e.last_sec_cycle += secs * 15667200
+        }
+    }
+    e.tx_len = 0
+    e.tx_pos = 0
+    egret_push_tx(mut e, 1)
+    egret_push_tx(mut e, 0)
+    egret_push_tx(mut e, cmd)
+    match cmd {
+        0x01 => {
+            e.autopoll = e.rx_len >= 3 && e.rx[2] != 0
+            if e.autopoll { e.poll_due = now + 170000 } else { e.poll_due = 0 }
+        },
+        0x02 => { egret_push_tx(mut e, 0) },
+        0x03 => {
+            egret_push_tx(mut e, (e.seconds >> 24) & 255)
+            egret_push_tx(mut e, (e.seconds >> 16) & 255)
+            egret_push_tx(mut e, (e.seconds >> 8) & 255)
+            egret_push_tx(mut e, e.seconds & 255)
+        },
+        0x07 => {
+            if e.rx_len >= 4 {
+                let start = ((e.rx[2].to_u64() << 8) | e.rx[3].to_u64()) & 255
+                let len: u64 = if e.rx_len >= 5 { e.rx[4].to_u64() } else { 1 }
+                let n = if len > 28 { 28 } else { len }
+                for i in 0..n {
+                    egret_push_tx(mut e, e.pram[(start + i) & 255].to_u64())
+                }
+            }
+        },
+        0x09 => {
+            if e.rx_len >= 6 {
+                e.seconds = (e.rx[2].to_u64() << 24) | (e.rx[3].to_u64() << 16) |
+                    (e.rx[4].to_u64() << 8) | e.rx[5].to_u64()
+                e.last_sec_cycle = now
+            }
+        },
+        0x0c => {
+            if e.rx_len >= 4 {
+                let start = ((e.rx[2].to_u64() << 8) | e.rx[3].to_u64()) & 255
+                for i in 4..e.rx_len {
+                    e.pram[(start + i - 4) & 255] = e.rx[i]
+                }
+            }
+        },
+        0x14 => {
+            if e.rx_len >= 3 { e.auto_rate = e.rx[2].to_u64() }
+        },
+        0x17 | 0x1d => {
+            egret_push_tx(mut e, 0)
+            egret_push_tx(mut e, (1 << e.kbd_addr) | (1 << e.mouse_addr))
+        },
+        0x1a => { egret_push_tx(mut e, e.auto_rate) },
+        0x1b | 0x21 => { egret_push_tx(mut e, 0) },
+        _ => {},
+    }
+    e.treq = false
+}
+
+pub fn egret_sync(mut e: Egret, mut via_sr: u64, mut via_ifr: u64, mut adb: macplus.Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    if e.due != 0 && now >= e.due {
+        e.due = 0
+        if e.sr_pending {
+            via_sr = e.pending_sr
+            e.sr_pending = false
+        }
+        if e.pending_treq_high {
+            e.treq = true
+            e.pending_treq_high = false
+        }
+        via_ifr |= 4
+    }
+    if e.autopoll && e.phase == 0 && e.treq && e.tx_len == 0 && e.poll_due != 0 && now >= e.poll_due {
+        e.poll_due = now + 170000
+        if key_index < keys.len() {
+            let first = keys[key_index].to_u64()
+            key_index += 1
+            let second: u64 = if key_index < keys.len() {
+                let k = keys[key_index].to_u64()
+                key_index += 1
+                k
+            } else { 0xff }
+            e.tx_len = 0
+            e.tx_pos = 0
+            egret_push_tx(mut e, 0)
+            egret_push_tx(mut e, 0x40)
+            egret_push_tx(mut e, (e.kbd_addr << 4) | 0x0c)
+            egret_push_tx(mut e, first)
+            egret_push_tx(mut e, second)
+            e.treq = false
+            e.due = now + 200
+            e.sr_pending = false
+        } else if adb.mouse_pending {
+            let dx = if adb.dx > 15 { 15 } else if adb.dx < -15 { -15 } else { adb.dx }
+            let dy = if adb.dy > 15 { 15 } else if adb.dy < -15 { -15 } else { adb.dy }
+            adb.dx -= dx
+            adb.dy -= dy
+            if adb.dx == 0 && adb.dy == 0 { adb.mouse_pending = false }
+            let b0: u64 = (if adb.button { 0 } else { 128 }) | ((dy & 127).to_u64())
+            let b1: u64 = 128 | ((dx & 127).to_u64())
+            e.tx_len = 0
+            e.tx_pos = 0
+            egret_push_tx(mut e, 0)
+            egret_push_tx(mut e, 0x40)
+            egret_push_tx(mut e, (e.mouse_addr << 4) | 0x0c)
+            egret_push_tx(mut e, b0)
+            egret_push_tx(mut e, b1)
+            e.treq = false
+            e.due = now + 200
+            e.sr_pending = false
+        }
+    }
+}
+
+pub fn egret_port_b_write(mut e: Egret, pins: u64, acr: u64, sr: u64, mut adb: macplus.Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    let tip = (pins & 0x20) != 0
+    let byteack = (pins & 0x10) != 0
+    let shift_out = (acr & 0x10) != 0
+    let tip_changed = tip != e.last_tip
+    let ack_changed = byteack != e.last_byteack
+    e.last_tip = tip
+    e.last_byteack = byteack
+
+    if !tip {
+        if e.phase == 1 {
+            // Host finished sending command packet; execute and signal SR IRQ + TREQ low.
+            e.phase = 0
+            egret_execute(mut e, mut adb, mut keys, mut key_index, now)
+            e.due = now + 200
+            e.sr_pending = false
+            e.pending_treq_high = false
+        } else if e.phase == 2 {
+            // Host finished reading response packet.
+            e.phase = 0
+            e.tx_len = 0
+            e.tx_pos = 0
+            e.treq = true
+            e.due = 0
+            e.sr_pending = false
+            e.pending_treq_high = false
+        }
+        return
+    }
+
+    // TIP is asserted (1).
+    if shift_out {
+        if tip_changed && e.phase != 1 {
+            e.phase = 1
+            e.rx_len = 0
+        }
+        // Rising edge of BYTEACK (0 -> 1) clocks out the byte in VIA1 SR.
+        if byteack && ack_changed {
+            if e.phase != 1 {
+                e.phase = 1
+                e.rx_len = 0
+            }
+            if e.rx_len < 32 {
+                e.rx[e.rx_len] = (sr & 255).to_u8()
+                e.rx_len += 1
+            }
+            e.due = now + 200
+            e.sr_pending = false
+            e.pending_treq_high = false
+        }
+    } else {
+        // Shift in: Egret -> Host.
+        // Start byte 0 on TIP 0->1 (when BYTEACK==0), or next byte on BYTEACK 1->0.
+        let request_byte = (tip_changed && !byteack) || (ack_changed && !byteack)
+        if request_byte {
+            e.phase = 2
+            if e.tx_pos < e.tx_len {
+                e.pending_sr = e.tx[e.tx_pos].to_u64()
+                e.tx_pos += 1
+                e.sr_pending = true
+                e.due = now + 200
+                e.pending_treq_high = e.tx_pos >= e.tx_len
+            } else {
+                e.pending_sr = 0
+                e.sr_pending = true
+                e.due = now + 200
+                e.pending_treq_high = true
+            }
+        }
+    }
+}
+
+pub fn egret_port_b_inputs(e: Egret) -> u64 {
+    // Bit 3 = TREQ (1 = idle, 0 = active request). Other input bits high.
+    if e.treq { 0xff } else { 0xf7 }
+}

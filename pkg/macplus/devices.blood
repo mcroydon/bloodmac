@@ -1,65 +1,83 @@
 namespace macplus
 
-// NCR 5380 initiator registers with no targets connected. Only signals
-// actively driven by the initiator can appear on the current bus status.
-@derive(Copy)
-pub struct Scsi {
-    data: u64 = 0,
-    initiator: u64 = 0,
-    mode: u64 = 0,
-    target: u64 = 0,
-    select_enable: u64 = 0,
-}
-
-pub fn scsi_write(mut s: Scsi, addr: u64, byte: u64) {
-    match (addr >> 4) & 7 {
-        0 => { s.data = byte },
-        1 => { s.initiator = byte & 0x9f },
-        2 => { s.mode = byte },
-        3 => { s.target = byte & 15 },
-        4 => { s.select_enable = byte },
-        _ => {},
-    }
-}
-
-pub fn scsi_read(s: Scsi, addr: u64) -> u64 {
-    match (addr >> 4) & 7 {
-        0 => if (s.initiator & 1) != 0 { s.data } else { 0 },
-        1 => s.initiator,
-        2 => s.mode,
-        3 => s.target,
-        4 => (s.initiator & 128) | ((s.initiator & 8) << 3) | ((s.initiator & 4) >> 1),
-        5 => ((s.initiator & 16) >> 4) | (s.initiator & 2) | (if (s.target & 7) == 0 { 8 } else { 0 }),
-        _ => 0,
-    }
-}
-
 // Z8530 control ports: B at +0, A at +2; data ports at +4/+6.
-// Model disconnected serial lines and an empty transmitter. No serial clock yet.
+// Models channel A (Modem) and B (Printer) TX/RX FIFOs, WR14 local loopback,
+// and mouse quadrature DCD status interrupts.
 pub struct Scc {
     registers: Vec<u8>,
     pointer: u64 = 0,
     master: u64 = 0,
     dcd: u64 = 0,
     pending: u64 = 0,
+    rx_a: Vec<u8> = [],
+    rx_b: Vec<u8> = [],
+    tx_a: Vec<u8> = [],
+    tx_b: Vec<u8> = [],
+    loopback: bool = false,
 }
 
 pub fn new_scc() -> Scc {
     Scc { registers: Vec.filled(32, 0) }
 }
 
+pub fn scc_push_rx(mut s: Scc, channel_a: bool, byte: u8) {
+    if channel_a {
+        if s.rx_a.len() < 4096 { s.rx_a.push(byte) }
+    } else {
+        if s.rx_b.len() < 4096 { s.rx_b.push(byte) }
+    }
+}
+
+pub fn scc_take_tx(mut s: Scc, channel_a: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if channel_a {
+        for b in s.tx_a.view_of() { out.push(b) }
+        s.tx_a.clear()
+    } else {
+        for b in s.tx_b.view_of() { out.push(b) }
+        s.tx_b.clear()
+    }
+    out
+}
+
 pub fn scc_access(mut s: Scc, addr: u64, write: bool, value: u64) -> u64 {
     let base = (addr & 2) << 3
     let channel: u64 = if base == 0 { 1 } else { 2 }
+    let is_a = base != 0
     let reg = if (addr & 4) != 0 { 8 } else { s.pointer }
     if (addr & 4) == 0 { s.pointer = 0 }
     if !write {
         return match reg {
-            0 => if (s.dcd & channel) != 0 { 12 } else { 4 },
+            0 => {
+                let rx_avail: u64 = if is_a {
+                    if !s.rx_a.is_empty() { 1 } else { 0 }
+                } else {
+                    if !s.rx_b.is_empty() { 1 } else { 0 }
+                }
+                let dcd_bit: u64 = if (s.dcd & channel) != 0 { 8 } else { 0 }
+                4 | dcd_bit | rx_avail
+            },
             1 => 1, // RR1: all sent
             2 => if base != 0 { s.registers[2].to_u64() }
                 else if (s.pending & 2) != 0 { 10 } else if (s.pending & 1) != 0 { 2 } else { 6 },
             3 => if base == 0 { 0 } else { (s.pending & 1) | ((s.pending & 2) << 2) },
+            8 => {
+                if is_a {
+                    if s.rx_a.is_empty() { 0 } else {
+                        let b = s.rx_a[0].to_u64()
+                        for i in 1..s.rx_a.len() { s.rx_a[i - 1] = s.rx_a[i] }
+                        let _ = s.rx_a.pop() ?? 0
+                        b
+                    }
+                } else {
+                    if s.rx_b.is_empty() { 0 } else {
+                        let b = s.rx_b[0].to_u64()
+                        for i in 1..s.rx_b.len() { s.rx_b[i - 1] = s.rx_b[i] }
+                        let _ = s.rx_b.pop() ?? 0
+                        b
+                    }
+                }
+            },
             12 => s.registers[base + 12].to_u64(),
             13 => s.registers[base + 13].to_u64(),
             15 => s.registers[base + 15].to_u64() & 0xfa,
@@ -70,11 +88,23 @@ pub fn scc_access(mut s: Scc, addr: u64, write: bool, value: u64) -> u64 {
         if (value & 56) == 16 { s.pending &= 3 ^ channel }
         s.pointer = value & 7
         if (value & 56) == 8 { s.pointer |= 8 }
+    } else if reg == 8 {
+        let b = (value & 255).to_u8()
+        let local_loop = s.loopback || (s.registers[base + 14].to_u64() & 16) != 0
+        if is_a {
+            if s.tx_a.len() < 4096 { s.tx_a.push(b) }
+            if local_loop && s.rx_a.len() < 4096 { s.rx_a.push(b) }
+        } else {
+            if s.tx_b.len() < 4096 { s.tx_b.push(b) }
+            if local_loop && s.rx_b.len() < 4096 { s.rx_b.push(b) }
+        }
     } else if reg == 9 {
-        for channel in 0..2 {
-            if (value & (64 << channel)) != 0 {
-                for i in 0..16 { s.registers[16 * channel + i] = 0 }
-                s.pending &= 3 ^ (1 << channel)
+        for ch in 0..2 {
+            if (value & (64 << ch)) != 0 {
+                for i in 0..16 { s.registers[16 * ch + i] = 0 }
+                s.pending &= 3 ^ (1 << ch)
+                if ch == 0 { s.rx_b.clear(); s.tx_b.clear() }
+                else { s.rx_a.clear(); s.tx_a.clear() }
             }
         }
         s.master = value & 63
@@ -125,7 +155,12 @@ pub fn floppy_access(mut iwm: Iwm, mut swim: Swim, mut drive: Drive, now: u64, a
         0 => if !active { 255 } else if internal && !write { disk_byte(mut drive, side, now) } else { 0 },
         1 => (chip.mode & 31) | (if active { 32 } else { 0 }) | (if high { 128 } else { 0 }),
         2 => 0xc0,
-        _ => 255,
+        _ => {
+            if write && active && internal && drive.writable {
+                disk_write_gcr(mut drive, side, value)
+            }
+            255
+        },
     }
 }
 
@@ -154,7 +189,12 @@ pub fn sample_audio(mut b: Bus) {
     let port = (b.via.output_a & b.via.direction_a) | (255 ^ b.via.direction_a)
     let offset: u64 = if b.model.is_se() || (port & 8) != 0 { 0x300 } else { 0x5f00 }
     let enabled = (b.via.direction_b & 128) != 0 && (b.via.output_b & 128) == 0
-    let sample: u8 = if enabled { b.ram[b.ram.len() - offset + 2 * line] } else { 128 }
+    let vol = port & 7
+    let sample: u8 = if !enabled || vol == 0 { 128 } else {
+        let raw = b.ram[b.ram.len() - offset + 2 * line].to_i64()
+        if vol == 7 { raw.to_u8() }
+        else { (128 + ((raw - 128) * vol.to_i64()) / 7).to_u8() }
+    }
     sample_pwm(mut b)
     b.audio.push(sample)
     b.next_sample += 352

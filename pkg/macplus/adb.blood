@@ -96,6 +96,7 @@ priv fn adb_send(mut a: Adb, mut v: Via, now: u64) {
 
 pub fn adb_lines(mut b: Bus) {
     adb_port_lines(mut b.adb, mut b.via, mut b.keys, mut b.key_index, b.cycles)
+    via_schedule(mut b)
 }
 
 pub fn adb_port_lines(mut a: Adb, mut v: Via, mut keys: Vec<u8>, mut key_index: u64, now: u64) {

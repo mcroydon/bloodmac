@@ -1,0 +1,187 @@
+namespace mac30
+
+// RAM-Based Video (RBV) pseudo-VIA2 and VDAC/CLUT for Macintosh IIci and Classic II.
+// Register layout referenced against Apple's Macintosh IIci hardware guide and Snow (MIT).
+pub struct Rbv {
+    buf_b: u64 = 0x08, // Bit 3 high: no L2 cache card installed.
+    mon_p: u64 = 0x00, // Bits 2..0: depth (0=1bpp, 1=2bpp, 2=4bpp, 3=8bpp); bit 6: disable.
+    mon_sense: u64 = 6, // 6 = 13" Apple High-Res RGB (640x480).
+    sier: u64 = 0,
+    ier: u64 = 0,
+    ifr: u64 = 0,
+    vbl_irq: bool = false,
+    clut: [u8; 768] = [0; 768],
+    clut_addr: u64 = 0,
+    clut_comp: u64 = 0,
+    vdac_ctrl: u64 = 0,
+}
+
+pub fn new_rbv(sense: u64) -> Rbv {
+    let r = Rbv { mon_sense: sense }
+    // Default white (0xFE) and black (0xFF) until the ROM loads the VDAC.
+    r.clut[0xfe * 3] = 255
+    r.clut[0xfe * 3 + 1] = 255
+    r.clut[0xfe * 3 + 2] = 255
+    r
+}
+
+pub fn rbv_irq_active(r: Rbv) -> bool {
+    let slot_active = r.vbl_irq && (r.sier & 0x40) != 0
+    let flags = (r.ifr & 0x7d) | (if slot_active { 2 } else { 0 })
+    (flags & r.ier) != 0
+}
+
+pub fn rbv_read(r: Rbv, addr: u64) -> u64 {
+    match addr & 0x1f {
+        0x00 => r.buf_b,
+        0x02 => 0x3f | (if r.vbl_irq { 0 } else { 0x40 }),
+        0x03 => {
+            let slot_active = r.vbl_irq && (r.sier & 0x40) != 0
+            let flags = (r.ifr & 0x7d) | (if slot_active { 2 } else { 0 })
+            flags | (if (flags & r.ier) != 0 { 0x80 } else { 0 })
+        },
+        0x10 => 0x80 | (r.mon_p & 0x47) | ((r.mon_sense & 7) << 3),
+        0x12 => r.sier | 0x80,
+        0x13 => r.ier | 0x80,
+        _ => 0,
+    }
+}
+
+pub fn rbv_write(mut r: Rbv, addr: u64, value: u64) {
+    let byte = value & 255
+    match addr & 0x1f {
+        0x00 => { r.buf_b = (byte & 0xf7) | 8 },
+        0x02 => { if (byte & 0x40) == 0 { r.vbl_irq = false } },
+        0x03 => {
+            if (byte & 0x80) == 0 {
+                r.ifr &= 0x7f ^ (byte & 0x7f)
+                if (byte & 0x42) != 0 { r.vbl_irq = false }
+            }
+        },
+        0x10 => { r.mon_p = byte & 0xc7 },
+        0x12 => {
+            if (byte & 0x80) != 0 { r.sier |= byte & 0x7f }
+            else {
+                r.sier &= 0x7f ^ (byte & 0x7f)
+                if (byte & 0x40) != 0 { r.vbl_irq = false }
+            }
+        },
+        0x13 => {
+            if (byte & 0x80) != 0 { r.ier |= byte & 0x7f }
+            else { r.ier &= 0x7f ^ (byte & 0x7f) }
+        },
+        _ => {},
+    }
+}
+
+pub fn vdac_read(r: Rbv, addr: u64) -> u64 {
+    match addr & 0x0c {
+        0x00 => r.clut_addr,
+        0x04 => r.clut[r.clut_addr * 3 + r.clut_comp].to_u64(),
+        0x08 => r.vdac_ctrl,
+        _ => 0,
+    }
+}
+
+pub fn vdac_write(mut r: Rbv, addr: u64, value: u64) {
+    let byte = value & 255
+    match addr & 0x0c {
+        0x00 => { r.clut_addr = byte; r.clut_comp = 0 },
+        0x04 => {
+            r.clut[r.clut_addr * 3 + r.clut_comp] = byte.to_u8()
+            r.clut_comp += 1
+            if r.clut_comp == 3 {
+                r.clut_comp = 0
+                r.clut_addr = (r.clut_addr + 1) & 255
+            }
+        },
+        0x08 => { r.vdac_ctrl = byte },
+        _ => {},
+    }
+}
+
+priv fn rbv_bpp(r: Rbv) -> u64 {
+    match r.mon_p & 7 {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    }
+}
+
+pub fn rbv_render_rgba(r: Rbv, ram: [u8], mut rgba: Vec<u8>) {
+    if rgba.len() < 640 * 480 * 4 { return }
+    let bpp = rbv_bpp(r)
+    let stride: u64 = 80 * bpp
+    let p: u64 = 0
+    for y in 0..480 {
+        let row = y * stride
+        if bpp == 1 {
+            for col in 0..80 {
+                let addr = row + col
+                let byte: u64 = if addr < ram.len() { ram[addr].to_u64() } else { 0 }
+                for bit in 0..8 {
+                    let px = (byte >> (7 - bit)) & 1
+                    let ci = (0xfe | px) * 3
+                    rgba[p] = r.clut[ci]
+                    rgba[p + 1] = r.clut[ci + 1]
+                    rgba[p + 2] = r.clut[ci + 2]
+                    rgba[p + 3] = 255
+                    p += 4
+                }
+            }
+        } else if bpp == 2 {
+            for col in 0..160 {
+                let addr = row + col
+                let byte: u64 = if addr < ram.len() { ram[addr].to_u64() } else { 0 }
+                for sub in 0..4 {
+                    let px = (byte >> (6 - sub * 2)) & 3
+                    let ci = (0xfc | px) * 3
+                    rgba[p] = r.clut[ci]
+                    rgba[p + 1] = r.clut[ci + 1]
+                    rgba[p + 2] = r.clut[ci + 2]
+                    rgba[p + 3] = 255
+                    p += 4
+                }
+            }
+        } else if bpp == 4 {
+            for col in 0..320 {
+                let addr = row + col
+                let byte: u64 = if addr < ram.len() { ram[addr].to_u64() } else { 0 }
+                let hi_px = byte >> 4
+                let lo_px = byte & 15
+                let hi = (0xf0 | hi_px) * 3
+                let lo = (0xf0 | lo_px) * 3
+                rgba[p] = r.clut[hi]; rgba[p + 1] = r.clut[hi + 1]; rgba[p + 2] = r.clut[hi + 2]; rgba[p + 3] = 255
+                rgba[p + 4] = r.clut[lo]; rgba[p + 5] = r.clut[lo + 1]; rgba[p + 6] = r.clut[lo + 2]; rgba[p + 7] = 255
+                p += 8
+            }
+        } else {
+            for col in 0..640 {
+                let addr = row + col
+                let px: u64 = if addr < ram.len() { ram[addr].to_u64() } else { 0 }
+                let ci = px * 3
+                rgba[p] = r.clut[ci]
+                rgba[p + 1] = r.clut[ci + 1]
+                rgba[p + 2] = r.clut[ci + 2]
+                rgba[p + 3] = 255
+                p += 4
+            }
+        }
+    }
+}
+
+pub fn rbv_screen_ppm(r: Rbv, ram: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(15 + 640 * 480 * 3)
+    out.push_str("P6\n640 480\n255\n")
+    let rgba: Vec<u8> = Vec.filled(640 * 480 * 4, 255)
+    rbv_render_rgba(r, ram, mut rgba)
+    let p: u64 = 0
+    for _ in 0..640 * 480 {
+        out.push_byte(rgba[p])
+        out.push_byte(rgba[p + 1])
+        out.push_byte(rgba[p + 2])
+        p += 4
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

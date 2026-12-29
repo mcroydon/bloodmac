@@ -98,6 +98,28 @@ test "SE FDHD uses a separate ROM and the SE bus with an 800K GCR drive" {
     let _ = read_word(mut b, 0x400000, 6)?
     assert !b.overlay
 }
+
+test "Classic maps its full 512 KiB ROM and accepts both 800K and 1.44MB disks" {
+    assert (try machine(Vec.filled(262144, 0), .Classic)).is_err()
+    let rom: Vec<u8> = Vec.filled(524288, 0)
+    put_word(mut rom, 0x40000, 0x4c4b)
+    let b = machine(move rom, .Classic)?
+    assert b.model.is_se() && b.model.has_scsi() && b.drive.superdrive
+    assert b.ram.len() == 4194304 && b.model.accepts_disk(819200) && b.model.accepts_disk(1474560)
+    assert read_word(mut b, 0x440000, 6)? == 0x4c4b
+    assert !b.overlay
+    write_word(mut b, 0x440000, 0x1234, 5)?
+    assert read_word(mut b, 0x440000, 6)? == 0x4c4b
+}
+
+test "128K ignores writes to unpopulated upper diagnostic space including $FFFFFE" {
+    let b = machine(diagnostic().slice(0, 65536), .Mac128K)?
+    b.overlay = false
+    write_word(mut b, 0xfffffe, 0xabcd, 5)?
+    write_word(mut b, 0, 0x1234, 5)?
+    assert read_word(mut b, 0, 5)? == 0x1234
+    assert read_word(mut b, 0xfffffe, 5)? == b.latch
+}
 test "Plus SCSI decode and 1 MiB RAM mapping are unchanged" {
     let b = plus(diagnostic())?
     assert b.ram.len() == 1048576 && b.model.has_scsi()

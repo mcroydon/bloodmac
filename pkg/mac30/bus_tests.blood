@@ -40,6 +40,13 @@ test "SE/30 ROM-style 24-bit table maps high aliases through short descriptors" 
     assert physical(b, 0x00e00100, access)? == 0xfe000100
     access.writing = true
     assert (try physical(b, 0x00e00100, access)).is_err()
+    // Verify TLB caches translations and invalidates when page-table RAM changes.
+    let read_acc = Translation { supervisor: true }
+    assert translate(mut b, 0x80800620, read_acc)? == 0x40800620
+    assert translate(mut b, 0x80800620, read_acc)? == 0x40800620
+    assert (try translate(mut b, 0x00e00100, access)).is_err()
+    write(mut b, 0x1020, 4, 0x40900019)?
+    assert translate(mut b, 0x80800620, read_acc)? == 0x40900620
 }
 
 test "SE/30 built-in slot E mirrors VRAM but not its separate video ROM" {
@@ -75,4 +82,203 @@ test "SE/30 ASC splits long writes across byte-wide wavetable registers" {
     assert read_data(mut b, 0x50014000, 4)? == 0x12345678
     write(mut b, 0x50f14814, 4, 0x00000100)?
     assert read_data(mut b, 0x50014814, 4)? == 0x100
+}
+
+test "IIcx exposes Toby NuBus card in slot 9 with Lane-0 ROM, CLUT and VBL IRQ" {
+    assert (try iicx(Vec.filled(262144, 0), Vec.filled(8192, 0))).is_err()
+    let vrom: Vec<u8> = Vec.filled(4096, 255)
+    vrom[0] = 0x1e // ~0xe1 (ByteLanes = 0xe1 at 0xf9fffffc)
+    let b = iicx(Vec.filled(262144, 0), move vrom)?
+    assert read(b, 0xf9fffffc, 1)? == 0xe1
+    assert read(b, 0xf9ffffff, 1)? == 0
+    assert (try read(b, 0xfaffffff, 1)).is_err()
+    assert (try read(b, 0xfeffffff, 1)).is_err()
+    // Enable VBL IRQ via +0xA0000, advance a field, verify VIA2 slot 9 IRQ line (bit 0 low).
+    write(mut b, 0xf90a0000, 1, 0)?
+    b.cycles = 260480
+    let _ = interrupt_level(mut b)
+    assert (read(b, 0x50f03e00, 1)? & 1) == 0
+    write(mut b, 0xf90a0004, 1, 0)?
+    assert (read(b, 0x50f03e00, 1)? & 1) == 1
+    // Program 8-bit mode and CLUT index 255 (pixel 0) to RGB (10, 20, 30).
+    write(mut b, 0xf9080000, 1, 255)? // ~255 = 0 (8bpp)
+    write(mut b, 0xf909001c, 1, 0)?   // ~0 = 255
+    write(mut b, 0xf9090018, 1, 245)? // ~245 = 10
+    write(mut b, 0xf9090018, 1, 235)? // ~235 = 20
+    write(mut b, 0xf9090018, 1, 225)? // ~225 = 30
+    let rgba: Vec<u8> = Vec.filled(640 * 480 * 4, 0)
+    render_rgba(b, mut rgba)
+    assert rgba[0] == 10 && rgba[1] == 20 && rgba[2] == 30 && rgba[3] == 255
+}
+
+test "IIci RBV, VDAC CLUT, ASC FIFO IRQ and long-descriptor MMU early termination" {
+    assert (try iici(Vec.filled(262144, 0))).is_err()
+    let b = iici(Vec.filled(524288, 0))?
+    b.overlay = false
+    // RBV monitor sense (6 = 13" RGB) and VBL pulse + Level-2 IRQ.
+    assert (read_data(mut b, 0x50f26010, 1)? & 0xb8) == 0xb0
+    write(mut b, 0x50f26012, 1, 0xc0)? // Enable built-in VBL in rSIER
+    write(mut b, 0x50f26013, 1, 0x82)? // Enable slot IRQ in rIER
+    b.cycles = 260480
+    assert interrupt_level(mut b) == 2
+    assert (read_data(mut b, 0x50f26002, 1)? & 0x40) == 0
+    b.cycles = 260480 + 20000
+    assert (read_data(mut b, 0x50f26002, 1)? & 0x40) == 0x40
+    // VDAC 1bpp CLUT (0xFE = pixel 0, 0xFF = pixel 1).
+    write(mut b, 0x50f24000, 1, 0xfe)?
+    write(mut b, 0x50f24004, 1, 12)?; write(mut b, 0x50f24004, 1, 34)?; write(mut b, 0x50f24004, 1, 56)?
+    write(mut b, 0x50f24004, 1, 78)?; write(mut b, 0x50f24004, 1, 90)?; write(mut b, 0x50f24004, 1, 100)?
+    b.ram[0] = 0x80 // first pixel = 1 (0xFF), second pixel = 0 (0xFE)
+    let rgba: Vec<u8> = Vec.filled(640 * 480 * 4, 0)
+    render_rgba(b, mut rgba)
+    assert rgba[0] == 78 && rgba[1] == 90 && rgba[2] == 100
+    assert rgba[4] == 12 && rgba[5] == 34 && rgba[6] == 56
+    // ASC FIFO mode pushes bytes, drains at 22 kHz, and raises/clears RBV bit 4 IRQ.
+    write(mut b, 0x50f26013, 1, 0x90)? // Enable ASC IRQ in rIER
+    write(mut b, 0x50f14801, 1, 1)?    // FIFO mode
+    write(mut b, 0x50f14803, 1, 0x80)? // Clear FIFOs
+    for _ in 0..520 { write(mut b, 0x50f14000, 1, 0x80)? }
+    assert (read_data(mut b, 0x50f14804, 1)? & 1) == 0
+    b.cycles += 704 * 8
+    assert interrupt_level(mut b) == 2
+    assert (read_data(mut b, 0x50f14804, 1)? & 1) == 1
+    assert (b.rbv.ifr & 0x10) == 0
+    // Long-format early-termination MMU adds page-aligned base (0x00050000) to offset.
+    write(mut b, 0x1000, 4, 0x7ffffc19)?
+    write(mut b, 0x1004, 4, 0x00050000)?
+    b.crp = (0x7fff0003 << 32) | 0x1000
+    b.tc = 0x80f84500
+    flush_tlb(mut b)
+    assert translate(mut b, 0x00004100, Translation { supervisor: true })? == 0x00054100
+}
+
+priv fn egret_send_recv(mut b: Bus, pkt: [u8]) -> Vec<u8> fails { Fault } {
+    // Set VIA1 ACR shift-out (0x1c), clock bytes via TIP=1 and BYTEACK rising edges.
+    write(mut b, 0x50f01600, 1, 0x1c)?
+    write(mut b, 0x50f00400, 1, 0x30)? // DDRB: PB4, PB5 outputs
+    write(mut b, 0x50f00000, 1, 0x20)? // TIP=1, BYTEACK=0
+    for i in 0..pkt.len() {
+        write(mut b, 0x50f01400, 1, pkt[i].to_u64())?
+        write(mut b, 0x50f00000, 1, 0x30)? // BYTEACK=1
+        b.cycles += 250
+        let _ = interrupt_level(mut b)
+        write(mut b, 0x50f00000, 1, 0x20)? // BYTEACK=0
+    }
+    write(mut b, 0x50f00000, 1, 0x00)? // TIP=0 -> execute
+    b.cycles += 250
+    let _ = interrupt_level(mut b)
+    assert (read_data(mut b, 0x50f00000, 1)? & 0x08) == 0 // TREQ low
+    // Switch VIA1 ACR to shift-in (0x0c) and clock out response bytes.
+    write(mut b, 0x50f01600, 1, 0x0c)?
+    write(mut b, 0x50f00000, 1, 0x20)? // TIP=1, BYTEACK=0
+    let out: Vec<u8> = []
+    for _ in 0..32 {
+        b.cycles += 250
+        let _ = interrupt_level(mut b)
+        out.push(read_data(mut b, 0x50f01400, 1)?.to_u8())
+        let treq_high = (read_data(mut b, 0x50f00000, 1)? & 0x08) != 0
+        write(mut b, 0x50f00000, 1, 0x30)? // BYTEACK=1
+        if treq_high { break }
+        write(mut b, 0x50f00000, 1, 0x20)? // BYTEACK=0
+    }
+    write(mut b, 0x50f00000, 1, 0x00)? // TIP=0
+    out
+}
+
+test "Classic II straps, 24-bit I/O, framebuffer and Egret PRAM/RTC/ADB protocol" {
+    assert (try classic2(Vec.filled(262144, 0))).is_err()
+    let b = classic2(Vec.filled(524288, 0))?
+    let c = reset(b)?
+    assert !c.has_fpu && display_width(b) == 512 && display_height(b) == 342
+    // WhichBoard VIA1 Port A straps (0xBB) and absent VDAC bus error.
+    assert read_data(mut b, 0x50f01e00, 1)? == 0xbb
+    assert (try read(b, 0x50f24000, 1)).is_err()
+    // 24-bit ROM fetch clears overlay; 512x342 framebuffer lives at 0x009F9A80.
+    b.overlay = false
+    write(mut b, 0x009f9a80, 1, 0xa5)?
+    assert frame_bits(b)[0] == 0xa5
+    // Egret WrPRAM (0x0C) and RdPRAM (0x07) round-trip over 3-wire VIA1 Port B.
+    let w = egret_send_recv(mut b, [0x01, 0x0c, 0x00, 0x10, 0x42, 0x99])?
+    assert w.len() == 3 && w[0] == 1 && w[1] == 0 && w[2] == 0x0c
+    let r = egret_send_recv(mut b, [0x01, 0x07, 0x00, 0x10, 0x02])?
+    assert r.len() == 5 && r[3] == 0x42 && r[4] == 0x99
+    // Egret WrTime (0x09) and RdTime (0x03).
+    let _ = egret_send_recv(mut b, [0x01, 0x09, 0x12, 0x34, 0x56, 0x78])?
+    let t = egret_send_recv(mut b, [0x01, 0x03])?
+    assert t.len() == 7 && t[3] == 0x12 && t[4] == 0x34 && t[5] == 0x56 && t[6] == 0x78
+    // Egret ADB Talk R3 for keyboard (addr 2, handler 2) and mouse (addr 3, handler 1).
+    let k3 = egret_send_recv(mut b, [0x00, 0x2f])?
+    assert k3.len() == 5 && k3[3] == 0x62 && k3[4] == 0x02
+    let m3 = egret_send_recv(mut b, [0x00, 0x3f])?
+    assert m3.len() == 5 && m3[3] == 0x63 && m3[4] == 0x01
+}
+
+test "SE/30 timing validates 15.6672 MHz VIA E-clock, 60.15 Hz slot VBL and 22.257 kHz ASC pacing" {
+    let b = machine(Vec.filled(262144, 0), Vec.filled(8192, 0))?
+    b.overlay = false
+    // VIA1 E-clock runs at CPU/20 (783.36 kHz): loading T2 = 100 (+2 reload) expires at +2040 CPU cycles.
+    write(mut b, 0x50f01000, 1, 100)?
+    write(mut b, 0x50f01200, 1, 0)?
+    write(mut b, 0x50f01c00, 1, 0xa0)? // Enable T2 IRQ
+    b.cycles = 2039
+    assert interrupt_level(mut b) == 0
+    b.cycles = 2040
+    assert interrupt_level(mut b) == 1
+    let _ = read_data(mut b, 0x50f01000, 1)? // Clear T2 IRQ
+    assert interrupt_level(mut b) == 0
+    // VIA2 Slot E VBL period is 260,480 CPU cycles (2x compact Mac 130,240 -> 60.15 Hz).
+    write(mut b, 0x50f00400, 1, 0x40)? // Enable SE/30 video IRQ via VIA1 PB6=0
+    write(mut b, 0x50f00000, 1, 0x00)?
+    write(mut b, 0x50f03c00, 1, 0x82)? // Enable VIA2 CA1 (slot IRQ)
+    write(mut b, 0x50f03a00, 1, 0x7f)? // Clear pending flags
+    b.cycles = 260479
+    assert interrupt_level(mut b) == 0
+    b.cycles = 260480
+    assert interrupt_level(mut b) == 2
+    assert (read_data(mut b, 0x50f03e00, 1)? & 0x20) == 0 // Slot E IRQ line low
+    write(mut b, 0x50f00000, 1, 0x40)? // Ack SE/30 video VBL via VIA1 PB6=1
+    let _ = interrupt_level(mut b)
+    assert (read_data(mut b, 0x50f03e00, 1)? & 0x20) == 0x20
+    // ASC FIFO drains 1 sample every 704 CPU cycles (15,667,200 / 704 = 22,254.5 Hz).
+    write(mut b, 0x50f14801, 1, 1)?
+    write(mut b, 0x50f14803, 1, 0x80)?
+    for _ in 0..515 { write(mut b, 0x50f14000, 1, 0x80)? }
+    assert (read_data(mut b, 0x50f14804, 1)? & 1) == 0
+    b.cycles += 704 * 4
+    assert (read_data(mut b, 0x50f14804, 1)? & 1) == 1
+}
+
+test "ASC audio capture mixes FIFO and wavetable PCM with volume attenuation" {
+    let b = iici(Vec.filled(524288, 0))?
+    b.overlay = false
+    b.sound.capture_audio = true
+    write(mut b, 0x50f14801, 1, 1)?    // FIFO mode
+    write(mut b, 0x50f14803, 1, 0x80)? // Clear FIFOs
+    write(mut b, 0x50f14000, 1, 226)?
+    write(mut b, 0x50f14000, 1, 226)?
+    write(mut b, 0x50f14000, 1, 226)?
+    // Volume 0 (mute)
+    write(mut b, 0x50f14806, 1, 0x00)?
+    b.cycles += 704
+    sound_sync(mut b.sound, b.cycles)
+    // Volume 3 (bits 5..7 = 3 << 5 = 0x60) -> 128 + 98*3/7 = 170
+    write(mut b, 0x50f14806, 1, 0x60)?
+    b.cycles += 704
+    sound_sync(mut b.sound, b.cycles)
+    // Volume 7 (bits 5..7 = 7 << 5 = 0xE0) -> 226
+    write(mut b, 0x50f14806, 1, 0xe0)?
+    b.cycles += 704
+    sound_sync(mut b.sound, b.cycles)
+    assert b.sound.audio.len() == 3 && b.sound.audio[0] == 128 && b.sound.audio[1] == 170 && b.sound.audio[2] == 226
+}
+
+test "Egret PRAM save and load round-trip preserves 256 bytes" {
+    let e1 = new_egret()
+    e1.pram[0x08] = 0x11
+    e1.pram[0x77] = 0xee
+    let saved = egret_save_pram(e1)
+    assert saved.len() == 256
+    let e2 = new_egret()
+    egret_load_pram(mut e2, saved)
+    assert e2.pram[0x08] == 0x11 && e2.pram[0x77] == 0xee
 }

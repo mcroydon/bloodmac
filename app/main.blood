@@ -1,6 +1,15 @@
 namespace bloodmac
 
-priv const VERSION: str = "0.1.1"
+priv const VERSION: str = "0.1.2"
+priv const MAX_ROM_BYTES: u64 = 1048576
+priv const MAX_VIDEO_ROM_BYTES: u64 = 131072
+priv const MAX_FLOPPY_BYTES: u64 = 2097152
+priv const MAX_FIXTURE_BYTES: u64 = 67108864
+priv const MAX_STEPS: u64 = 1000000000
+
+priv fn read_bounded(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(path, max_bytes)?)
+}
 
 priv fn hex(x: u64, digits: u64) -> str {
     std.text.fmt_hex_u64_upper(x, digits)
@@ -23,9 +32,23 @@ priv fn inspect(move image: Vec<u8>, model: macplus.Model) needs { std.sys.Stdio
     }
 }
 
-priv fn boot(move image: Vec<u8>, model: macplus.Model, limit: u64, prefix: str, disk: [u8]) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, macplus.Fault } {
+priv fn boot(move image: Vec<u8>, model: macplus.Model, limit: u64, prefix: str, disk: [u8], opts: RunOpts) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, macplus.Fault } {
     let b = macplus.machine(move image, model)?
-    if !disk.is_empty() { macplus.mount_disk(mut b.drive, disk) }
+    let pram_in = read_optional(opts.pram_path, 4096)
+    if !pram_in.is_empty() { macplus.load_pram(mut b.rtc, pram_in) }
+    if !opts.scsi_path.is_empty() {
+        let scsi_img = read_bounded(opts.scsi_path, MAX_FIXTURE_BYTES)?
+        macplus.mount_scsi_disk(mut b.scsi, scsi_img)
+    }
+    b.scc.loopback = opts.serial_loopback
+    if !disk.is_empty() {
+        if !opts.overlay_path.is_empty() {
+            let ov = read_optional(opts.overlay_path, 2097152)
+            macplus.mount_writable_disk(mut b.drive, disk, ov)
+        } else {
+            macplus.mount_disk(mut b.drive, disk)
+        }
+    }
     b.capture_audio = !prefix.is_empty()
     if !prefix.is_empty() { b.raster = Vec.filled(21888, 0) }
     let c = macplus.reset(mut b)?
@@ -46,6 +69,10 @@ priv fn boot(move image: Vec<u8>, model: macplus.Model, limit: u64, prefix: str,
         std.sys.Fs.write("$prefix.pbm", macplus.screen(b))?
         std.sys.Fs.write("$prefix.wav", macplus.wave(b.audio))?
     }
+    if !opts.pram_path.is_empty() { std.sys.Fs.write(opts.pram_path, macplus.save_pram(b.rtc))? }
+    if !opts.overlay_path.is_empty() && !disk.is_empty() && b.drive.dirty {
+        std.sys.Fs.write(opts.overlay_path, macplus.export_overlay(b.drive, disk))?
+    }
     std.sys.Stdio.write_out("instructions=$executed cycles=${b.cycles} PC=${hex(c.pc,8)} IR=${hex(c.ir,4)} SR=${hex(c.sr,4)} RTC=${b.rtc.transactions} IWM=${hex(b.iwm.mode,2)} track=${b.drive.track} reads=${b.drive.reads} motor=${b.drive.motor} inserted=${!b.drive.media.is_empty()} video_wait=${b.video_wait}\n")?
 }
 
@@ -56,21 +83,43 @@ priv fn benchmark() needs { std.sys.Stdio } fails { std.sys.IoError, macplus.Fau
     for _ in 0..10000000 { macplus.step(mut c, mut b)? }
     let elapsed = std.perf.now_ns() - start
     let cycles = b.cycles - 40
-    std.sys.Stdio.write_out("10000000 instructions, $cycles cycles, $elapsed ns, ${cycles * 1000 / elapsed} MHz (synthetic CPU/bus only), PC=${hex(c.pc,8)} RAM=${hex(macplus.word_at(b.ram,0),4)}\n")?
+    let mhz = if elapsed > 0 { cycles * 1000 / elapsed } else { 0 }
+    std.sys.Stdio.write_out("10000000 instructions, $cycles cycles, $elapsed ns, $mhz MHz (synthetic CPU/bus only), PC=${hex(c.pc,8)} RAM=${hex(macplus.word_at(b.ram,0),4)}\n")?
 }
 
-priv fn probe_se30(rom: str, video: str, limit: u64, capture: str, disk: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
-    let image = std.sys.Fs.read(rom)?
-    let video_image = std.sys.Fs.read(video)?
+priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, capture: str, disk: str, opts: RunOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let image = read_bounded(rom, MAX_ROM_BYTES)?
+    let video_image: Vec<u8> = if !video.is_empty() { read_bounded(video, MAX_VIDEO_ROM_BYTES)? } else { [] }
     try {
-        let b = mac30.machine(move image, move video_image)?
+        let b = match model {
+            .IIcx => mac30.iicx(move image, move video_image)?,
+            .IIci => mac30.iici(move image)?,
+            .ClassicII => mac30.classic2(move image)?,
+            .Se30 => mac30.machine(move image, move video_image)?,
+        }
+        let pram_in = read_optional(opts.pram_path, 4096)
+        if !pram_in.is_empty() {
+            if model == .ClassicII { mac30.egret_load_pram(mut b.egret, pram_in) }
+            else { macplus.load_pram(mut b.rtc, pram_in) }
+        }
+        if !opts.scsi_path.is_empty() {
+            let scsi_img = read_bounded(opts.scsi_path, MAX_FIXTURE_BYTES)?
+            macplus.mount_scsi_disk(mut b.scsi, scsi_img)
+        }
+        b.scc.loopback = opts.serial_loopback
+        let disk_data: Vec<u8> = []
         if !disk.is_empty() {
-            let data = std.sys.Fs.read(disk)?
-            if data.len() != 1474560 && data.len() != 819200 {
+            disk_data = read_bounded(disk, MAX_FLOPPY_BYTES)?
+            if disk_data.len() != 1474560 && disk_data.len() != 819200 {
                 std.sys.Stdio.eprintln("expected a raw 1.44MB or 800K floppy image")
                 return 2
             }
-            macplus.mount_disk(mut b.drive, data)
+            if !opts.overlay_path.is_empty() {
+                let ov = read_optional(opts.overlay_path, 2097152)
+                macplus.mount_writable_disk(mut b.drive, disk_data, ov)
+            } else {
+                macplus.mount_disk(mut b.drive, disk_data)
+            }
         }
         let c = mac30.reset(b)?
         for n in 0..limit {
@@ -94,19 +143,32 @@ priv fn probe_se30(rom: str, video: str, limit: u64, capture: str, disk: str) ->
         }
         if !capture.is_empty() {
             std.sys.Fs.write(capture, mac30.screen(b))?
-            std.sys.Stdio.write_out("cycles=${b.cycles} floppy_reads=${b.drive.reads}\n")?
+            std.sys.Stdio.write_out("cycles=${b.cycles} floppy_reads=${b.drive.reads} scsi_reads=${b.scsi.reads}\n")?
+        }
+        if !opts.pram_path.is_empty() {
+            let data = if model == .ClassicII { mac30.egret_save_pram(b.egret) } else { macplus.save_pram(b.rtc) }
+            std.sys.Fs.write(opts.pram_path, data)?
+        }
+        if !opts.overlay_path.is_empty() && !disk_data.is_empty() && b.drive.dirty {
+            std.sys.Fs.write(opts.overlay_path, macplus.export_overlay(b.drive, disk_data))?
         }
         std.sys.Stdio.write_out("instructions=$limit PC=${hex(c.pc,8)} VBR=${hex(c.vbr,8)} overlay=${b.overlay}\n")?
         0
     } catch {
-        mac30.Fault.InvalidRom => { std.sys.Stdio.eprintln("expected 256 KiB SE/30 ROM and 8 KiB video ROM"); 2 },
+        mac30.Fault.InvalidRom => {
+            if model == .IIcx { std.sys.Stdio.eprintln("expected 256 KiB IIcx ROM and 4 KiB Toby video ROM") }
+            else if model == .IIci { std.sys.Stdio.eprintln("expected 512 KiB IIci ROM") }
+            else if model == .ClassicII { std.sys.Stdio.eprintln("expected 512 KiB Classic II ROM") }
+            else { std.sys.Stdio.eprintln("expected 256 KiB SE/30 ROM and 8 KiB video ROM") }
+            2
+        },
         mac30.Fault.Unmapped(addr) | mac30.Fault.Alignment(addr) | mac30.Fault.EmptySlot(addr) => {
-            std.sys.Stdio.eprintln("SE/30 fetch error at ${hex(addr,8)}")
+            std.sys.Stdio.eprintln("68030 fetch error at ${hex(addr,8)}")
             1
         },
         mac30.Fault.ReadOnly(_) | mac30.Fault.Unsupported(_) => { 1 },
         mac30.Fault.AccessError { address, .. } => {
-            std.sys.Stdio.eprintln("SE/30 bus fault at ${hex(address,8)}")
+            std.sys.Stdio.eprintln("68030 bus fault at ${hex(address,8)}")
             1
         },
         _ => ?,
@@ -114,18 +176,37 @@ priv fn probe_se30(rom: str, video: str, limit: u64, capture: str, disk: str) ->
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, ui.WindowHost, CursorHost } {
+    provide { std.sys.Host, ui.WindowHost, CursorHost, AudioHost } {
         let args = std.os.args()
         let model: macplus.Model = .Plus
-        if args.len() > 0 && args[0] == "--model" {
-            if args.len() < 2 { std.sys.Stdio.eprintln("expected --model plus, 512ke, 128k, 512k, se or se-fdhd"); return 2 }
-            if args[1] == "512ke" { model = .Mac512Ke }
-            else if args[1] == "128k" { model = .Mac128K }
-            else if args[1] == "512k" { model = .Mac512K }
-            else if args[1] == "se" { model = .SE }
-            else if args[1] == "se-fdhd" { model = .SeFdhd }
-            else if args[1] != "plus" { std.sys.Stdio.eprintln("unknown model (use plus, 512ke, 128k, 512k, se or se-fdhd)"); return 2 }
-            args = args.slice(2, args.len())
+        let opts = RunOpts {}
+        while args.len() > 0 {
+            if args[0] == "--model" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --model plus, 512ke, 128k, 512k, se, se-fdhd or classic"); return 2 }
+                if args[1] == "512ke" { model = .Mac512Ke }
+                else if args[1] == "128k" { model = .Mac128K }
+                else if args[1] == "512k" { model = .Mac512K }
+                else if args[1] == "se" { model = .SE }
+                else if args[1] == "se-fdhd" { model = .SeFdhd }
+                else if args[1] == "classic" { model = .Classic }
+                else if args[1] != "plus" { std.sys.Stdio.eprintln("unknown model (use plus, 512ke, 128k, 512k, se, se-fdhd or classic)"); return 2 }
+                args = args.slice(2, args.len())
+            } else if args[0] == "--pram" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --pram PATH"); return 2 }
+                opts.pram_path = args[1].clone()
+                args = args.slice(2, args.len())
+            } else if args[0] == "--floppy-overlay" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --floppy-overlay PATH"); return 2 }
+                opts.overlay_path = args[1].clone()
+                args = args.slice(2, args.len())
+            } else if args[0] == "--scsi" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --scsi PATH"); return 2 }
+                opts.scsi_path = args[1].clone()
+                args = args.slice(2, args.len())
+            } else if args[0] == "--serial-loopback" {
+                opts.serial_loopback = true
+                args = args.slice(1, args.len())
+            } else { break }
         }
         try {
             if args.len() == 0 {
@@ -133,59 +214,86 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             } else if args.len() == 1 && args[0] == "--version" {
                 std.sys.Stdio.write_out("bloodmac $VERSION\n")?
             } else if args.len() == 1 && args[0] == "--help" {
-                std.sys.Stdio.write_out("bloodmac $VERSION\nusage: bloodmac [--model plus|512ke|128k|512k|se|se-fdhd] [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH | ui-test ROM IMAGE OUTPUT]\n")?
+                std.sys.Stdio.write_out("bloodmac $VERSION\nusage: bloodmac [--model plus|512ke|128k|512k|se|se-fdhd|classic] [--pram PATH] [--floppy-overlay PATH] [--scsi PATH] [--serial-loopback] [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH | ui-test ROM IMAGE OUTPUT]\n")?
                 std.sys.Stdio.write_out("       bloodmac se30-probe ROM VIDEO_ROM STEPS [PBM [DISK]]\n")?
                 std.sys.Stdio.write_out("       bloodmac se30-play ROM VIDEO_ROM [DISK]\n")?
-            } else if args.len() >= 4 && args.len() <= 6 && args[0] == "se30-probe" {
+                std.sys.Stdio.write_out("       bloodmac iicx-probe ROM VIDEO_ROM STEPS [PPM [DISK]]\n")?
+                std.sys.Stdio.write_out("       bloodmac iicx-play ROM VIDEO_ROM [DISK]\n")?
+                std.sys.Stdio.write_out("       bloodmac iici-probe ROM STEPS [PPM [DISK]]\n")?
+                std.sys.Stdio.write_out("       bloodmac iici-play ROM [DISK]\n")?
+                std.sys.Stdio.write_out("       bloodmac classic2-probe ROM STEPS [PBM [DISK]]\n")?
+                std.sys.Stdio.write_out("       bloodmac classic2-play ROM [DISK]\n")?
+            } else if args.len() >= 3 && args.len() <= 5 && (args[0] == "iici-probe" || args[0] == "classic2-probe") {
+                let limit = std.num.parse_u64(args[2]) ?? 0
+                if limit == 0 || limit > MAX_STEPS { return 2 }
+                let capture = if args.len() >= 4 { args[3] } else { "" }
+                let disk = if args.len() == 5 { args[4] } else { "" }
+                let m30: mac30.Model = if args[0] == "classic2-probe" { .ClassicII } else { .IIci }
+                return probe_mac30(m30, args[1], "", limit, capture, disk, opts)?
+            } else if ((args.len() == 2 || args.len() == 3) && (args[0] == "iici-play" || args[0] == "classic2-play")) ||
+                ((args.len() == 3 || args.len() == 4) && (args[0] == "iici-ui-test" || args[0] == "classic2-ui-test")) {
+                let has_disk = (args[0] == "iici-play" || args[0] == "classic2-play") && args.len() == 3 ||
+                    ((args[0] == "iici-ui-test" || args[0] == "classic2-ui-test") && args.len() == 4)
+                let disk: Vec<u8> = if has_disk { read_bounded(args[2], MAX_FLOPPY_BYTES)? } else { [] }
+                if has_disk && disk.len() != 1474560 && disk.len() != 819200 {
+                    std.sys.Stdio.eprintln("expected a raw 1.44MB or 800K floppy image")
+                    return 2
+                }
+                let capture = if args[0] == "iici-ui-test" || args[0] == "classic2-ui-test" { args[args.len() - 1] } else { "" }
+                let m30: mac30.Model = if args[0] == "classic2-play" || args[0] == "classic2-ui-test" { .ClassicII } else { .IIci }
+                return play_mac30(m30, read_bounded(args[1], MAX_ROM_BYTES)?, [], disk, capture, opts)?
+            } else if args.len() >= 4 && args.len() <= 6 && (args[0] == "se30-probe" || args[0] == "iicx-probe") {
                 let limit = std.num.parse_u64(args[3]) ?? 0
-                if limit == 0 { return 2 }
+                if limit == 0 || limit > MAX_STEPS { return 2 }
                 let capture = if args.len() >= 5 { args[4] } else { "" }
                 let disk = if args.len() == 6 { args[5] } else { "" }
-                return probe_se30(args[1], args[2], limit, capture, disk)?
-            } else if ((args.len() == 3 || args.len() == 4) && args[0] == "se30-play") ||
-                (args.len() == 5 && args[0] == "se30-ui-test" && !args[4].is_empty()) {
-                let disk: Vec<u8> = if args.len() >= 4 { std.sys.Fs.read(args[3])? } else { [] }
+                let m30: mac30.Model = if args[0] == "iicx-probe" { .IIcx } else { .Se30 }
+                return probe_mac30(m30, args[1], args[2], limit, capture, disk, opts)?
+            } else if ((args.len() == 3 || args.len() == 4) && (args[0] == "se30-play" || args[0] == "iicx-play")) ||
+                (args.len() == 5 && (args[0] == "se30-ui-test" || args[0] == "iicx-ui-test") && !args[4].is_empty()) {
+                let disk: Vec<u8> = if args.len() >= 4 { read_bounded(args[3], MAX_FLOPPY_BYTES)? } else { [] }
                 if args.len() >= 4 && disk.len() != 1474560 && disk.len() != 819200 {
                     std.sys.Stdio.eprintln("expected a raw 1.44MB or 800K floppy image")
                     return 2
                 }
                 let capture = if args.len() == 5 { args[4] } else { "" }
-                return play_se30(std.sys.Fs.read(args[1])?, std.sys.Fs.read(args[2])?, disk, capture)?
+                let m30: mac30.Model = if args[0] == "iicx-play" || args[0] == "iicx-ui-test" { .IIcx } else { .Se30 }
+                return play_mac30(m30, read_bounded(args[1], MAX_ROM_BYTES)?, read_bounded(args[2], MAX_VIDEO_ROM_BYTES)?, disk, capture, opts)?
             } else if args.len() == 1 && args[0] == "bench" {
                 benchmark()?
             } else if args.len() == 2 && args[0] == "rom" {
-                inspect(std.sys.Fs.read(args[1])?, model)?
+                inspect(read_bounded(args[1], MAX_ROM_BYTES)?, model)?
             } else if (args.len() == 2 || args.len() == 3) && args[0] == "boot" {
                 let limit = if args.len() == 3 { std.num.parse_u64(args[2]) ?? 0 } else { 10000000 }
-                if limit == 0 { return 2 }
-                boot(std.sys.Fs.read(args[1])?, model, limit, "", [])?
+                if limit == 0 || limit > MAX_STEPS { return 2 }
+                boot(read_bounded(args[1], MAX_ROM_BYTES)?, model, limit, "", [], opts)?
             } else if args.len() == 4 && args[0] == "capture" {
                 let limit = std.num.parse_u64(args[2]) ?? 0
                 if limit == 0 || limit > 100000000 || args[3].is_empty() { return 2 }
-                boot(std.sys.Fs.read(args[1])?, model, limit, args[3], [])?
+                boot(read_bounded(args[1], MAX_ROM_BYTES)?, model, limit, args[3], [], opts)?
             } else if args.len() == 5 && args[0] == "disk" {
                 let limit = std.num.parse_u64(args[3]) ?? 0
                 if limit == 0 || limit > 100000000 || args[4].is_empty() { return 2 }
-                let disk = std.sys.Fs.read(args[2])?
+                let disk = read_bounded(args[2], MAX_FLOPPY_BYTES)?
                 if !model.accepts_disk(disk.len()) {
                     std.sys.Stdio.eprintln("disk image size does not match selected machine")
                     return 2
                 }
-                boot(std.sys.Fs.read(args[1])?, model, limit, args[4], disk)?
+                boot(read_bounded(args[1], MAX_ROM_BYTES)?, model, limit, args[4], disk, opts)?
             } else if (args.len() == 3 && args[0] == "play") ||
                 (args.len() == 4 && args[0] == "ui-test" && !args[3].is_empty()) {
-                let disk = std.sys.Fs.read(args[2])?
+                let disk = read_bounded(args[2], MAX_FLOPPY_BYTES)?
                 if !model.accepts_disk(disk.len()) {
                     std.sys.Stdio.eprintln("disk image size does not match selected machine")
                     return 2
                 }
                 let check = if args.len() == 4 { args[3] } else { "" }
-                return play(std.sys.Fs.read(args[1])?, model, disk, check)?
+                return play(read_bounded(args[1], MAX_ROM_BYTES)?, model, disk, check, opts)?
             } else if args.len() == 2 && args[0] == "vectors" {
-                let data = std.sys.Fs.read(args[1])?
+                let data = read_bounded(args[1], MAX_FIXTURE_BYTES)?
                 if !vectors(data)? { return 1 }
             } else {
-                std.sys.Stdio.eprintln("usage: bloodmac [--model plus|512ke|128k|512k|se|se-fdhd] [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH]")
+                std.sys.Stdio.eprintln("usage: bloodmac [--model plus|512ke|128k|512k|se|se-fdhd|classic] [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH]")
                 return 2
             }
         } catch {

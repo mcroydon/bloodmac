@@ -17,6 +17,10 @@ pub struct Swim {
     first: u64 = 0,
     second: u64 = 0,
     count: u64 = 0,
+    last_sector: u64 = 1,
+    wr_state: u64 = 0, // 0=idle, 1=saw A1, 2=data payload
+    wr_pos: u64 = 0,
+    wr_buf: [u8; 512] = [0; 512],
 }
 
 pub fn swim_switch(mut s: Swim, value: u64) {
@@ -37,7 +41,7 @@ priv fn swim_internal(s: Swim, now: u64) -> bool {
 }
 
 priv fn swim_position(d: Drive, now: u64) -> u64 {
-    if !d.motor { return 0 }
+    if !d.motor || now <= d.start { return 0 }
     if d.high_density { (now - d.start) * 12500 / 1566720 }
     else { (now - d.start) / 128 }
 }
@@ -68,7 +72,9 @@ priv fn swim_receive(mut s: Swim, mut d: Drive, side: u64, now: u64) {
         if !d.high_density {
             swim_push(mut s, gcr_at(d, side, s.position))
         } else {
+            if d.track >= 80 || side >= 2 { continue }
             let offset = (d.track * 2 + side) * 25000 + s.position % 12500 * 2
+            if offset + 1 >= d.media.len() { continue }
             let word = word_at(d.media, offset)
             if word == 0x4489 {
                 s.synced = true
@@ -78,6 +84,14 @@ priv fn swim_receive(mut s: Swim, mut d: Drive, side: u64, now: u64) {
                 let byte: u64 = 0
                 for bit in 0..8 { byte = (byte << 1) | ((word >> (14 - bit * 2)) & 1) }
                 s.crc = mfm_crc(s.crc, byte)
+                // Track most recent MFM sector ID for subsequent SWIM sector writes.
+                let track_byte = s.position % 12500
+                if byte >= 1 && byte <= 18 && track_byte > 4 {
+                    let prev = word_at(d.media, (d.track * 2 + side) * 25000 + ((track_byte - 3) % 12500) * 2)
+                    let prev_b: u64 = 0
+                    for bit in 0..8 { prev_b = (prev_b << 1) | ((prev >> (14 - bit * 2)) & 1) }
+                    if prev_b == 0xfe { s.last_sector = byte }
+                }
                 swim_push(mut s, byte | (if s.crc == 0 { 512 } else { 0 }))
             }
         }
@@ -94,6 +108,32 @@ pub fn swim_access(mut chip: Swim, mut drive: Drive, now: u64, addr: u64, write:
     let pins = (s.phase & 7) * 2 + side
     if write {
         match reg {
+            0 | 1 => {
+                if internal && drive.writable && (s.mode & 16) != 0 {
+                    let b = value & 255
+                    if drive.high_density {
+                        if reg == 1 && b == 0xa1 {
+                            s.wr_state = 1
+                            s.wr_pos = 0
+                        } else if s.wr_state == 1 && b == 0xfb {
+                            s.wr_state = 2
+                            s.wr_pos = 0
+                        } else if s.wr_state == 2 {
+                            s.wr_buf[s.wr_pos] = b.to_u8()
+                            s.wr_pos += 1
+                            if s.wr_pos == 512 {
+                                let payload: Vec<u8> = Vec.filled(512, 0)
+                                for i in 0..512 { payload[i] = s.wr_buf[i] }
+                                let _ = write_sector_raw(mut drive, drive.track, side, s.last_sector, payload)
+                                s.wr_state = 0
+                                s.wr_pos = 0
+                            }
+                        }
+                    } else {
+                        disk_write_gcr(mut drive, side, b)
+                    }
+                }
+            },
             3 => {
                 let mask: u8 = if s.parameter == 14 { 240 } else { 255 }
                 s.params[s.parameter] = value.to_u8() & mask

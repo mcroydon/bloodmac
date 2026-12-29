@@ -59,7 +59,7 @@ pub fn queue_adb_key(mut keys: Vec<u8>, mut held: u64, code: u64, down: bool) {
 }
 
 priv fn queue_key(mut keys: Vec<u8>, mut held: u64, code: u64, down: bool, adb: bool) {
-    if code > 58 { return }
+    if code > 58 || keys.len() >= 256 { return }
     let mask: u64 = 1 << code
     if ((held & mask) != 0) == down { return }
     held ^= mask

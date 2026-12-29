@@ -26,3 +26,37 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   ROMs, slot-E video and VIA interrupts. Pin no-disk, 800K and 1.44MB boot,
   and the 1.44MB Finder mouse and keyboard checks.
 - [x] Tag and push v0.1.1.
+
+## 0.1.2 — color Macs, Classic II, live audio, SCSI boot and persistence
+
+- [x] Security hardening pass: bounded file reads, pointer/display bounds
+  checks, `RTE` throwaway-frame bounds, and strict `caps: []` core isolation.
+- [x] Performance pass: fast-path memory access, event-driven IRQ scheduling,
+  and 68030 MMU software TLB preserving bit-exact traces and frame hashes.
+- [x] Diagnose and fix the Macintosh 128K System 1.0 `$FFFFFE` boot failure
+  while keeping System 1.1 regressions bit-identical.
+- [x] Add **Macintosh Classic** (`--model classic`): 512 KiB ROM, 800K GCR and
+  1.44MB MFM Finder boot, and native ADB mouse/keyboard regressions.
+- [x] Add **Macintosh IIcx** (`iicx-play` / `iicx-probe`): NuBus slot 9 Toby
+  color video (640×480, 1/2/4/8bpp CLUT), Finder boot on 800K & 1.44MB, and
+  native input regression.
+- [x] Add **Macintosh IIci** (`iici-play` / `iici-probe`): built-in RBV + VDAC
+  640×480 color video, ASC FIFO mode, 68882 FPU (`pkg/mac30/fpu.blood`),
+  long-format 68030 MMU descriptors & early-termination addition, Finder boot
+  on 800K & 1.44MB, and native input regression.
+- [x] Add **Macintosh Classic II** (`classic2-play` / `classic2-probe`):
+  68030 without FPU on Eagle 24-bit bus, VISA/RBV, 512×342 monochrome video at
+  `$009F9A80`, Egret 3-wire ADB/RTC/PRAM controller, no-disk prompt, 1.44MB
+  startup-disk model check, and native Egret mouse/keyboard regression.
+- [x] Expand 68030 ISA/MMU/FPU coverage (`MOVEC` all 8 regs, `MOVE USP`,
+  `MOVES`, `CAS`/`CAS2`, `CHK.L`, `CHK2`/`CMP2`, `TRAPcc`, `TAS`, `PACK`/`UNPK`,
+  memory shifts, `TT0`/`TT1`, `PLOAD`/`PFLUSH`/`PTEST`, 68882 FPU) and validate
+  SE/30 timing, compact Mac `RESET`/interrupts, Sony drive timing, and PWM.
+- [x] Add live CoreAudio output (`app/audio.m`) with VIA Port A and ASC
+  hardware volume attenuation.
+- [x] Add writable GCR and MFM floppy diff overlays (`--floppy-overlay`),
+  persistent 256-byte PRAM (`--pram`), and Z8530 SCC TX/RX FIFOs with WR14
+  local loopback (`--serial-loopback`).
+- [x] Add NCR 5380 SCSI-1 hard disk target (`pkg/macplus/scsi.blood`, `--scsi`)
+  with Pseudo-DMA and verify Macintosh Plus and SE/30 Finder boot directly from
+  SCSI with no floppy inserted (`tools/scsi-test.sh`).

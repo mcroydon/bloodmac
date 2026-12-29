@@ -1,13 +1,13 @@
 Package {
     name: "bloodmac"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "bloodmac.main"
     ffi: .Some { value: Ffi {
-        symbols: ["bloodmac_cursor"]
+        symbols: ["bloodmac_cursor", "bloodmac_audio_push8", "bloodmac_audio_close"]
         macos: Link {
-            c_sources: ["cursor.m"]
+            c_sources: ["cursor.m", "audio.m"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["AppKit"]
+            frameworks: ["AppKit", "AudioToolbox"]
         }
     } }
     deps: [

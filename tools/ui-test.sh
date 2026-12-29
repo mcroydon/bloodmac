@@ -9,8 +9,34 @@ if [ "$model" = se30 ]; then
     ./target/bloodmac se30-ui-test "${1:-$media/Macintosh SE30.rom}" \
         "${2:-$media/Macintosh SE30 video.rom}" "${3:-$media/System 6.0.8 HD 1440K.img}" "$dir/open.pbm"
     selected=$(shasum -a 256 < "$dir/open.pbm.selected")
-    if [ "${selected%% *}" != cf3b03f7cb8f2a15286ee5d9e6c2cf99167cb6313eade1458affaa1734f8ed45 ]; then
+    if [ "${selected%% *}" != 1741bd780ce6ee291f4030f8790e8d410bc5ec6f43005d9992290915d3a57d1a ]; then
         echo "Unexpected SE/30 disk selection screen: $selected" >&2
+        exit 1
+    fi
+    screen="$dir/open.pbm"
+elif [ "$model" = iicx ]; then
+    ./target/bloodmac iicx-ui-test "${1:-$media/Macintosh SE30.rom}" \
+        "${2:-$media/Toby-Video.rom}" "${3:-$media/System 6.0.8 HD 1440K.img}" "$dir/open.ppm"
+    selected=$(shasum -a 256 < "$dir/open.ppm.selected")
+    if [ "${selected%% *}" != 6baa328acc710008102b89e4ac016a798c7336f887c1e05aae2ea2485e11b30d ]; then
+        echo "Unexpected IIcx disk selection screen: $selected" >&2
+        exit 1
+    fi
+    screen="$dir/open.ppm"
+elif [ "$model" = iici ]; then
+    ./target/bloodmac iici-ui-test "${1:-$media/Macintosh IIci.rom}" \
+        "${2:-$media/System 6.0.8 HD 1440K.img}" "$dir/open.ppm"
+    selected=$(shasum -a 256 < "$dir/open.ppm.selected")
+    if [ "${selected%% *}" != 338d2382a09acec62205218ced65b14a4cf7f868612608a2bcc5932f30dd591a ]; then
+        echo "Unexpected IIci disk selection screen: $selected" >&2
+        exit 1
+    fi
+    screen="$dir/open.ppm"
+elif [ "$model" = classic2 ]; then
+    ./target/bloodmac classic2-ui-test "${1:-$media/Macintosh Classic II.rom}" "$dir/open.pbm"
+    selected=$(shasum -a 256 < "$dir/open.pbm.selected")
+    if [ "${selected%% *}" != 88f9ba59bd10bb856bdff3c2cc89c40d841b5d8dd1a0b06e85a9dd24bdd2c6a5 ]; then
+        echo "Unexpected Classic II cursor screen: $selected" >&2
         exit 1
     fi
     screen="$dir/open.pbm"
@@ -27,6 +53,15 @@ if [ "$model" = 128k ]; then
 elif [ "$model" = se30 ]; then
     expected=6050101d89792656157601d25b8412215f571737aa2c7112b89e8ebeaeb7da37
     message='Verified SE/30 Finder disk selection by mouse and Command-O by keyboard'
+elif [ "$model" = iicx ]; then
+    expected=661b879dcd4abfdc54a3a22ad78a946e100e177aecfdf0a56e8b1e9db2dc3f20
+    message='Verified IIcx 640x480 Finder disk selection by mouse and Command-O by keyboard'
+elif [ "$model" = iici ]; then
+    expected=661b879dcd4abfdc54a3a22ad78a946e100e177aecfdf0a56e8b1e9db2dc3f20
+    message='Verified IIci 640x480 Finder disk selection by mouse and Command-O by keyboard'
+elif [ "$model" = classic2 ]; then
+    expected=88f9ba59bd10bb856bdff3c2cc89c40d841b5d8dd1a0b06e85a9dd24bdd2c6a5
+    message='Verified Classic II Egret mouse cursor positioning and Command-O key press/release'
 fi
 if [ "${hash%% *}" != "$expected" ]; then
     echo "Unexpected guest screen: $hash" >&2

@@ -73,6 +73,12 @@ pub fn encode_disk(data: [u8]) -> Vec<u8> {
 
 pub struct Drive {
     media: Vec<u8>,
+    raw: Vec<u8> = [],
+    writable: bool = false,
+    dirty: bool = false,
+    writes: u64 = 0,
+    write_buf: Vec<u8> = [],
+    write_sector_id: u64 = 0,
     sides: u64 = 2,
     pwm_spindle: bool = false,
     superdrive: bool = false,
@@ -93,6 +99,168 @@ pub struct Drive {
     start: u64 = 0,
     consumed: u64 = 0,
     reads: u64 = 0,
+}
+
+priv const GCR_TABLE: [u8; 64] = [
+    0x96,0x97,0x9a,0x9b,0x9d,0x9e,0x9f,0xa6,0xa7,0xab,0xac,0xad,0xae,0xaf,0xb2,0xb3,
+    0xb4,0xb5,0xb6,0xb7,0xb9,0xba,0xbb,0xbc,0xbd,0xbe,0xbf,0xcb,0xcd,0xce,0xcf,0xd3,
+    0xd6,0xd7,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf,0xe5,0xe6,0xe7,0xe9,0xea,0xeb,0xec,
+    0xed,0xee,0xef,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff,
+]
+
+priv fn gcr_decode6(b: u8) -> u64 {
+    for i in 0..64 {
+        if GCR_TABLE[i] == b { return i }
+    }
+    255
+}
+
+pub fn mount_writable_disk(mut d: Drive, data: [u8], overlay: [u8]) {
+    d.raw = Vec.with_capacity<u8>(data.len())
+    for b in data { d.raw.push(b) }
+    apply_overlay(mut d.raw, overlay)
+    d.writable = true
+    d.dirty = false
+    d.writes = 0
+    d.write_buf.clear()
+    mount_disk(mut d, d.raw)
+}
+
+pub fn apply_overlay(mut raw: Vec<u8>, overlay: [u8]) {
+    if overlay.len() < 8 { return }
+    if overlay[0] != 66 || overlay[1] != 77 || overlay[2] != 79 || overlay[3] != 86 { return }
+    let expect_len = (overlay[4].to_u64() << 24) | (overlay[5].to_u64() << 16) |
+        (overlay[6].to_u64() << 8) | overlay[7].to_u64()
+    if expect_len != raw.len() { return }
+    let pos: u64 = 8
+    while pos + 516 <= overlay.len() {
+        let sec = (overlay[pos].to_u64() << 24) | (overlay[pos + 1].to_u64() << 16) |
+            (overlay[pos + 2].to_u64() << 8) | overlay[pos + 3].to_u64()
+        let off = sec * 512
+        if off + 512 <= raw.len() {
+            for i in 0..512 { raw[off + i] = overlay[pos + 4 + i] }
+        }
+        pos += 516
+    }
+}
+
+pub fn export_overlay(d: Drive, base: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if d.raw.len() != base.len() || (base.len() & 511) != 0 { return out }
+    out.push(66); out.push(77); out.push(79); out.push(86) // "BMOV"
+    let n = base.len()
+    out.push(((n >> 24) & 255).to_u8())
+    out.push(((n >> 16) & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+    out.push((n & 255).to_u8())
+    let sectors = n / 512
+    for sec in 0..sectors {
+        let off = sec * 512
+        let changed = for i in 0..512 {
+            if d.raw[off + i] != base[off + i] { break true }
+        } else { false }
+        if changed {
+            out.push(((sec >> 24) & 255).to_u8())
+            out.push(((sec >> 16) & 255).to_u8())
+            out.push(((sec >> 8) & 255).to_u8())
+            out.push((sec & 255).to_u8())
+            for i in 0..512 { out.push(d.raw[off + i]) }
+        }
+    }
+    out
+}
+
+pub fn write_sector_raw(mut d: Drive, track: u64, side: u64, sector_id: u64, payload: [u8]) -> bool {
+    if !d.writable || payload.len() != 512 || track >= 80 || side >= d.sides { return false }
+    if d.high_density {
+        if sector_id < 1 || sector_id > 18 { return false }
+        let track_off = (track * 2 + side) * 9216
+        let off = track_off + (sector_id - 1) * 512
+        if off + 512 > d.raw.len() { return false }
+        for i in 0..512 { d.raw[off + i] = payload[i] }
+        let encoded = encode_mfm_track(d.raw[track_off..track_off + 9216], track, side)
+        let m_off = (track * 2 + side) * 25000
+        if m_off + encoded.len() <= d.media.len() {
+            for i in 0..encoded.len() { d.media[m_off + i] = encoded[i] }
+        }
+        d.dirty = true
+        d.writes += 1
+        return true
+    }
+    let zone = track / 16
+    let count = 12 - zone
+    if sector_id >= count { return false }
+    let base = 8 * zone * (25 - zone) * d.sides + (d.sides * (track & 15) + side) * count
+    let off = (base + sector_id) * 512
+    if off + 512 > d.raw.len() { return false }
+    for i in 0..512 { d.raw[off + i] = payload[i] }
+    let slot: u64 = 0
+    for s in 0..count {
+        let id = s / 2 + (s & 1) * ((count + 1) / 2)
+        if id == sector_id { slot = s; break }
+    }
+    let table: Vec<u8> = []
+    for i in 0..64 { table.push(GCR_TABLE[i]) }
+    let format: u64 = if d.sides == 1 { 2 } else { 34 }
+    let encoded: Vec<u8> = []
+    sector(mut encoded, table, payload, track, side, sector_id, format)
+    let m_off = (base + slot) * 765
+    if m_off + encoded.len() <= d.media.len() {
+        for i in 0..encoded.len() { d.media[m_off + i] = encoded[i] }
+    }
+    d.dirty = true
+    d.writes += 1
+    true
+}
+
+pub fn disk_write_gcr(mut d: Drive, side: u64, byte: u64) {
+    if !d.writable || d.high_density || !d.motor || d.media.is_empty() { return }
+    let b = (byte & 255).to_u8()
+    if d.write_buf.len() >= 1024 { d.write_buf.clear() }
+    d.write_buf.push(b)
+    let n = d.write_buf.len()
+    // Detect GCR data epilogue 0xDE 0xAA after data prologue 0xD5 0xAA 0xAD + id + 16 tag + 683 data + 4 csum (707 bytes).
+    if n >= 709 && d.write_buf[n - 2] == 0xde && d.write_buf[n - 1] == 0xaa {
+        let start = n - 709
+        if d.write_buf[start] == 0xd5 && d.write_buf[start + 1] == 0xaa && d.write_buf[start + 2] == 0xad {
+            let sec_id = gcr_decode6(d.write_buf[start + 3])
+            let payload: Vec<u8> = Vec.filled(512, 0)
+            let a: u64 = 0
+            let b_sum: u64 = 0
+            let c: u64 = 0
+            let p = start + 20 // skip D5 AA AD id + 16 tag bytes
+            let ok = sec_id < 12
+            for i in 0..171 {
+                if !ok { break }
+                let last = i == 170
+                let top = gcr_decode6(d.write_buf[p])
+                let g0 = gcr_decode6(d.write_buf[p + 1])
+                let g1 = gcr_decode6(d.write_buf[p + 2])
+                let g2: u64 = if last { 0 } else { gcr_decode6(d.write_buf[p + 3]) }
+                if top >= 64 || g0 >= 64 || g1 >= 64 || (!last && g2 >= 64) { ok = false; break }
+                p += if last { 3 } else { 4 }
+                let carry = c >> 7
+                c = ((c << 1) & 255) | carry
+                let x = (((top & 0x30) << 2) | g0) ^ c
+                a += x + carry
+                let y = (((top & 0x0c) << 4) | g1) ^ (a & 255)
+                b_sum += y + (a >> 8)
+                a &= 255
+                payload[3 * i] = x.to_u8()
+                payload[3 * i + 1] = y.to_u8()
+                if !last {
+                    let z = (((top & 0x03) << 6) | g2) ^ (b_sum & 255)
+                    payload[3 * i + 2] = z.to_u8()
+                    c = (c + z + (b_sum >> 8)) & 255
+                }
+                b_sum &= 255
+            }
+            if ok {
+                let _ = write_sector_raw(mut d, d.track, side, sec_id, payload)
+            }
+            d.write_buf.clear()
+        }
+    }
 }
 
 pub fn mount_disk(mut d: Drive, data: [u8]) {
@@ -184,18 +352,23 @@ pub fn sense(d: Drive, reg: u64, now: u64) -> bool {
         0 => d.down,
         1 => d.media.is_empty(),
         2 => now >= d.stepped,
+        3 => d.writable,
         4 => !d.motor || d.media.is_empty(),
         5 => d.track != 0,
         6 => d.switched,
         7 => d.motor && (if d.pwm_spindle {
-            ((d.tach_phase + (now - d.tach_at) * d.rpm) * 2 / 7833600) & 1
+            let tach_dt = if now > d.tach_at { now - d.tach_at } else { 0 }
+            ((d.tach_phase + tach_dt * d.rpm) * 2 / 7833600) & 1
         } else {
-            ((now - d.start) * 120 / (128 * 765 * (12 - d.track / 16))) & 1
+            let dt = if now > d.start { now - d.start } else { 0 }
+            (dt * 120 / (128 * 765 * (12 - d.track / 16))) & 1
         }) != 0,
         8 | 9 => if d.mfm && d.motor {
-            d.media.is_empty() || (now - d.start) % 1566720 >= 15667
+            let dt = if now > d.start { now - d.start } else { 0 }
+            d.media.is_empty() || dt % 1566720 >= 15667
         } else if d.pwm_spindle && reg == 8 && d.motor && !d.media.is_empty() {
-            let phase = d.tach_phase + (now - d.tach_at) * d.rpm
+            let tach_dt = if now > d.tach_at { now - d.tach_at } else { 0 }
+            let phase = d.tach_phase + tach_dt * d.rpm
             let bit = phase * (12 - d.track / 16) / 76800
             (gcr_at(d, 0, bit / 8) & (128 >> (bit & 7))) != 0
         } else { d.superdrive && reg == 9 },
@@ -216,7 +389,7 @@ pub fn disk_byte(mut d: Drive, side: u64, now: u64) -> u64 {
         // At the same RPM, an inner track has fewer bytes per revolution.
         let zone_sectors = 12 - d.track / 16
         d.tach_phase * zone_sectors / 614400
-    } else { (now - d.start) / 128 }
+    } else if now > d.start { (now - d.start) / 128 } else { 0 }
     if position == d.consumed { return 0 }
     d.consumed = position
     d.reads += 1
@@ -224,8 +397,11 @@ pub fn disk_byte(mut d: Drive, side: u64, now: u64) -> u64 {
 }
 
 pub fn gcr_at(d: Drive, side: u64, position: u64) -> u64 {
+    if d.track >= 80 || side >= d.sides || d.media.is_empty() { return 0 }
     let zone = d.track / 16
     let count = 12 - zone
     let base = 8 * zone * (25 - zone) * d.sides + (d.sides * (d.track & 15) + side) * count
-    d.media[base * 765 + position % (765 * count)].to_u64()
+    let index = base * 765 + position % (765 * count)
+    if index >= d.media.len() { return 0 }
+    d.media[index].to_u64()
 }

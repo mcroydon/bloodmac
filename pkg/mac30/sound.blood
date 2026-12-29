@@ -1,7 +1,6 @@
 namespace mac30
 
-// Apple Sound Chip v1 wavetable registers, referenced against Snow (MIT).
-// The reset interpreter does not yet connect PCM output or the FIFO IRQ.
+// Apple Sound Chip v1 wavetable and FIFO registers, referenced against Snow (MIT).
 pub struct Sound {
     table: [u8; 2048] = [0; 2048],
     channels: [u64; 8] = [0; 8], // Four interleaved phase/increment pairs.
@@ -9,21 +8,124 @@ pub struct Sound {
     clock: u64 = 0,
     volume: u64 = 0,
     control: u64 = 0,
+    fifo_ctrl: u64 = 0,
+    fifo_a_head: u64 = 0,
+    fifo_a_count: u64 = 0,
+    fifo_b_head: u64 = 0,
+    fifo_b_count: u64 = 0,
+    irq: bool = false,
     sampled_at: u64 = 0,
+    capture_audio: bool = false,
+    audio: Vec<u8> = [],
 }
 
-priv fn sound_sync(mut s: Sound, now: u64) {
-    if s.mode != 2 || s.clock == 1 {
+priv fn sound_scale(raw: i64, volume: u64) -> u8 {
+    let vol = (volume >> 5) & 7
+    if vol == 0 { return 128 }
+    let clamped = if raw < 0 { 0 } else if raw > 255 { 255 } else { raw }
+    if vol == 7 { return clamped.to_u8() }
+    (128 + ((clamped - 128) * vol.to_i64()) / 7).to_u8()
+}
+
+priv fn sound_period(clock: u64) -> u64 {
+    if clock == 2 { 768 } else if clock == 3 { 384 } else { 704 }
+}
+
+pub fn sound_sync(mut s: Sound, now: u64) {
+    if now <= s.sampled_at {
         s.sampled_at = now
         return
     }
-    let period: u64 = if s.clock == 2 { 768 } else if s.clock == 3 { 384 } else { 704 }
+    if s.mode == 0 || s.clock == 1 {
+        if s.capture_audio {
+            let period = sound_period(s.clock)
+            let silence = (now - s.sampled_at) / period
+            let capped = if silence > 2048 { 2048 } else { silence }
+            for _ in 0..capped { s.audio.push(128) }
+        }
+        s.sampled_at = now
+        return
+    }
+    let period = sound_period(s.clock)
     let samples = (now - s.sampled_at) / period
     if samples == 0 { return }
     s.sampled_at += samples * period
-    for i in 0..4 {
-        s.channels[2 * i] = (s.channels[2 * i] + (samples & 0xffffffff) * s.channels[2 * i + 1]) & 0xffffffff
+    if s.mode == 2 {
+        if s.capture_audio {
+            let emit = if samples > 2048 { 2048 } else { samples }
+            let skip = samples - emit
+            if skip > 0 {
+                for i in 0..4 {
+                    s.channels[2 * i] = (s.channels[2 * i] + (skip & 0xffffffff) * s.channels[2 * i + 1]) & 0xffffffff
+                }
+            }
+            for _ in 0..emit {
+                let sum: i64 = 0
+                for i in 0..4 {
+                    let phase = s.channels[2 * i]
+                    let idx = i * 512 + ((phase >> 15) & 511)
+                    sum += s.table[idx].to_i64()
+                    s.channels[2 * i] = (phase + s.channels[2 * i + 1]) & 0xffffffff
+                }
+                s.audio.push(sound_scale(sum / 4, s.volume))
+            }
+        } else {
+            for i in 0..4 {
+                s.channels[2 * i] = (s.channels[2 * i] + (samples & 0xffffffff) * s.channels[2 * i + 1]) & 0xffffffff
+            }
+        }
+    } else if s.mode == 1 {
+        if s.capture_audio {
+            let stereo = (s.control & 2) != 0
+            let emit = if samples > 2048 { 2048 } else { samples }
+            let skip = samples - emit
+            if skip > 0 {
+                let da = if skip < s.fifo_a_count { skip } else { s.fifo_a_count }
+                s.fifo_a_head = (s.fifo_a_head + da) & 1023
+                s.fifo_a_count -= da
+                let db = if skip < s.fifo_b_count { skip } else { s.fifo_b_count }
+                s.fifo_b_head = (s.fifo_b_head + db) & 1023
+                s.fifo_b_count -= db
+            }
+            for _ in 0..emit {
+                let sa: i64 = if s.fifo_a_count > 0 {
+                    let v = s.table[s.fifo_a_head].to_i64()
+                    s.fifo_a_head = (s.fifo_a_head + 1) & 1023
+                    s.fifo_a_count -= 1
+                    v
+                } else { 128 }
+                let sb: i64 = if s.fifo_b_count > 0 {
+                    let v = s.table[1024 + s.fifo_b_head].to_i64()
+                    s.fifo_b_head = (s.fifo_b_head + 1) & 1023
+                    s.fifo_b_count -= 1
+                    v
+                } else { 128 }
+                let mixed = if stereo { (sa + sb) / 2 } else { sa }
+                s.audio.push(sound_scale(mixed, s.volume))
+            }
+        } else {
+            let drain_a = if samples < s.fifo_a_count { samples } else { s.fifo_a_count }
+            s.fifo_a_head = (s.fifo_a_head + drain_a) & 1023
+            s.fifo_a_count -= drain_a
+            let drain_b = if samples < s.fifo_b_count { samples } else { s.fifo_b_count }
+            s.fifo_b_head = (s.fifo_b_head + drain_b) & 1023
+            s.fifo_b_count -= drain_b
+        }
+        if s.fifo_a_count <= 512 || ((s.control & 2) != 0 && s.fifo_b_count <= 512) {
+            s.irq = true
+        }
     }
+}
+
+pub fn sound_next_irq(s: Sound) -> u64 {
+    if s.mode != 1 || s.clock == 1 || s.irq { return 0 }
+    let period = sound_period(s.clock)
+    let until_a: u64 = if s.fifo_a_count > 512 { s.fifo_a_count - 512 } else { 1 }
+    let until: u64 = if (s.control & 2) != 0 {
+        let until_b: u64 = if s.fifo_b_count > 512 { s.fifo_b_count - 512 } else { 1 }
+        if until_b < until_a { until_b } else { until_a }
+    } else { until_a }
+    s.sampled_at + until * period
 }
 
 pub fn sound_read(mut s: Sound, addr: u64, now: u64) -> u64 {
@@ -34,32 +136,67 @@ pub fn sound_read(mut s: Sound, addr: u64, now: u64) -> u64 {
         return (s.channels[(offset - 0x810) >> 2] >> (8 * (3 - (offset & 3)))) & 255
     }
     match offset {
+        0x800 => 0,
         0x801 => s.mode,
         0x802 => s.control,
+        0x803 => s.fifo_ctrl,
+        0x804 => {
+            s.irq = false
+            let flags: u64 = (if s.fifo_a_count <= 512 { 1 } else { 0 }) |
+                (if s.fifo_a_count >= 1024 { 2 } else { 0 }) |
+                (if s.fifo_b_count <= 512 { 4 } else { 0 }) |
+                (if s.fifo_b_count >= 1024 { 8 } else { 0 })
+            flags
+        },
         0x806 => s.volume,
         0x807 => s.clock,
         _ => 0,
     }
 }
 
-pub fn sound_write(mut s: Sound, addr: u64, value: u64, now: u64) fails { Fault } {
+pub fn sound_write(mut s: Sound, addr: u64, value: u64, now: u64) {
     sound_sync(mut s, now)
     let offset = addr & 0xfff
-    if offset < 0x800 && s.mode == 2 {
-        s.table[offset] = value.to_u8()
+    let byte = value & 255
+    if offset < 0x800 {
+        if s.mode == 2 {
+            s.table[offset] = byte.to_u8()
+        } else if s.mode == 1 {
+            if offset < 0x400 {
+                if s.fifo_a_count < 1024 {
+                    s.table[(s.fifo_a_head + s.fifo_a_count) & 1023] = byte.to_u8()
+                    s.fifo_a_count += 1
+                }
+            } else {
+                if s.fifo_b_count < 1024 {
+                    s.table[1024 + ((s.fifo_b_head + s.fifo_b_count) & 1023)] = byte.to_u8()
+                    s.fifo_b_count += 1
+                }
+            }
+        }
     } else if offset >= 0x810 && offset < 0x830 {
         let channel = (offset - 0x810) >> 2
         let shift = 8 * (3 - (offset & 3))
-        s.channels[channel] = (s.channels[channel] & (0xffffffff ^ (255 << shift))) | (value << shift)
+        s.channels[channel] = (s.channels[channel] & (0xffffffff ^ (255 << shift))) | (byte << shift)
     } else {
         match offset {
             0x801 => {
-                if value == 1 { fail .Unmapped(addr) } // FIFO mode still needs a device.
-                s.mode = if value == 2 { 2 } else { 0 }
+                s.mode = if byte == 1 || byte == 2 { byte } else { 0 }
+                if s.mode != 1 { s.irq = false }
             },
-            0x802 => { s.control = value },
-            0x806 => { s.volume = value },
-            0x807 => { s.clock = value & 3 },
+            0x802 => { s.control = byte },
+            0x803 => {
+                s.fifo_ctrl = byte
+                if (byte & 0x80) != 0 {
+                    s.fifo_a_head = 0
+                    s.fifo_a_count = 0
+                    s.fifo_b_head = 0
+                    s.fifo_b_count = 0
+                    s.irq = false
+                }
+            },
+            0x806 => { s.volume = byte },
+            0x807 => { s.clock = byte & 3 },
             _ => {},
         }
     }

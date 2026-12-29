@@ -192,6 +192,25 @@ pub fn reset(mut b: Bus) -> Cpu fails { Fault } {
     b.iwm = Iwm {}
     b.swim = Swim {}
     b.adb = Adb {}
+    b.drive.motor = false
+    b.drive.start = 0
+    b.drive.tach_at = 0
+    b.drive.tach_phase = 0
+    b.drive.ready = 0
+    b.drive.stepped = 0
+    b.drive.consumed = 0
+    b.drive.pwm_sum = 0
+    b.drive.pwm_count = 0
+    b.key_due = 0
+    b.next_fetch = 9856
+    b.fetch_index = 0
+    b.frame_start = 0
+    b.frame_end = 130240
+    b.line_start = 0
+    b.line_end = 352
+    b.next_vblank = 130240
+    b.next_sec = 7833600
+    b.via_next_event = 0
     b.audio.clear()
     b.next_sample = 256
     set_ipl(mut b, 0)
@@ -436,55 +455,6 @@ priv fn divide(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
     advance(mut c, mut b)?
 }
 
-priv fn compare_displaced(mut c: Cpu, mut b: Bus, r: u64) fails { Fault } {
-    let op = c.ir
-    let high = c.next_word
-    advance(mut c, mut b)?
-    let long_size = (op & 128) != 0
-    let src = high
-    if long_size {
-        src = (high << 16) | c.next_word
-        advance(mut c, mut b)?
-    }
-    let addr = (c.a[r] + signed_word(c.next_word)) & 0xffffffff
-    advance(mut c, mut b)?
-    let fc = program(c) - 1
-    if (addr & 1) != 0 {
-        let resume = c.pc
-        address_error(mut c, mut b, op, resume, addr, fc, false, 0)?
-        return
-    }
-    let hi = read_word(mut b, addr, fc)?
-    let dst = if long_size { (hi << 16) | read_word(mut b, addr + 2, fc)? } else { hi }
-    let _ = arithmetic(mut c, dst, src, if long_size { 0x80000000 } else { 32768 }, true, true)
-    advance(mut c, mut b)?
-}
-
-priv fn immediate_register(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
-    let r = op & 7
-    let size = (op >> 6) & 3
-    let sign: u64 = match size { 0 => 128, 1 => 32768, _ => 0x80000000 }
-    let mask = sign * 2 - 1
-    let src = c.next_word & mask
-    if size == 2 {
-        advance(mut c, mut b)?
-        src = (src << 16) | c.next_word
-    }
-    let dst = c.d[r] & mask
-    let family = op >> 8
-    if family == 2 || family == 0 || family == 10 {
-        let value = if family == 2 { dst & src } else if family == 10 { dst ^ src } else { dst | src }
-        c.d[r] = (c.d[r] & (mask ^ 0xffffffff)) | value
-        flags(mut c, value, sign)
-    } else {
-        let result = arithmetic(mut c, dst, src, sign, family != 6, family == 12)
-        if family != 12 { c.d[r] = (c.d[r] & (mask ^ 0xffffffff)) | result }
-    }
-    advance(mut c, mut b)?
-    advance(mut c, mut b)?
-    if size == 2 { b.cycles += if family == 12 { 2 } else { 4 } }
-}
-
 priv fn arithmetic(mut c: Cpu, lhs: u64, rhs: u64, sign: u64, subtract: bool, compare: bool) -> u64 {
     let mask = 2 * sign - 1
     let result = if subtract { (lhs + mask + 1 - rhs) & mask } else { (lhs + rhs) & mask }
@@ -497,47 +467,6 @@ priv fn arithmetic(mut c: Cpu, lhs: u64, rhs: u64, sign: u64, subtract: bool, co
     }
     if (((lhs ^ rhs) & sign) != 0) == subtract && ((lhs ^ result) & sign) != 0 { c.sr |= 2 }
     result
-}
-
-priv fn register_word(mut c: Cpu, op: u64) {
-    let quick = (op & 0xf000) == 0x5000
-    let field = (op >> 9) & 7
-    let dst = if quick { op & 7 } else { field }
-    let lhs = c.d[dst] & 65535
-    let rhs = if quick {
-        if field == 0 { 8 } else { field }
-    } else { c.d[op & 7] & 65535 }
-    let subtract = quick && (op & 256) != 0
-    let result = if (op >> 12) == 12 {
-        flags(mut c, lhs & rhs, 32768)
-        lhs & rhs
-    } else { arithmetic(mut c, lhs, rhs, 32768, subtract, false) }
-    c.d[dst] = (c.d[dst] & 0xffff0000) | result
-}
-
-priv fn memory_operand(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
-    let r = op & 7
-    let dst = (op >> 9) & 7
-    let fc = program(c) - 1
-    let mode = op & 0xf1f8
-    let address = c.a[r]
-    if (address & 1) != 0 {
-        let resume = c.pc + 2
-        address_error(mut c, mut b, op, resume, address, fc, false, 0)?
-        return
-    }
-    let first = read_word(mut b, address, fc)?
-    if mode == 0xb050 {
-        let lhs = c.d[dst] & 65535
-        let _ = arithmetic(mut c, lhs, first, 32768, true, true)
-    } else {
-        let value = first ^ (c.d[dst] & 65535)
-        flags(mut c, value, 32768)
-        advance(mut c, mut b)?
-        write_word(mut b, address, value, fc)?
-        return
-    }
-    advance(mut c, mut b)?
 }
 
 // 68000 register shifts use the low six bits of a register count; an
@@ -996,43 +925,6 @@ priv fn modify_operand(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
     }
 }
 
-priv fn clear_operand(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
-    let r = op & 7
-    let mode = (op >> 3) & 7
-    let width: u64 = 1 << ((op >> 6) & 3)
-    if mode == 0 {
-        let mask: u64 = (1 << (8 * width)) - 1
-        c.d[r] &= 0xffffffff ^ mask
-        flags(mut c, 0, 128)
-        advance(mut c, mut b)?
-        if width == 4 { b.cycles += 2 }
-        return
-    }
-    let start = c.pc
-    if mode == 4 { b.cycles += 2 }
-    let addr = effective(mut c, mut b, mode, r, stride(width, r))?
-    if mode == 4 { c.a[r] = addr }
-    let fc = program(c) - 1
-    if mode == 3 && width != 4 { c.a[r] = (addr + stride(width, r)) & 0xffffffff }
-    if width != 1 && (addr & 1) != 0 {
-        let resume = if mode == 7 { c.pc + 2 } else if mode == 4 && width == 2 { start + 4 } else { start + 2 }
-        address_error(mut c, mut b, op, resume, addr, fc, false, 0)?
-        return
-    }
-    // CLR on a 68000 performs a real read-modify-write cycle, even for I/O.
-    if width == 1 { let _ = read_byte(mut b, addr, fc)? }
-    else { let _ = read_word(mut b, addr, fc)? }
-    if width == 4 {
-        let _ = read_word(mut b, addr + 2, fc)?
-        if mode == 3 { c.a[r] = (addr + 4) & 0xffffffff }
-    }
-    flags(mut c, 0, 128)
-    advance(mut c, mut b)?
-    if width == 4 { write_word(mut b, addr + 2, 0, fc)? }
-    if width == 1 { write_byte(mut b, addr, 0, fc)? }
-    else { write_word(mut b, addr, 0, fc)? }
-}
-
 priv fn jump(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
     let mode = (op >> 3) & 7
     let call = (op & 64) == 0
@@ -1085,7 +977,7 @@ priv fn control_mode(op: u64) -> bool {
 }
 
 pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
-    if b.via.ier != 0 { via_sync(mut b) }
+    if b.via.ier != 0 && (b.cycles >= b.via_next_event || b.cycles < b.via.last_cycle) { via_sync(mut b) }
     let level = if b.ipl < 2 && b.scc.pending != 0 && (b.scc.master & 8) != 0 { 2 }
         else if b.ipl == 0 && (b.via.ier & b.via.ifr) != 0 { 1 } else { b.ipl }
     if b.level7_pending || (level != 7 && level > ((c.sr >> 8) & 7)) {
@@ -1102,373 +994,282 @@ pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
     let r = op & 7
     let dst = (op >> 9) & 7
     let family = op >> 12
-    let alu = family == 9 || family == 11 || family == 13
-    let writable = ((op & 56) != 8 && (op & 63) <= 57)
-    if op == 0x4e70 || op == 0x4e72 {
-        if program(c) == 2 {
-            let pc = c.pc
-            exception(mut c, mut b, 8, pc)?
-        } else if op == 0x4e72 {
-            let status = c.next_word
-            set_status(mut c, status)
-            c.stopped = true
-            b.cycles += 4
-        } else {
-            b.via = Via {}
-            b.scc = new_scc()
-            b.scsi = Scsi {}
-            b.iwm = Iwm {}
-            b.swim = Swim {}
-            b.cycles += 128
-            advance(mut c, mut b)?
-        }
-    } else if op == 0x4e76 {
-        if (c.sr & 2) != 0 {
-            let pc = c.pc + 2
-            let _ = read_word(mut b, pc + 2, 6)?
-            stack_status(mut c, mut b, pc)?
-            enter_vector(mut c, mut b, 7)?
-        } else { advance(mut c, mut b)? }
-    } else if (op & 0xf1c0) == 0x4180 && (op & 56) != 8 {
-        let .Some(bound) = source_operand(mut c, mut b, op, 2)? else { return }
-        let value = c.d[dst] & 65535
-        flags(mut c, value, 32768)
-        if value >= 32768 || bound >= 32768 || value > bound {
-            let resume = c.pc + 2
-            b.cycles += if value >= 32768 && ((bound + 65536 - value) & 32768) == 0 { 6 } else { 4 }
-            exception(mut c, mut b, 6, resume)?
-        } else {
-            b.cycles += 6
-            advance(mut c, mut b)?
-        }
-    } else if (op & 0xffc0) == 0x4ac0 && writable {
-        let mode = (op >> 3) & 7
-        if mode == 0 {
-            let value = c.d[r] & 255
-            flags(mut c, value, 128)
-            c.d[r] |= 128
-        } else {
-            let amount = stride(1, r)
-            if mode == 4 { b.cycles += 2 }
-            let addr = effective(mut c, mut b, mode, r, amount)?
-            if mode == 4 { c.a[r] = addr }
-            if mode == 3 { c.a[r] = (addr + amount) & 0xffffffff }
-            let fc = program(c) - 1
-            let value = read_byte(mut b, addr, fc)?
-            flags(mut c, value, 128)
-            b.cycles += 2
-            write_byte(mut b, addr, value | 128, fc)?
-        }
-        advance(mut c, mut b)?
-    } else if (op & 0xf0f8) == 0x50c8 {
-        dbcc(mut c, mut b, op)?
-    } else if (op & 0xf000) == 0x6000 {
-        branch(mut c, mut b, op)?
-    } else if (op & 0xf1f8) == 0x20c0 {
-        // MOVE.L Dn,(An)+
-        let address = c.a[dst]
-        let value = c.d[r]
-        let fc = program(c) - 1
-        if (address & 1) != 0 {
-            let resume = c.pc + 4
-            address_error(mut c, mut b, op, resume, address, fc, true, value >> 16)?
-            return
-        }
-        write_word(mut b, address, value >> 16, fc)?
-        write_word(mut b, address + 2, value, fc)?
-        c.a[dst] = (address + 4) & 0xffffffff
-        flags(mut c, value, 0x80000000)
-        advance(mut c, mut b)?
-    } else if op >= 0x1000 && op < 0x4000 {
-        move_operand(mut c, mut b, op)?
-    } else if (alu && ((op & 256) == 0 || (op & 192) == 192)) ||
-        ((family == 8 || family == 12) && (op & 256) == 0 && (op & 192) != 192) {
-        alu_source(mut c, mut b, op)?
-    } else if ((op & 0xb130) == 0x9100 && (op & 192) != 192) || (op & 0xb1f0) == 0x8100 {
-        extended_arithmetic(mut c, mut b, op)?
-    } else if (op & 0xf1f8) == 0xc140 || (op & 0xf1f8) == 0xc148 || (op & 0xf1f8) == 0xc188 {
-        let left = if (op & 248) == 72 { c.a[dst] } else { c.d[dst] }
-        let right = if (op & 8) == 0 { c.d[r] } else { c.a[r] }
-        if (op & 248) == 72 { c.a[dst] = right } else { c.d[dst] = right }
-        if (op & 8) == 0 { c.d[r] = left } else { c.a[r] = left }
-        advance(mut c, mut b)?
-        b.cycles += 2
-    } else if writable && (((op & 192) != 192 && (op & 0xf900) == 0x4000) || (op & 0xffc0) == 0x4800) {
-        modify_operand(mut c, mut b, op)?
-    } else if writable && (family == 5 || ((op & 192) != 192 &&
-        (family == 11 || ((family == 8 || family == 9 || family == 12 || family == 13) && (op & 56) != 0) ||
-        (op >> 8) == 0 || (op >> 8) == 2 || (op >> 8) == 4 || (op >> 8) == 6 ||
-        (op >> 8) == 10 || (op >> 8) == 12))) {
-        modify_operand(mut c, mut b, op)?
-    } else if (op >> 8) == 0x4a && (op & 192) != 192 && writable {
-        let width: u64 = 1 << ((op >> 6) & 3)
-        let .Some(value) = source_operand(mut c, mut b, op, width)? else { return }
-        flags(mut c, value, 1 << (8 * width - 1))
-        advance(mut c, mut b)?
-    } else if (op & 0xf8c0) == 0xe0c0 && writable && (op & 56) != 0 {
-        modify_operand(mut c, mut b, op)?
-    } else if (op >> 12) == 14 && (op & 192) != 192 {
-        shift_register(mut c, mut b, op)?
-    } else if (op & 0xf138) == 0x0108 {
-        let delta = signed_word(extension(mut c, mut b)?)
-        let addr = (c.a[r] + delta) & 0xffffffff
-        let count: u64 = if (op & 64) == 0 { 2 } else { 4 }
-        let fc = program(c) - 1
-        for i in 0..count {
-            let bits = 8 * (count - 1 - i)
-            if (op & 128) != 0 {
-                write_byte(mut b, addr + i * 2, c.d[dst] >> bits, fc)?
+    let writable = (op & 56) != 8 && (op & 63) <= 57
+    match family {
+        0 => {
+            if (op & 0x0100) != 0 || (op >> 8) == 8 {
+                if (op & 0xf138) == 0x0108 {
+                    let delta = signed_word(extension(mut c, mut b)?)
+                    let addr = (c.a[r] + delta) & 0xffffffff
+                    let count: u64 = if (op & 64) == 0 { 2 } else { 4 }
+                    let fc = program(c) - 1
+                    for i in 0..count {
+                        let bits = 8 * (count - 1 - i)
+                        if (op & 128) != 0 {
+                            write_byte(mut b, addr + i * 2, c.d[dst] >> bits, fc)?
+                        } else {
+                            let byte = read_byte(mut b, addr + i * 2, fc)?
+                            c.d[dst] = (c.d[dst] & (0xffffffff ^ (255 << bits))) | (byte << bits)
+                        }
+                    }
+                    advance(mut c, mut b)?
+                } else if writable || ((op & 192) == 0 && (op & 63) >= 58 && (op & 63) <= 60) {
+                    bit_operation(mut c, mut b, op)?
+                } else { fail .Unsupported(op) }
+            } else if writable && (op & 192) != 192 &&
+                ((op >> 8) == 0 || (op >> 8) == 2 || (op >> 8) == 4 ||
+                 (op >> 8) == 6 || (op >> 8) == 10 || (op >> 8) == 12) {
+                modify_operand(mut c, mut b, op)?
+            } else if (op | 64) == 0x007c || (op | 64) == 0x027c || (op | 64) == 0x0a7c {
+                status_instruction(mut c, mut b, op)?
+            } else { fail .Unsupported(op) }
+        },
+        1 | 2 | 3 => {
+            if (op & 0xf1f8) == 0x20c0 {
+                // MOVE.L Dn,(An)+
+                let address = c.a[dst]
+                let value = c.d[r]
+                let fc = program(c) - 1
+                if (address & 1) != 0 {
+                    let resume = c.pc + 4
+                    address_error(mut c, mut b, op, resume, address, fc, true, value >> 16)?
+                    return
+                }
+                write_word(mut b, address, value >> 16, fc)?
+                write_word(mut b, address + 2, value, fc)?
+                c.a[dst] = (address + 4) & 0xffffffff
+                flags(mut c, value, 0x80000000)
+                advance(mut c, mut b)?
             } else {
-                let byte = read_byte(mut b, addr + i * 2, fc)?
-                c.d[dst] = (c.d[dst] & (0xffffffff ^ (255 << bits))) | (byte << bits)
+                move_operand(mut c, mut b, op)?
             }
-        }
-        advance(mut c, mut b)?
-    } else if ((op & 0xf100) == 0x0100 || (op >> 8) == 8) &&
-        (writable || ((op & 192) == 0 && (op & 63) >= 58 && (op & 63) <= 60)) {
-        bit_operation(mut c, mut b, op)?
-    } else if (op & 0xf1f8) == 0xb050 || (op & 0xf1f8) == 0xb150 {
-        memory_operand(mut c, mut b, op)?
-    } else if (op & 0xff80) == 0x4e80 && control_mode(op) {
-        jump(mut c, mut b, op)?
-    } else if ((op & 0xf1c0) == 0x41c0 || (op & 0xffc0) == 0x4840) && control_mode(op) {
-        let mode = (op >> 3) & 7
-        let addr = effective(mut c, mut b, mode, r, 4)?
-        if mode == 6 || (op & 63) == 59 { b.cycles += 2 }
-        if (op & 0xffc0) == 0x4840 {
-            let absolute = mode == 7 && r < 2
-            if !absolute { advance(mut c, mut b)? }
-            push_long(mut c, mut b, addr)?
-            if absolute { advance(mut c, mut b)? }
-        } else {
-            c.a[dst] = addr
-            advance(mut c, mut b)?
-        }
-    } else if (op & 0xfff8) == 0x4e50 {
-        let delta = signed_word(extension(mut c, mut b)?)
-        let old = c.a[r]
-        push_long(mut c, mut b, old)?
-        c.a[r] = c.a[7]
-        c.a[7] = (c.a[7] + delta) & 0xffffffff
-        advance(mut c, mut b)?
-    } else if (op & 0xfff8) == 0x4e58 {
-        let addr = c.a[r]
-        let fc = program(c) - 1
-        if (addr & 1) != 0 {
-            let resume = c.pc + 4
-            address_error(mut c, mut b, op, resume, addr, fc, false, 0)?
-            return
-        }
-        let hi = read_word(mut b, addr, fc)?
-        let lo = read_word(mut b, addr + 2, fc)?
-        c.a[7] = (addr + 4) & 0xffffffff
-        c.a[r] = (hi << 16) | lo
-        advance(mut c, mut b)?
-    } else if (op & 0xf0ff) == 0x50f8 {
-        let addr = signed_word(extension(mut c, mut b)?)
-        let fc = program(c) - 1
-        let _ = read_byte(mut b, addr, fc)?
-        let out: u64 = if condition(c.sr, (op >> 8) & 15) { 255 } else { 0 }
-        advance(mut c, mut b)?
-        write_byte(mut b, addr, out, fc)?
-    } else if (op & 0xf1fe) == 0xb0b8 {
-        let addr = effective(mut c, mut b, 7, r, 4)?
-        let fc = program(c) - 1
-        if (addr & 1) != 0 {
-            let resume = c.pc + 2
-            address_error(mut c, mut b, op, resume, addr, fc, false, 0)?
-            return
-        }
-        let high = read_word(mut b, addr, fc)?
-        let value = (high << 16) | read_word(mut b, addr + 2, fc)?
-        let lhs = c.d[dst]
-        let _ = arithmetic(mut c, lhs, value, 0x80000000, true, true)
-        advance(mut c, mut b)?
-        b.cycles += 2
-    } else if (op & 0xf1f8) == 0xb1c8 {
-        let lhs = c.a[dst]
-        let rhs = c.a[r]
-        let _ = arithmetic(mut c, lhs, rhs, 0x80000000, true, true)
-        advance(mut c, mut b)?
-        b.cycles += 2
-    } else if (op & 0xf138) == 0xb108 && (op & 192) != 192 {
-        compare_memory(mut c, mut b, op)?
-    } else if (op & 0xf1b8) == 0xb000 {
-        let sign: u64 = if (op & 64) == 0 { 128 } else { 32768 }
-        let mask = sign * 2 - 1
-        let lhs = c.d[dst] & mask
-        let rhs = c.d[r] & mask
-        let _ = arithmetic(mut c, lhs, rhs, sign, true, true)
-        advance(mut c, mut b)?
-    } else if (op & 0xf0c0) == 0x80c0 {
-        divide(mut c, mut b, op)?
-    } else if (op & 0xf0c0) == 0xc0c0 {
-        multiply(mut c, mut b, op)?
-    } else if (op & 0xfff8) == 0x0ca8 || (op & 0xfff8) == 0x0c68 {
-        compare_displaced(mut c, mut b, r)?
-    } else if (op & 0xf1f8) == 0x8080 || (op & 0xf1f8) == 0xc080 {
-        let value = if (op >> 12) == 12 { c.d[dst] & c.d[r] } else { c.d[dst] | c.d[r] }
-        c.d[dst] = value
-        flags(mut c, value, 0x80000000)
-        advance(mut c, mut b)?
-        b.cycles += 4
-    } else if (op & 0xf1ff) == 0xd0fc || (op & 0xf1ff) == 0x90fc {
-        let value = signed_word(c.next_word)
-        let delta = if (op >> 12) == 9 { 0x100000000 - value } else { value }
-        c.a[dst] = (c.a[dst] + delta) & 0xffffffff
-        advance(mut c, mut b)?
-        advance(mut c, mut b)?
-        b.cycles += 4
-    } else if (op & 0xf1f8) == 0xd080 || (op & 0xf1f0) == 0x9080 || (op & 0xf0f8) == 0x5080 {
-        let quick = (op >> 12) == 5
-        let index = if quick { r } else { dst }
-        let lhs = c.d[index]
-        let rhs = if quick {
-            if dst == 0 { 8 } else { dst }
-        } else if (op & 8) != 0 { c.a[r] } else { c.d[r] }
-        let sub = if quick { (op & 256) != 0 } else { (op >> 12) == 9 }
-        let value = arithmetic(mut c, lhs, rhs, 0x80000000, sub, false)
-        c.d[index] = value
-        advance(mut c, mut b)?
-        b.cycles += 4
-    } else if (op & 0xf1f8) == 0xd1c0 {
-        c.a[dst] = (c.a[dst] + c.d[r]) & 0xffffffff
-        advance(mut c, mut b)?
-        b.cycles += 4
-    } else if (op & 0xf1f8) == 0xb180 {
-        let value = c.d[r] ^ c.d[dst]
-        c.d[r] = value
-        flags(mut c, value, 0x80000000)
-        advance(mut c, mut b)?
-        b.cycles += 4
-    } else if (op & 0xfff8) == 0x4640 {
-        let value = (c.d[r] ^ 65535) & 65535
-        c.d[r] = (c.d[r] & 0xffff0000) | value
-        flags(mut c, value, 32768)
-        advance(mut c, mut b)?
-    } else if (op & 0xf1f8) == 0x8040 {
-        let value = (c.d[dst] | c.d[r]) & 65535
-        c.d[dst] = (c.d[dst] & 0xffff0000) | value
-        flags(mut c, value, 32768)
-        advance(mut c, mut b)?
-    } else if (op & 0xf0f8) == 0x5000 || (op & 0xf1f8) == 0xd000 || (op & 0xf1f8) == 0x9000 {
-        let quick = (op >> 12) == 5
-        let index = if quick { r } else { dst }
-        let lhs = c.d[index] & 255
-        let rhs = if quick { if dst == 0 { 8 } else { dst } } else { c.d[r] & 255 }
-        let subtract = if quick { (op & 256) != 0 } else { (op >> 12) == 9 }
-        let result = arithmetic(mut c, lhs, rhs, 128, subtract, false)
-        c.d[index] = (c.d[index] & 0xffffff00) | result
-        advance(mut c, mut b)?
-    } else if (op & 0xfff8) == 0x0c10 {
-        let operand = extension(mut c, mut b)? & 255
-        let byte = read_byte(mut b, c.a[r], program(c) - 1)?
-        let _ = arithmetic(mut c, byte, operand, 128, true, true)
-        advance(mut c, mut b)?
-    } else if (op & 0xf1f8) == 0xc000 || (op & 0xf1f8) == 0x8000 {
-        let result = if (op >> 12) == 12 { c.d[dst] & c.d[r] } else { c.d[dst] | c.d[r] }
-        c.d[dst] = (c.d[dst] & 0xffffff00) | (result & 255)
-        flags(mut c, result & 255, 128)
-        advance(mut c, mut b)?
-    } else if (op >> 8) == 0x42 && (op & 192) != 192 &&
-        ((op & 56) != 8 && (op & 63) <= 57) {
-        clear_operand(mut c, mut b, op)?
-    } else if (op & 0xfff8) == 0x4a28 {
-        let addr = (c.a[r] + signed_word(c.next_word)) & 0xffffffff
-        let fc = program(c) - 1
-        advance(mut c, mut b)?
-        let value = read_byte(mut b, addr, fc)?
-        flags(mut c, value, 128)
-        advance(mut c, mut b)?
-    } else if op == 0x4e71 {
-        advance(mut c, mut b)?
-    } else if op == 0x4e73 || op == 0x4e75 || op == 0x4e77 {
-        return_from_stack(mut c, mut b, op)?
-    } else if (op & 0xfff0) == 0x4e60 || (op & 0xfdc0) == 0x44c0 || (op & 0xffc0) == 0x40c0 ||
-        (op | 64) == 0x007c || (op | 64) == 0x027c || (op | 64) == 0x0a7c {
-        status_instruction(mut c, mut b, op)?
-    } else if (op & 0xfff0) == 0x4e40 {
-        let resume = c.pc + 2
-        exception(mut c, mut b, 32 + (op & 15), resume)?
-    } else if (op >> 12) == 10 || (op >> 12) == 15 || op == 0x4afc || (op & 0xfffe) == 0x4e7a {
-        let resume = c.pc
-        // MOVEC belongs to later models. The Plus ROM probes it under vector 4.
-        let vector: u64 = if (op >> 12) == 4 { 4 } else if (op >> 12) == 10 { 10 } else { 11 }
-        exception(mut c, mut b, vector, resume)?
-    } else if op == 0x4a39 {
-        let high = c.next_word
-        advance(mut c, mut b)?
-        let addr = (high << 16) | c.next_word
-        advance(mut c, mut b)?
-        let value = read_byte(mut b, addr, program(c) - 1)?
-        flags(mut c, value, 128)
-        advance(mut c, mut b)?
-    } else if (op & 0xfff8) == 0x4a80 {
-        let value = c.d[r]
-        flags(mut c, value, 0x80000000)
-        advance(mut c, mut b)?
-    } else if (op & 0xffb8) == 0x4a00 {
-        let sign: u64 = if (op & 64) == 0 { 128 } else { 32768 }
-        flags(mut c, c.d[r] & (sign * 2 - 1), sign)
-        advance(mut c, mut b)?
-    } else if (op & 0xfff8) == 0x4a18 {
-        let value = read_byte(mut b, c.a[r], program(c) - 1)?
-        let increment: u64 = if r == 7 { 2 } else { 1 }
-        c.a[r] = (c.a[r] + increment) & 0xffffffff
-        flags(mut c, value, 128)
-        advance(mut c, mut b)?
-    } else if (op & 0xfff8) == 0x4a50 {
-        let addr = c.a[r]
-        let fc = program(c) - 1
-        if (addr & 1) != 0 {
-            let resume = c.pc + 2
-            address_error(mut c, mut b, op, resume, addr, fc, false, 0)?
-            return
-        }
-        let value = read_word(mut b, addr, fc)?
-        flags(mut c, value, 32768)
-        advance(mut c, mut b)?
-    } else if (op & 0xf0f8) == 0x5048 || (op & 0xf0f8) == 0x5088 {
-        let amount = if dst == 0 { 8 } else { dst }
-        let delta = if (op & 256) == 0 { amount } else { 0x100000000 - amount }
-        c.a[r] = (c.a[r] + delta) & 0xffffffff
-        advance(mut c, mut b)?
-        b.cycles += 4
-    } else if (op & 0xf1f8) == 0xc040 || (op & 0xf1f8) == 0xd040 || (op & 0xf0f8) == 0x5040 {
-        register_word(mut c, op)
-        advance(mut c, mut b)?
-    } else if (op & 0xf1f8) == 0x91c8 {
-        c.a[dst] = (c.a[dst] + 0x100000000 - c.a[r]) & 0xffffffff
-        advance(mut c, mut b)?
-        b.cycles += 4
-    } else if (op & 0xf100) == 0x7000 {
-        let value = signed_byte(op)
-        c.d[dst] = value
-        flags(mut c, value, 0x80000000)
-        advance(mut c, mut b)?
-    } else if (op & 0xfff8) == 0x4840 || (op & 0xfff8) == 0x48c0 || (op & 0xfff8) == 0x4880 {
-        let x = c.d[r]
-        if (op & 0xfff8) == 0x4880 {
-            let word = signed_byte(x) & 65535
-            c.d[r] = (x & 0xffff0000) | word
-            flags(mut c, word, 32768)
-        } else {
-            let value = if (op & 0xfff8) == 0x4840 {
-                ((x & 65535) << 16) | (x >> 16)
-            } else { signed_word(x) }
-            c.d[r] = value
-            flags(mut c, value, 0x80000000)
-        }
-        advance(mut c, mut b)?
-    } else if (op & 0xfb80) == 0x4880 &&
-        (if (op & 1024) != 0 { control_mode(op) || (op & 56) == 24 }
-         else { (control_mode(op) && writable) || (op & 56) == 32 }) {
-        movem(mut c, mut b)?
-    } else if (op & 56) == 0 && (op & 192) != 192 &&
-        ((op >> 8) == 0 || (op >> 8) == 2 || (op >> 8) == 4 ||
-        (op >> 8) == 6 || (op >> 8) == 10 || (op >> 8) == 12) {
-        immediate_register(mut c, mut b, op)?
-    } else {
-        fail .Unsupported(op)
+        },
+        4 => {
+            if op == 0x4e75 || op == 0x4e73 || op == 0x4e77 {
+                return_from_stack(mut c, mut b, op)?
+            } else if (op & 0xff80) == 0x4e80 && control_mode(op) {
+                jump(mut c, mut b, op)?
+            } else if ((op & 0xf1c0) == 0x41c0 || (op & 0xffc0) == 0x4840) && control_mode(op) {
+                let mode = (op >> 3) & 7
+                let addr = effective(mut c, mut b, mode, r, 4)?
+                if mode == 6 || (op & 63) == 59 { b.cycles += 2 }
+                if (op & 0xffc0) == 0x4840 {
+                    let absolute = mode == 7 && r < 2
+                    if !absolute { advance(mut c, mut b)? }
+                    push_long(mut c, mut b, addr)?
+                    if absolute { advance(mut c, mut b)? }
+                } else {
+                    c.a[dst] = addr
+                    advance(mut c, mut b)?
+                }
+            } else if (op >> 8) == 0x4a && (op & 192) != 192 && writable {
+                let width: u64 = 1 << ((op >> 6) & 3)
+                let .Some(value) = source_operand(mut c, mut b, op, width)? else { return }
+                flags(mut c, value, 1 << (8 * width - 1))
+                advance(mut c, mut b)?
+            } else if writable && (((op & 192) != 192 && (op & 0xf900) == 0x4000) || (op & 0xffc0) == 0x4800) {
+                modify_operand(mut c, mut b, op)?
+            } else if (op & 0xfb80) == 0x4880 &&
+                (if (op & 1024) != 0 { control_mode(op) || (op & 56) == 24 }
+                 else { (control_mode(op) && writable) || (op & 56) == 32 }) {
+                movem(mut c, mut b)?
+            } else if (op & 0xfff8) == 0x4e50 {
+                let delta = signed_word(extension(mut c, mut b)?)
+                let old = c.a[r]
+                push_long(mut c, mut b, old)?
+                c.a[r] = c.a[7]
+                c.a[7] = (c.a[7] + delta) & 0xffffffff
+                advance(mut c, mut b)?
+            } else if (op & 0xfff8) == 0x4e58 {
+                let addr = c.a[r]
+                let fc = program(c) - 1
+                if (addr & 1) != 0 {
+                    let resume = c.pc + 4
+                    address_error(mut c, mut b, op, resume, addr, fc, false, 0)?
+                    return
+                }
+                let hi = read_word(mut b, addr, fc)?
+                let lo = read_word(mut b, addr + 2, fc)?
+                c.a[7] = (addr + 4) & 0xffffffff
+                c.a[r] = (hi << 16) | lo
+                advance(mut c, mut b)?
+            } else if (op & 0xfff8) == 0x4840 || (op & 0xfff8) == 0x48c0 || (op & 0xfff8) == 0x4880 {
+                let x = c.d[r]
+                if (op & 0xfff8) == 0x4880 {
+                    let word = signed_byte(x) & 65535
+                    c.d[r] = (x & 0xffff0000) | word
+                    flags(mut c, word, 32768)
+                } else {
+                    let value = if (op & 0xfff8) == 0x4840 {
+                        ((x & 65535) << 16) | (x >> 16)
+                    } else { signed_word(x) }
+                    c.d[r] = value
+                    flags(mut c, value, 0x80000000)
+                }
+                advance(mut c, mut b)?
+            } else if op == 0x4e71 {
+                advance(mut c, mut b)?
+            } else if (op & 0xfff0) == 0x4e60 || (op & 0xfdc0) == 0x44c0 || (op & 0xffc0) == 0x40c0 {
+                status_instruction(mut c, mut b, op)?
+            } else if (op & 0xf1c0) == 0x4180 && (op & 56) != 8 {
+                let .Some(bound) = source_operand(mut c, mut b, op, 2)? else { return }
+                let value = c.d[dst] & 65535
+                flags(mut c, value, 32768)
+                if value >= 32768 || bound >= 32768 || value > bound {
+                    let resume = c.pc + 2
+                    b.cycles += if value >= 32768 && ((bound + 65536 - value) & 32768) == 0 { 6 } else { 4 }
+                    exception(mut c, mut b, 6, resume)?
+                } else {
+                    b.cycles += 6
+                    advance(mut c, mut b)?
+                }
+            } else if (op & 0xffc0) == 0x4ac0 && writable {
+                let mode = (op >> 3) & 7
+                if mode == 0 {
+                    let value = c.d[r] & 255
+                    flags(mut c, value, 128)
+                    c.d[r] |= 128
+                } else {
+                    let amount = stride(1, r)
+                    if mode == 4 { b.cycles += 2 }
+                    let addr = effective(mut c, mut b, mode, r, amount)?
+                    if mode == 4 { c.a[r] = addr }
+                    if mode == 3 { c.a[r] = (addr + amount) & 0xffffffff }
+                    let fc = program(c) - 1
+                    let value = read_byte(mut b, addr, fc)?
+                    flags(mut c, value, 128)
+                    b.cycles += 2
+                    write_byte(mut b, addr, value | 128, fc)?
+                }
+                advance(mut c, mut b)?
+            } else if (op & 0xfff0) == 0x4e40 {
+                let resume = c.pc + 2
+                exception(mut c, mut b, 32 + (op & 15), resume)?
+            } else if op == 0x4e70 || op == 0x4e72 {
+                if program(c) == 2 {
+                    let pc = c.pc
+                    exception(mut c, mut b, 8, pc)?
+                } else if op == 0x4e72 {
+                    let status = c.next_word
+                    set_status(mut c, status)
+                    c.stopped = true
+                    b.cycles += 4
+                } else {
+                    b.via = Via {}
+                    b.scc = new_scc()
+                    scsi_reset_controller(mut b.scsi)
+                    b.iwm = Iwm {}
+                    b.swim = Swim {}
+                    b.adb = Adb {}
+                    via_schedule(mut b)
+                    b.cycles += 128
+                    advance(mut c, mut b)?
+                }
+            } else if op == 0x4e76 {
+                if (c.sr & 2) != 0 {
+                    let pc = c.pc + 2
+                    let _ = read_word(mut b, pc + 2, 6)?
+                    stack_status(mut c, mut b, pc)?
+                    enter_vector(mut c, mut b, 7)?
+                } else { advance(mut c, mut b)? }
+            } else if op == 0x4afc || (op & 0xfffe) == 0x4e7a {
+                // MOVEC belongs to later models. The Plus ROM probes it under vector 4.
+                let resume = c.pc
+                exception(mut c, mut b, 4, resume)?
+            } else { fail .Unsupported(op) }
+        },
+        5 => {
+            if (op & 0xf0f8) == 0x50c8 {
+                dbcc(mut c, mut b, op)?
+            } else if writable {
+                modify_operand(mut c, mut b, op)?
+            } else if (op & 0xf0f8) == 0x5048 || (op & 0xf0f8) == 0x5088 {
+                let amount = if dst == 0 { 8 } else { dst }
+                let delta = if (op & 256) == 0 { amount } else { 0x100000000 - amount }
+                c.a[r] = (c.a[r] + delta) & 0xffffffff
+                advance(mut c, mut b)?
+                b.cycles += 4
+            } else { fail .Unsupported(op) }
+        },
+        6 => { branch(mut c, mut b, op)? },
+        7 => {
+            if (op & 0x0100) == 0 {
+                let value = signed_byte(op)
+                c.d[dst] = value
+                flags(mut c, value, 0x80000000)
+                advance(mut c, mut b)?
+            } else { fail .Unsupported(op) }
+        },
+        8 => {
+            if (op & 256) == 0 && (op & 192) != 192 {
+                alu_source(mut c, mut b, op)?
+            } else if (op & 0xf1f0) == 0x8100 {
+                extended_arithmetic(mut c, mut b, op)?
+            } else if writable && (op & 192) != 192 && (op & 56) != 0 {
+                modify_operand(mut c, mut b, op)?
+            } else if (op & 0xf0c0) == 0x80c0 {
+                divide(mut c, mut b, op)?
+            } else { fail .Unsupported(op) }
+        },
+        9 => {
+            if (op & 256) == 0 || (op & 192) == 192 {
+                alu_source(mut c, mut b, op)?
+            } else if (op & 0xf130) == 0x9100 && (op & 192) != 192 {
+                extended_arithmetic(mut c, mut b, op)?
+            } else if writable && (op & 192) != 192 && (op & 56) != 0 {
+                modify_operand(mut c, mut b, op)?
+            } else { fail .Unsupported(op) }
+        },
+        10 => {
+            let resume = c.pc
+            exception(mut c, mut b, 10, resume)?
+        },
+        11 => {
+            if (op & 256) == 0 || (op & 192) == 192 {
+                alu_source(mut c, mut b, op)?
+            } else if writable && (op & 192) != 192 {
+                modify_operand(mut c, mut b, op)?
+            } else if (op & 0xf138) == 0xb108 && (op & 192) != 192 {
+                compare_memory(mut c, mut b, op)?
+            } else { fail .Unsupported(op) }
+        },
+        12 => {
+            if (op & 256) == 0 && (op & 192) != 192 {
+                alu_source(mut c, mut b, op)?
+            } else if (op & 0xf1f0) == 0xc100 {
+                extended_arithmetic(mut c, mut b, op)?
+            } else if (op & 0xf1f8) == 0xc140 || (op & 0xf1f8) == 0xc148 || (op & 0xf1f8) == 0xc188 {
+                let left = if (op & 248) == 72 { c.a[dst] } else { c.d[dst] }
+                let right = if (op & 8) == 0 { c.d[r] } else { c.a[r] }
+                if (op & 248) == 72 { c.a[dst] = right } else { c.d[dst] = right }
+                if (op & 8) == 0 { c.d[r] = left } else { c.a[r] = left }
+                advance(mut c, mut b)?
+                b.cycles += 2
+            } else if writable && (op & 192) != 192 && (op & 56) != 0 {
+                modify_operand(mut c, mut b, op)?
+            } else if (op & 0xf0c0) == 0xc0c0 {
+                multiply(mut c, mut b, op)?
+            } else { fail .Unsupported(op) }
+        },
+        13 => {
+            if (op & 256) == 0 || (op & 192) == 192 {
+                alu_source(mut c, mut b, op)?
+            } else if (op & 0xf130) == 0xd100 && (op & 192) != 192 {
+                extended_arithmetic(mut c, mut b, op)?
+            } else if writable && (op & 192) != 192 && (op & 56) != 0 {
+                modify_operand(mut c, mut b, op)?
+            } else { fail .Unsupported(op) }
+        },
+        14 => {
+            if (op & 192) != 192 {
+                shift_register(mut c, mut b, op)?
+            } else if (op & 0xf8c0) == 0xe0c0 && writable && (op & 56) != 0 {
+                modify_operand(mut c, mut b, op)?
+            } else { fail .Unsupported(op) }
+        },
+        _ => {
+            let resume = c.pc
+            exception(mut c, mut b, 11, resume)?
+        },
     }
 }

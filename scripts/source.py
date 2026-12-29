@@ -15,14 +15,14 @@ ALLOWED = set("""
 .gitattributes .gitignore .githooks/pre-commit .github/workflows/ci.yml
 AGENTS.md BACKLOG.md CHANGELOG.md LICENSE README.md ROADMAP.md THIRD-PARTY-NOTICES.md
 workspace.blood package.lock play.command scripts/build.sh scripts/source.py
-app/cursor.m app/main.blood app/package.blood app/vectors.blood app/window.blood
-tools/boot-test.sh tools/conformance.py tools/early-test.sh tools/extra.sha256 tools/fdhd-test.sh tools/model-test.sh tools/se-test.sh tools/se30-test.sh tools/ui-test.sh
+app/audio.m app/cursor.m app/main.blood app/package.blood app/vectors.blood app/window.blood
+tools/boot-test.sh tools/classic-test.sh tools/classic2-test.sh tools/conformance.py tools/early-test.sh tools/extra.sha256 tools/fdhd-test.sh tools/iici-test.sh tools/iicx-test.sh tools/model-test.sh tools/scsi-test.sh tools/se-test.sh tools/se30-test.sh tools/ui-test.sh
 """.split())
 ALLOWED.add(README_SCREENSHOT)
 ALLOWED.update(f"pkg/macplus/{name}.blood" for name in """
-    adb bus core_tests cpu device_tests devices diagnostic floppy input mfm model package rtc rtc_tests swim
+    adb bus core_tests cpu device_tests devices diagnostic floppy input mfm model package rtc rtc_tests scsi swim
 """.split())
-ALLOWED.update(f"pkg/mac30/{name}.blood" for name in "bus bus_tests cpu cpu_tests package sound".split())
+ALLOWED.update(f"pkg/mac30/{name}.blood" for name in "bus bus_tests cpu cpu_tests egret fpu nubus package rbv sound".split())
 
 
 def git(*args):
@@ -58,7 +58,7 @@ def checked_files():
 def archive(files):
     if ALLOWED != files.keys():
         raise SystemExit(f"Missing source: {sorted(ALLOWED - files.keys())}")
-    root = "bloodmac-0.1.1"
+    root = "bloodmac-0.1.2"
     path = Path("target") / f"{root}-source.tar.gz"
     path.parent.mkdir(exist_ok=True)
     with path.open("wb") as output:

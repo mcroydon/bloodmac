@@ -10,6 +10,7 @@ pub enum Model {
     Mac512K,
     SE,
     SeFdhd,
+    Classic,
 }
 
 pub fn Model.ram_size(model: Model) -> u64 {
@@ -18,8 +19,7 @@ pub fn Model.ram_size(model: Model) -> u64 {
         .Mac512Ke => 524288,
         .Mac128K => 131072,
         .Mac512K => 524288,
-        .SE => 4194304,
-        .SeFdhd => 4194304,
+        .SE | .SeFdhd | .Classic => 4194304,
     }
 }
 
@@ -28,11 +28,16 @@ pub fn Model.has_scsi(model: Model) -> bool {
 }
 
 pub fn Model.is_se(model: Model) -> bool {
-    model == .SE || model == .SeFdhd
+    model == .SE || model == .SeFdhd || model == .Classic
+}
+
+pub fn Model.has_superdrive(model: Model) -> bool {
+    model == .SeFdhd || model == .Classic
 }
 
 pub fn Model.rom_size(model: Model) -> u64 {
-    if model.is_se() { 262144 }
+    if model == .Classic { 524288 }
+    else if model.is_se() { 262144 }
     else if model == .Mac128K || model == .Mac512K { 65536 }
     else { 131072 }
 }
@@ -42,5 +47,5 @@ pub fn Model.disk_size(model: Model) -> u64 {
 }
 
 pub fn Model.accepts_disk(model: Model, size: u64) -> bool {
-    size == model.disk_size() || (model == .SeFdhd && size == 1474560)
+    size == model.disk_size() || (model.has_superdrive() && size == 1474560)
 }

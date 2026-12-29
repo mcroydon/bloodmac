@@ -1,0 +1,591 @@
+namespace mac30
+
+// Motorola 68882 FPU support for 68030 machines (SE/30, IIcx, IIci).
+// Pure IEEE-754 f64 arithmetic with 32-bit single, 64-bit double, and 80-bit extended formats.
+
+priv fn pow2(exp: i64) -> f64 {
+    let val: f64 = 1.0
+    if exp > 0 {
+        let e = exp
+        let base: f64 = 2.0
+        while e > 0 {
+            if (e & 1) != 0 { val = val * base }
+            base = base * base
+            e >>= 1
+        }
+    } else if exp < 0 {
+        let e = 0 - exp
+        let base: f64 = 0.5
+        while e > 0 {
+            if (e & 1) != 0 { val = val * base }
+            base = base * base
+            e >>= 1
+        }
+    }
+    val
+}
+
+pub fn f64_from_s32(bits: u64) -> f64 {
+    let neg = (bits & 0x80000000) != 0
+    let exp = ((bits >> 23) & 0xff).to_i64()
+    let frac = bits & 0x7fffff
+    if exp == 255 {
+        if frac != 0 { return std.f64.NAN }
+        return if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    if exp == 0 && frac == 0 { return if neg { -0.0 } else { 0.0 } }
+    let sig: f64 = if exp == 0 { frac.to_f64() * pow2(-149) }
+        else { (frac | 0x800000).to_f64() * pow2(exp - 150) }
+    if neg { 0.0 - sig } else { sig }
+}
+
+pub fn f64_to_s32(v: f64) -> u64 {
+    if std.f64.is_nan(v) { return 0x7fc00000 }
+    let neg: u64 = if v < 0.0 { 0x80000000 } else { 0 }
+    let a = if v < 0.0 { 0.0 - v } else { v }
+    if std.f64.is_infinite(a) { return neg | 0x7f800000 }
+    if a == 0.0 { return neg }
+    let exp: i64 = 0
+    let m = a
+    while m >= 2.0 && exp < 128 { m = m * 0.5; exp += 1 }
+    while m < 1.0 && exp > -150 { m = m * 2.0; exp -= 1 }
+    if exp > 127 { return neg | 0x7f800000 }
+    if exp < -126 {
+        let sub = (a * pow2(149) + 0.5).to_i64()
+        let f: u64 = if sub < 0 { 0 } else if sub > 0x7fffff { 0x7fffff } else { sub.to_u64() }
+        return neg | f
+    }
+    let frac = ((m - 1.0) * 8388608.0 + 0.5).to_i64()
+    if frac >= 8388608 {
+        if exp + 1 > 127 { return neg | 0x7f800000 }
+        return neg | (((exp + 128).to_u64()) << 23)
+    }
+    neg | (((exp + 127).to_u64()) << 23) | (frac.to_u64() & 0x7fffff)
+}
+
+pub fn f64_from_d64(hi: u64, lo: u64) -> f64 {
+    let neg = (hi & 0x80000000) != 0
+    let exp = ((hi >> 20) & 0x7ff).to_i64()
+    let frac_hi = hi & 0xfffff
+    if exp == 2047 {
+        if frac_hi != 0 || lo != 0 { return std.f64.NAN }
+        return if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    if exp == 0 && frac_hi == 0 && lo == 0 { return if neg { -0.0 } else { 0.0 } }
+    let mant: f64 = ((if exp == 0 { frac_hi } else { frac_hi | 0x100000 }).to_f64() * 4294967296.0) + lo.to_f64()
+    let shift: i64 = if exp == 0 { -1074 } else { exp - 1075 }
+    let sig = mant * pow2(shift)
+    if neg { 0.0 - sig } else { sig }
+}
+
+pub fn f64_to_d64_hi_lo(v: f64) -> (u64, u64) {
+    if std.f64.is_nan(v) { return (0x7ff80000, 0) }
+    let neg: u64 = if v < 0.0 { 0x80000000 } else { 0 }
+    let a = if v < 0.0 { 0.0 - v } else { v }
+    if std.f64.is_infinite(a) { return (neg | 0x7ff00000, 0) }
+    if a == 0.0 { return (neg, 0) }
+    let exp: i64 = 0
+    let m = a
+    while m >= 2.0 && exp < 1024 { m = m * 0.5; exp += 1 }
+    while m < 1.0 && exp > -1075 { m = m * 2.0; exp -= 1 }
+    if exp > 1023 { return (neg | 0x7ff00000, 0) }
+    if exp < -1022 {
+        let scaled = a * pow2(1074)
+        let hi_f = (scaled / 4294967296.0).to_i64()
+        let hi_u: u64 = if hi_f < 0 { 0 } else { hi_f.to_u64() & 0xfffff }
+        let lo_f = (scaled - hi_u.to_f64() * 4294967296.0 + 0.5).to_i64()
+        let lo_u: u64 = if lo_f < 0 { 0 } else { lo_f.to_u64() & 0xffffffff }
+        return (neg | hi_u, lo_u)
+    }
+    let f = (m - 1.0) * 1048576.0
+    let hi_i = f.to_i64()
+    let lo_i = ((f - hi_i.to_f64()) * 4294967296.0 + 0.5).to_i64()
+    let hi_u = hi_i.to_u64()
+    let lo_u = lo_i.to_u64()
+    if lo_u >= 4294967296 {
+        lo_u = 0
+        hi_u += 1
+        if hi_u >= 1048576 {
+            hi_u = 0
+            exp += 1
+            if exp > 1023 { return (neg | 0x7ff00000, 0) }
+        }
+    }
+    (neg | (((exp + 1023).to_u64()) << 20) | (hi_u & 0xfffff), lo_u & 0xffffffff)
+}
+
+pub fn f64_from_ext96(w0: u64, w1: u64, w2: u64) -> f64 {
+    let neg = (w0 & 0x80000000) != 0
+    let exp = ((w0 >> 16) & 0x7fff).to_i64()
+    if exp == 0x7fff {
+        if (w1 & 0x7fffffff) != 0 || w2 != 0 { return std.f64.NAN }
+        return if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    if exp == 0 && w1 == 0 && w2 == 0 { return if neg { -0.0 } else { 0.0 } }
+    let e = exp - 16383
+    if e > 1023 { return if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+    if e < -1075 { return if neg { -0.0 } else { 0.0 } }
+    let mant: f64 = w1.to_f64() * 4294967296.0 + w2.to_f64()
+    let sig = mant * pow2(e - 63)
+    if neg { 0.0 - sig } else { sig }
+}
+
+pub fn f64_to_ext96(v: f64) -> (u64, u64, u64) {
+    if std.f64.is_nan(v) { return (0x7fff0000, 0xffffffff, 0xffffffff) }
+    let neg: u64 = if v < 0.0 { 0x80000000 } else { 0 }
+    let a = if v < 0.0 { 0.0 - v } else { v }
+    if std.f64.is_infinite(a) { return (neg | 0x7fff0000, 0x80000000, 0) }
+    if a == 0.0 { return (neg, 0, 0) }
+    let exp: i64 = 0
+    let m = a
+    while m >= 2.0 && exp < 1024 { m = m * 0.5; exp += 1 }
+    while m < 1.0 && exp > -1075 { m = m * 2.0; exp -= 1 }
+    let hi_f = m * 2147483648.0
+    let hi_i = hi_f.to_i64()
+    let lo_i = ((hi_f - hi_i.to_f64()) * 4294967296.0 + 0.5).to_i64()
+    let hi_u = hi_i.to_u64()
+    let lo_u = lo_i.to_u64()
+    if lo_u >= 4294967296 {
+        lo_u = 0
+        hi_u += 1
+        if hi_u >= 4294967296 {
+            hi_u = 0x80000000
+            exp += 1
+        }
+    }
+    let e_u = (exp + 16383).to_u64()
+    (neg | ((e_u & 0x7fff) << 16), hi_u & 0xffffffff, lo_u & 0xffffffff)
+}
+
+priv fn fpu_sqrt(v: f64) -> f64 {
+    if std.f64.is_nan(v) || v < 0.0 { return std.f64.NAN }
+    if v == 0.0 || std.f64.is_infinite(v) { return v }
+    let x = v
+    if x > 1.0 { x = x * 0.5 }
+    for _ in 0..64 {
+        let next = 0.5 * (x + v / x)
+        if next == x { return x }
+        x = next
+    }
+    x
+}
+
+priv fn fpu_trunc(v: f64) -> f64 {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) || v >= 4503599627370496.0 || v <= -4503599627370496.0 {
+        return v
+    }
+    v.to_i64().to_f64()
+}
+
+priv fn fpu_round(v: f64, fpcr: u64) -> f64 {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) || v >= 4503599627370496.0 || v <= -4503599627370496.0 {
+        return v
+    }
+    let mode = (fpcr >> 4) & 3
+    let t = v.to_i64().to_f64()
+    match mode {
+        1 => t, // RZ
+        2 => if v < t { t - 1.0 } else { t }, // RM (-inf)
+        3 => if v > t { t + 1.0 } else { t }, // RP (+inf)
+        _ => {
+            let diff = v - t
+            if diff > 0.5 { t + 1.0 }
+            else if diff < -0.5 { t - 1.0 }
+            else if diff == 0.5 { if (v.to_i64() & 1) != 0 { t + 1.0 } else { t } }
+            else if diff == -0.5 { if (v.to_i64() & 1) != 0 { t - 1.0 } else { t } }
+            else { t }
+        },
+    }
+}
+
+priv fn fpu_set_cc(mut c: Cpu, v: f64) {
+    let cc: u64 = if std.f64.is_nan(v) { 0x01000000 }
+        else {
+            let n: u64 = if v < 0.0 { 0x08000000 } else { 0 }
+            let z: u64 = if v == 0.0 { 0x04000000 } else { 0 }
+            let inf: u64 = if std.f64.is_infinite(v) { 0x02000000 } else { 0 }
+            n | z | inf
+        }
+    c.fpsr = (c.fpsr & 0xf0ffffff) | cc
+}
+
+pub fn fpu_cond(fpsr: u64, pred: u64) -> bool {
+    let n = (fpsr & 0x08000000) != 0
+    let z = (fpsr & 0x04000000) != 0
+    let nan = (fpsr & 0x01000000) != 0
+    match pred & 15 {
+        0 => false,
+        1 => z,
+        2 => !(nan || z || n),
+        3 => z || !(nan || n),
+        4 => n && !(nan || z),
+        5 => z || (n && !nan),
+        6 => !(nan || z),
+        7 => !nan,
+        8 => nan,
+        9 => nan || z,
+        10 => nan || !(n || z),
+        11 => nan || z || !n,
+        12 => nan || (n && !z),
+        13 => nan || z || n,
+        14 => !z,
+        _ => true,
+    }
+}
+
+priv fn fpu_const(rom_offset: u64) -> f64 {
+    match rom_offset & 0x7f {
+        0x00 => std.f64.PI,
+        0x0b => 0.3010299956639812,
+        0x0c => std.f64.E,
+        0x0d => 1.4426950408889634,
+        0x0e => 0.4342944819032518,
+        0x0f => 0.0,
+        0x30 => 0.6931471805599453,
+        0x31 => 2.302585092994046,
+        0x32 => 1.0,
+        0x33 => 10.0,
+        0x34 => 100.0,
+        0x35 => 10000.0,
+        0x36 => 100000000.0,
+        0x37 => 10000000000000000.0,
+        0x38 => 1.0e32,
+        0x39 => 1.0e64,
+        0x3a => 1.0e128,
+        0x3b => 1.0e256,
+        _ => 0.0,
+    }
+}
+
+priv fn fpu_format_size(fmt: u64) -> u64 fails { Fault } {
+    match fmt {
+        0 | 1 => 4,
+        2 | 3 => 12,
+        4 => 2,
+        5 => 8,
+        6 => 1,
+        _ => fail .Unsupported(0xf200),
+    }
+}
+
+priv fn fpu_read_ea(mut c: Cpu, mut b: Bus, ea: u64, fmt: u64, op: u64) -> f64 fails { Fault } {
+    let size = fpu_format_size(fmt)?
+    if ea < 8 {
+        let raw = c.d[ea]
+        return match fmt {
+            0 => signed(raw, 4).to_f64(),
+            1 => f64_from_s32(raw),
+            4 => signed(raw & 65535, 2).to_f64(),
+            6 => signed(raw & 255, 1).to_f64(),
+            _ => fail .Unsupported(op),
+        }
+    }
+    if ea == 60 {
+        return match fmt {
+            0 => signed(fetch(mut c, mut b, 4)?, 4).to_f64(),
+            1 => f64_from_s32(fetch(mut c, mut b, 4)?),
+            2 => {
+                let w0 = fetch(mut c, mut b, 4)?
+                let w1 = fetch(mut c, mut b, 4)?
+                let w2 = fetch(mut c, mut b, 4)?
+                f64_from_ext96(w0, w1, w2)
+            },
+            4 => signed(fetch(mut c, mut b, 2)?, 2).to_f64(),
+            5 => {
+                let hi = fetch(mut c, mut b, 4)?
+                let lo = fetch(mut c, mut b, 4)?
+                f64_from_d64(hi, lo)
+            },
+            6 => signed(fetch(mut c, mut b, 2)? & 255, 1).to_f64(),
+            _ => fail .Unsupported(op),
+        }
+    }
+    let addr = operand_address(mut c, mut b, ea, size, op)?
+    match fmt {
+        0 => signed(load(c, mut b, addr, 4)?, 4).to_f64(),
+        1 => f64_from_s32(load(c, mut b, addr, 4)?),
+        2 => {
+            let w0 = load(c, mut b, addr, 4)?
+            let w1 = load(c, mut b, offset(addr, 4), 4)?
+            let w2 = load(c, mut b, offset(addr, 8), 4)?
+            f64_from_ext96(w0, w1, w2)
+        },
+        4 => signed(load(c, mut b, addr, 2)?, 2).to_f64(),
+        5 => {
+            let hi = load(c, mut b, addr, 4)?
+            let lo = load(c, mut b, offset(addr, 4), 4)?
+            f64_from_d64(hi, lo)
+        },
+        6 => signed(load(c, mut b, addr, 1)?, 1).to_f64(),
+        _ => fail .Unsupported(op),
+    }
+}
+
+priv fn fpu_write_ea(mut c: Cpu, mut b: Bus, ea: u64, fmt: u64, val: f64, op: u64) fails { Fault } {
+    let size = fpu_format_size(fmt)?
+    if ea < 8 {
+        match fmt {
+            0 => {
+                let r = fpu_round(val, c.fpcr).to_i64()
+                c.d[ea] = (r & 0xffffffff).to_u64()
+            },
+            1 => { c.d[ea] = f64_to_s32(val) },
+            4 => {
+                let r = fpu_round(val, c.fpcr).to_i64()
+                c.d[ea] = (c.d[ea] & 0xffff0000) | ((r & 65535).to_u64())
+            },
+            6 => {
+                let r = fpu_round(val, c.fpcr).to_i64()
+                c.d[ea] = (c.d[ea] & 0xffffff00) | ((r & 255).to_u64())
+            },
+            _ => fail .Unsupported(op),
+        }
+        return
+    }
+    let addr = operand_address(mut c, mut b, ea, size, op)?
+    match fmt {
+        0 => {
+            let r = fpu_round(val, c.fpcr).to_i64()
+            store(c, mut b, addr, 4, (r & 0xffffffff).to_u64())?
+        },
+        1 => { store(c, mut b, addr, 4, f64_to_s32(val))? },
+        2 => {
+            let (w0, w1, w2) = f64_to_ext96(val)
+            store(c, mut b, addr, 4, w0)?
+            store(c, mut b, offset(addr, 4), 4, w1)?
+            store(c, mut b, offset(addr, 8), 4, w2)?
+        },
+        4 => {
+            let r = fpu_round(val, c.fpcr).to_i64()
+            store(c, mut b, addr, 2, (r & 65535).to_u64())?
+        },
+        5 => {
+            let (hi, lo) = f64_to_d64_hi_lo(val)
+            store(c, mut b, addr, 4, hi)?
+            store(c, mut b, offset(addr, 4), 4, lo)?
+        },
+        6 => {
+            let r = fpu_round(val, c.fpcr).to_i64()
+            store(c, mut b, addr, 1, (r & 255).to_u64())?
+        },
+        _ => fail .Unsupported(op),
+    }
+}
+
+priv fn fpu_alu(mut c: Cpu, opmode: u64, dst: u64, src_val: f64, op: u64) fails { Fault } {
+    let cur = c.fp[dst]
+    match opmode {
+        0x00 => { c.fp[dst] = src_val; fpu_set_cc(mut c, src_val) }, // FMOVE
+        0x01 => { let r = fpu_round(src_val, c.fpcr); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FINT
+        0x03 => { let r = fpu_trunc(src_val); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FINTZ
+        0x04 => { let r = fpu_sqrt(src_val); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSQRT
+        0x18 => { let r = if src_val < 0.0 { 0.0 - src_val } else { src_val }; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FABS
+        0x1a => { let r = 0.0 - src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FNEG
+        0x20 => { let r = cur / src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FDIV
+        0x21 => {
+            let q = fpu_trunc(cur / src_val)
+            let r = cur - q * src_val
+            c.fp[dst] = r
+            fpu_set_cc(mut c, r)
+        }, // FMOD
+        0x22 => { let r = cur + src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FADD
+        0x23 => { let r = cur * src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FMUL
+        0x24 => { let r = cur / src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSGLDIV
+        0x25 => {
+            let q = fpu_round(cur / src_val, 0)
+            let r = cur - q * src_val
+            c.fp[dst] = r
+            fpu_set_cc(mut c, r)
+        }, // FREM
+        0x26 => {
+            let r = cur * pow2(fpu_trunc(src_val).to_i64())
+            c.fp[dst] = r
+            fpu_set_cc(mut c, r)
+        }, // FSCALE
+        0x27 => { let r = cur * src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSGLMUL
+        0x28 => { let r = cur - src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSUB
+        0x38 => { fpu_set_cc(mut c, cur - src_val) }, // FCMP
+        0x3a => { fpu_set_cc(mut c, src_val) }, // FTST
+        _ => fail .Unsupported(op),
+    }
+}
+
+pub fn fpu_step(mut c: Cpu, mut b: Bus, op: u64, pc: u64) fails { Fault } {
+    if !c.has_fpu {
+        c.pc = pc
+        exception(mut c, mut b, 11)?
+        return
+    }
+    let ea = op & 63
+    let kind = (op >> 6) & 7
+    match kind {
+        0 => {
+            let cmd = fetch(mut c, mut b, 2)?
+            c.fpu_used = true
+            let opclass = (cmd >> 13) & 7
+            let dst = (cmd >> 7) & 7
+            match opclass {
+                0 => {
+                    let src = (cmd >> 10) & 7
+                    fpu_alu(mut c, cmd & 0x7f, dst, c.fp[src], op)?
+                },
+                2 => {
+                    let fmt = (cmd >> 10) & 7
+                    if fmt == 7 {
+                        let val = fpu_const(cmd & 0x7f)
+                        c.fp[dst] = val
+                        fpu_set_cc(mut c, val)
+                    } else {
+                        let val = fpu_read_ea(mut c, mut b, ea, fmt, op)?
+                        fpu_alu(mut c, cmd & 0x7f, dst, val, op)?
+                    }
+                },
+                3 => {
+                    let fmt = (cmd >> 10) & 7
+                    fpu_write_ea(mut c, mut b, ea, fmt, c.fp[dst], op)?
+                },
+                4 | 5 => {
+                    let to_mem = opclass == 5
+                    let mask = (cmd >> 10) & 7
+                    let count = ((mask >> 2) & 1) + ((mask >> 1) & 1) + (mask & 1)
+                    if count == 1 && ea < 16 {
+                        let val: u64 = if !to_mem {
+                            if ea < 8 { c.d[ea] } else { c.a[ea - 8] }
+                        } else {
+                            if (mask & 4) != 0 { c.fpcr }
+                            else if (mask & 2) != 0 { c.fpsr }
+                            else { c.fpiar }
+                        }
+                        if to_mem {
+                            if ea < 8 { c.d[ea] = val } else { c.a[ea - 8] = val }
+                        } else {
+                            if (mask & 4) != 0 { c.fpcr = val }
+                            else if (mask & 2) != 0 { c.fpsr = val }
+                            else { c.fpiar = val }
+                        }
+                    } else if !to_mem && ea == 60 {
+                        if (mask & 4) != 0 { c.fpcr = fetch(mut c, mut b, 4)? }
+                        if (mask & 2) != 0 { c.fpsr = fetch(mut c, mut b, 4)? }
+                        if (mask & 1) != 0 { c.fpiar = fetch(mut c, mut b, 4)? }
+                    } else {
+                        let addr = operand_address(mut c, mut b, ea, count * 4, op)?
+                        let cursor = addr
+                        if (mask & 4) != 0 {
+                            if to_mem { store(c, mut b, cursor, 4, c.fpcr)? }
+                            else { c.fpcr = load(c, mut b, cursor, 4)? }
+                            cursor = offset(cursor, 4)
+                        }
+                        if (mask & 2) != 0 {
+                            if to_mem { store(c, mut b, cursor, 4, c.fpsr)? }
+                            else { c.fpsr = load(c, mut b, cursor, 4)? }
+                            cursor = offset(cursor, 4)
+                        }
+                        if (mask & 1) != 0 {
+                            if to_mem { store(c, mut b, cursor, 4, c.fpiar)? }
+                            else { c.fpiar = load(c, mut b, cursor, 4)? }
+                        }
+                    }
+                },
+                6 | 7 => {
+                    let to_mem = opclass == 7
+                    let mode_bits = (cmd >> 11) & 3
+                    let mask = if (mode_bits & 1) != 0 { c.d[(cmd >> 4) & 7] & 255 } else { cmd & 255 }
+                    let predec = (ea >> 3) == 4
+                    let postinc = (ea >> 3) == 3
+                    let reg = ea & 7
+                    if predec && to_mem {
+                        let sp = c.a[reg]
+                        for i in 0..8 {
+                            if (mask & (1 << i)) != 0 {
+                                let fp_idx = if (mode_bits & 2) == 0 { i } else { 7 - i }
+                                sp = offset(sp, -12)
+                                let (w0, w1, w2) = f64_to_ext96(c.fp[fp_idx])
+                                store(c, mut b, sp, 4, w0)?
+                                store(c, mut b, offset(sp, 4), 4, w1)?
+                                store(c, mut b, offset(sp, 8), 4, w2)?
+                            }
+                        }
+                        c.a[reg] = sp
+                    } else {
+                        let cursor = if postinc { c.a[reg] } else { address(mut c, mut b, ea, op)? }
+                        for i in 0..8 {
+                            if (mask & (1 << (7 - i))) != 0 {
+                                if to_mem {
+                                    let (w0, w1, w2) = f64_to_ext96(c.fp[i])
+                                    store(c, mut b, cursor, 4, w0)?
+                                    store(c, mut b, offset(cursor, 4), 4, w1)?
+                                    store(c, mut b, offset(cursor, 8), 4, w2)?
+                                } else {
+                                    let w0 = load(c, mut b, cursor, 4)?
+                                    let w1 = load(c, mut b, offset(cursor, 4), 4)?
+                                    let w2 = load(c, mut b, offset(cursor, 8), 4)?
+                                    c.fp[i] = f64_from_ext96(w0, w1, w2)
+                                }
+                                cursor = offset(cursor, 12)
+                            }
+                        }
+                        if postinc { c.a[reg] = cursor }
+                    }
+                },
+                _ => fail .Unsupported(op),
+            }
+        },
+        1 => {
+            let pred = fetch(mut c, mut b, 2)? & 63
+            c.fpu_used = true
+            let mode = ea >> 3
+            if mode == 1 {
+                let base = c.pc
+                let disp = signed(fetch(mut c, mut b, 2)?, 2)
+                if !fpu_cond(c.fpsr, pred) {
+                    let reg = ea & 7
+                    let next = (c.d[reg] + 65535) & 65535
+                    c.d[reg] = (c.d[reg] & 0xffff0000) | next
+                    if next != 65535 { c.pc = offset(base, disp) }
+                }
+            } else if ea == 58 || ea == 59 || ea == 60 {
+                if ea == 58 { let _ = fetch(mut c, mut b, 2)? }
+                else if ea == 59 { let _ = fetch(mut c, mut b, 4)? }
+                if fpu_cond(c.fpsr, pred) { exception(mut c, mut b, 7)? }
+            } else {
+                let byte: u64 = if fpu_cond(c.fpsr, pred) { 255 } else { 0 }
+                if ea < 8 { c.d[ea] = (c.d[ea] & 0xffffff00) | byte }
+                else {
+                    let addr = operand_address(mut c, mut b, ea, 1, op)?
+                    store(c, mut b, addr, 1, byte)?
+                }
+            }
+        },
+        2 | 3 => {
+            let size: u64 = if kind == 3 { 4 } else { 2 }
+            let base = c.pc
+            let disp = signed(fetch(mut c, mut b, size)?, size)
+            c.fpu_used = true
+            if fpu_cond(c.fpsr, op & 63) { c.pc = offset(base, disp) }
+        },
+        4 => {
+            if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
+            let size: u64 = if c.fpu_used { 60 } else { 4 }
+            let addr = operand_address(mut c, mut b, ea, size, op)?
+            store(c, mut b, addr, 4, if c.fpu_used { 0x1f380000 } else { 0 })?
+            if c.fpu_used {
+                for i in 1..15 {
+                    let data: u64 = if i == 1 { 0xffff } else if i == 14 { 0x7c00ffff } else { 0 }
+                    store(c, mut b, offset(addr, (i * 4).to_i64()), 4, data)?
+                }
+            }
+        },
+        5 => {
+            if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
+            let addr = operand_address(mut c, mut b, ea, 4, op)?
+            let header = load(c, mut b, addr, 4)?
+            if (header >> 24) == 0 { c.fpu_used = false }
+            else if (header >> 16) == 0x1f38 {
+                c.fpu_used = true
+                for i in 1..15 { let _ = load(c, mut b, offset(addr, (i * 4).to_i64()), 4)? }
+                if (ea >> 3) == 3 { c.a[ea & 7] = offset(addr, 60) }
+            } else { fail .Unsupported(op) }
+        },
+        _ => fail .Unsupported(op),
+    }
+}

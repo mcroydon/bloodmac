@@ -44,3 +44,171 @@ test "VIA1 Timer 2 interrupts through a 68030 frame and RTE returns to the guest
     step(mut c, mut b)?
     assert c.pc == 0x100 && c.sr == 0x2000 && c.a[7] == 0x2000
 }
+
+test "68030 traps user privilege violations and bounds RTE throwaway loops" {
+    let b = machine(Vec.filled(262144, 0), Vec.filled(8192, 0))?
+    b.overlay = false
+    write(mut b, 32, 4, 0x300)? // Vector 8: privilege violation
+    write(mut b, 0x100, 2, 0x40c0)? // MOVE SR,D0 (privileged on 68030)
+    let c = Cpu { pc: 0x100, sr: 0x0000, isp: 0x2000 }
+    c.a[7] = 0x1800
+    step(mut c, mut b)?
+    assert c.pc == 0x300 && (c.sr & 0x2000) != 0 && c.a[7] == 0x1ff8
+    assert read(b, 0x1ffa, 4)? == 0x100 && read(b, 0x1ffe, 2)? == 32
+    // Repeated format-1 throwaway frames must fail instead of looping forever.
+    write(mut b, 0x400, 2, 0x4e73)?
+    write(mut b, 0x2000, 2, 0x2000)?
+    write(mut b, 0x2006, 2, 0x1064)?
+    write(mut b, 0x2008, 2, 0x2000)?
+    write(mut b, 0x200e, 2, 0x1064)?
+    let bad = Cpu { pc: 0x400, sr: 0x2000 }
+    bad.a[7] = 0x2000
+    assert (try step(mut bad, mut b)).is_err()
+}
+
+test "68882 FPU arithmetic, formats, FBcc, and Line-F trap without FPU" {
+    let b = iici(Vec.filled(524288, 0))?
+    b.overlay = false
+    // FMOVE.L D0, FP0 (F200 4000); FADD.L #7, FP0 (F23C 4022 0000 0007); FMOVE.L FP0, D1 (F201 6000)
+    write(mut b, 0x100, 4, 0xf2004000)?
+    write(mut b, 0x104, 4, 0xf23c4022)?
+    write(mut b, 0x108, 4, 0x00000007)?
+    write(mut b, 0x10c, 4, 0xf2016000)?
+    let c = Cpu { pc: 0x100, sr: 0x2000 }
+    c.d[0] = 35
+    for _ in 0..3 { step(mut c, mut b)? }
+    assert c.d[1] == 42 && c.fpu_used
+    // IEEE single, double, and 80-bit extended round-trips.
+    assert f64_to_s32(f64_from_s32(0x40490fdb)) == 0x40490fdb
+    let (dh, dl) = f64_to_d64_hi_lo(f64_from_d64(0x400921fb, 0x54442d18))
+    assert dh == 0x400921fb && dl == 0x54442d18
+    let (e0, e1, e2) = f64_to_ext96(123.5)
+    assert f64_from_ext96(e0, e1, e2) == 123.5
+    // Without FPU, Line-F traps to vector 11.
+    write(mut b, 44, 4, 0x500)?
+    let nofpu = Cpu { pc: 0x100, sr: 0x2000, has_fpu: false }
+    nofpu.a[7] = 0x2000
+    step(mut nofpu, mut b)?
+    assert nofpu.pc == 0x500
+}
+
+test "68030 MOVEC MSP/SFC/DFC and PTEST/TT0 transparent translation" {
+    let b = iici(Vec.filled(524288, 0))?
+    b.overlay = false
+    // MOVEC D0, MSP (4E7B 0803); MOVEC MSP, D1 (4E7A 1803)
+    write(mut b, 0x100, 4, 0x4e7b0803)?
+    write(mut b, 0x104, 4, 0x4e7a1803)?
+    let c = Cpu { pc: 0x100, sr: 0x2000 }
+    c.d[0] = 0x00123450
+    step(mut c, mut b)?
+    step(mut c, mut b)?
+    assert c.msp == 0x00123450 && c.d[1] == 0x00123450
+    // TT0 transparent match bypasses page tables.
+    b.tc = 0x80f84500
+    b.crp = 0
+    b.tt0 = 0x50008107 // 0x50xxxxxx transparent, R/W, all FCs
+    assert physical(b, 0x50f26000, Translation { supervisor: true })? == 0x50f26000
+}
+
+test "68030 MOVE USP, MOVES, CAS, EORI CCR and PMOVE TC 1-word prefetch" {
+    let b = classic2(Vec.filled(524288, 0))?
+    b.overlay = false
+    // MOVE.L A0, USP (4E60); MOVE.L USP, A1 (4E69); EORI #$0F, CCR (0A3C 000F)
+    write(mut b, 0x100, 4, 0x4e604e69)?
+    write(mut b, 0x104, 4, 0x0a3c000f)?
+    // CAS.W D0, D1, (A2) (0CD2 0040): compare D0 with (A2); if equal write D1
+    write(mut b, 0x108, 4, 0x0cd20040)?
+    write(mut b, 0x400, 2, 0x1234)?
+    let c = Cpu { pc: 0x100, sr: 0x2000, has_fpu: false }
+    c.a[0] = 0x00003000
+    c.a[2] = 0x00000400
+    c.d[0] = 0x1234
+    c.d[1] = 0x5678
+    for _ in 0..3 { step(mut c, mut b)? }
+    assert c.usp == 0x3000 && c.a[1] == 0x3000 && (c.sr & 0x1f) == 0x0f
+    step(mut c, mut b)?
+    assert read(b, 0x400, 2)? == 0x5678 && (c.sr & 4) != 0
+    // CAS mismatch loads memory into Dc (D0) and clears Z.
+    c.pc = 0x108
+    c.d[0] = 0x9999
+    c.d[1] = 0xabcd
+    step(mut c, mut b)?
+    assert (c.d[0] & 0xffff) == 0x5678 && read(b, 0x400, 2)? == 0x5678 && (c.sr & 4) == 0
+    // MOVES.W (A2), D2 with SFC=7 (CPU space) traps to Bus Error when !has_fpu.
+    write(mut b, 8, 4, 0x600)?
+    write(mut b, 0x120, 4, 0x0e522000)? // MOVES.W (A2), D2
+    c.pc = 0x120
+    c.a[7] = 0x2000
+    c.sfc = 7
+    step(mut c, mut b)?
+    assert c.pc == 0x600
+}
+
+test "68030 CHK/CHK2/CMP2, CAS2, TRAPcc, TAS, PACK/UNPK, memory shifts and FPU ops" {
+    let b = iici(Vec.filled(524288, 0))?
+    b.overlay = false
+    write(mut b, 24, 4, 0x700)? // Vector 6: CHK/CHK2
+    write(mut b, 28, 4, 0x720)? // Vector 7: TRAPV/TRAPcc
+    write(mut b, 128, 4, 0x740)? // Vector 32: TRAP #0
+    // Bounds [10, 20] at 0x400 for CMP2.W / CHK2.W
+    write(mut b, 0x400, 2, 10)?
+    write(mut b, 0x402, 2, 20)?
+    // CMP2.W (A0), D0 (02D0 0000); CHK2.W (A0), D1 (02D0 1800)
+    write(mut b, 0x100, 4, 0x02d00000)?
+    write(mut b, 0x104, 4, 0x02d01800)?
+    let c = Cpu { pc: 0x100, sr: 0x2000 }
+    c.a[7] = 0x2000
+    c.a[0] = 0x400
+    c.d[0] = 10 // on lower bound -> Z=1, C=0
+    c.d[1] = 25 // out of bounds -> C=1, traps vector 6
+    step(mut c, mut b)?
+    assert (c.sr & 5) == 4
+    step(mut c, mut b)?
+    assert c.pc == 0x700 && (c.sr & 1) == 1
+    // CAS2.W D0:D1, D2:D3, (A0):(A1) -> 0CFC 8080 90C1
+    write(mut b, 0x410, 2, 0x1111)?
+    write(mut b, 0x412, 2, 0x2222)?
+    write(mut b, 0x120, 4, 0x0cfc8080)?
+    write(mut b, 0x124, 2, 0x90c1)?
+    c.pc = 0x120; c.a[0] = 0x410; c.a[1] = 0x412
+    c.d[0] = 0x1111; c.d[1] = 0x2222; c.d[2] = 0x3333; c.d[3] = 0x4444
+    step(mut c, mut b)?
+    assert read(b, 0x410, 2)? == 0x3333 && read(b, 0x412, 2)? == 0x4444
+    // PACK D0, D1, #$0000 (8340 0000); UNPK D1, D2, #$3030 (8581 3030)
+    write(mut b, 0x130, 4, 0x83400000)?
+    write(mut b, 0x134, 4, 0x85813030)?
+    c.pc = 0x130; c.d[0] = 0x3734; c.d[1] = 0; c.d[2] = 0
+    step(mut c, mut b)?; step(mut c, mut b)?
+    assert (c.d[1] & 0xff) == 0x74 && (c.d[2] & 0xffff) == 0x3734
+    // TAS (A0) (4AD0); LSL.W (A0) (E3D0); TRAP #0 (4E40); TRAPT.W #$1234 (50FA 1234)
+    write(mut b, 0x420, 2, 0x0041)?
+    write(mut b, 0x140, 4, 0x4ad0e3d0)?
+    write(mut b, 0x144, 2, 0x4e40)?
+    write(mut b, 0x150, 4, 0x50fa1234)?
+    c.pc = 0x140; c.a[0] = 0x420
+    step(mut c, mut b)?
+    assert read(b, 0x420, 1)? == 0x80
+    step(mut c, mut b)?
+    assert read(b, 0x420, 2)? == 0x0082 && (c.sr & 1) == 1
+    step(mut c, mut b)?
+    assert c.pc == 0x740
+    c.pc = 0x150
+    step(mut c, mut b)?
+    assert c.pc == 0x720
+    // CHK.L D0, D1 (4300) when D1 = -5 traps to vector 6.
+    write(mut b, 0x160, 2, 0x4300)?
+    c.pc = 0x160; c.d[0] = 100; c.d[1] = 0xfffffffb
+    step(mut c, mut b)?
+    assert c.pc == 0x700
+    // 68882 FMOVECR #0 (pi) -> FP0, FSQRT, FBNE, FSAVE/FRESTORE round-trip.
+    write(mut b, 0x170, 4, 0xf2005c00)? // FMOVECR #0, FP0 (pi)
+    write(mut b, 0x174, 4, 0xf2000004)? // FSQRT FP0, FP0
+    write(mut b, 0x178, 4, 0xf28e0006)? // FBNE +6 -> 0x180
+    write(mut b, 0x180, 2, 0xf310)?     // FSAVE (A0)
+    write(mut b, 0x182, 2, 0xf350)?     // FRESTORE (A0)
+    c.pc = 0x170; c.a[0] = 0x500
+    step(mut c, mut b)?; step(mut c, mut b)?; step(mut c, mut b)?
+    assert c.pc == 0x180 && c.fp[0] > 1.77 && c.fp[0] < 1.78
+    step(mut c, mut b)?; step(mut c, mut b)?
+    assert c.pc == 0x184
+}

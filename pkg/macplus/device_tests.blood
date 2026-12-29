@@ -326,3 +326,210 @@ test "screen page and audio page use independent VIA pins" {
     assert pbm.len() == 21899 && pbm[11] == 0x55
     assert wav.len() == 46 && wav[40] == 1 && wav[44] == 0x7e && wav[45] == 0
 }
+
+test "reset clears drive timing state and bounds floppy and key inputs" {
+    let b = machine(diagnostic().slice(0, 65536), .Mac128K)?
+    let raw: Vec<u8> = Vec.filled(409600, 0)
+    mount_disk(mut b.drive, raw)
+    strobe(mut b.drive, 4, 500000)
+    drive_pwm(mut b.drive, 22, 500352)
+    let _ = reset(mut b)?
+    assert !b.drive.motor && b.drive.start == 0 && b.drive.tach_at == 0
+    assert !sense(b.drive, 7, 16) && disk_byte(mut b.drive, 0, 16) == 0
+    assert gcr_at(b.drive, 1, 0) == 0
+    let held: u64 = 0
+    for _ in 0..300 {
+        key_change(mut b, mut held, 0, true)
+        key_change(mut b, mut held, 0, false)
+    }
+    assert b.keys.len() == 256
+}
+
+test "RESET opcode takes 132 cycles, resets peripherals, and traps in user mode" {
+    let b = machine(Vec.filled(262144, 0), .SE)?
+    b.overlay = false
+    put_word(mut b.ram, 0x100, 0x4e70) // RESET
+    put_word(mut b.ram, 0x102, 0x4e71) // NOP
+    put_word(mut b.ram, 34, 0x300)     // Vector 8: privilege violation
+    b.via.output_a = 0x55
+    b.scc.registers[12] = 0x77
+    b.adb.autopoll = 0x3c
+    let c = Cpu { pc: 0x100, sr: 0x2700, ir: 0x4e70, next_word: 0x4e71 }
+    c.a[7] = 0x2000
+    let before = b.cycles
+    step(mut c, mut b)?
+    assert b.cycles - before == 132
+    assert b.via.output_a == 0 && b.scc.registers[12] == 0 && b.adb.autopoll == 0
+    // User mode RESET traps to vector 8 (privilege violation).
+    let u = Cpu { pc: 0x100, sr: 0x0000, inactive_sp: 0x2000, ir: 0x4e70, next_word: 0x4e71 }
+    u.a[7] = 0x1800
+    step(mut u, mut b)?
+    assert u.pc == 0x300 && (u.sr & 0x2000) != 0
+}
+
+test "Sony drive stepping, track-0 sensor, SuperDrive HD/DD sensing and SWIM ISM switch" {
+    let b = machine(Vec.filled(262144, 0), .SeFdhd)?
+    let hd: Vec<u8> = Vec.filled(1474560, 0)
+    mount_disk(mut b.drive, hd)
+    assert b.drive.high_density && b.drive.superdrive
+    // Track 0 sensor (reg 5) is active low (false at track 0, true after stepping out).
+    assert !sense(b.drive, 5, 0)
+    strobe(mut b.drive, 0, 0) // direction = toward higher tracks (down = false)
+    strobe(mut b.drive, 2, 100) // step 0 -> 1
+    assert b.drive.track == 1 && sense(b.drive, 5, 10000)
+    assert sense(b.drive, 2, 10000) // stepping complete after 7834 cycles
+    assert !sense(b.drive, 2, 200)  // still stepping before 7834 cycles
+    strobe(mut b.drive, 8, 10000) // direction = toward track 0 (down = true)
+    strobe(mut b.drive, 2, 10000) // step 1 -> 0
+    assert b.drive.track == 0 && !sense(b.drive, 5, 20000)
+    // SWIM ISM switch sequence: 0x57, 0x17, 0x57, 0x57 sets mode bit 6 (ISM active).
+    assert (b.swim.mode & 64) == 0
+    swim_switch(mut b.swim, 0x57)
+    swim_switch(mut b.swim, 0x17)
+    swim_switch(mut b.swim, 0x57)
+    swim_switch(mut b.swim, 0x57)
+    assert (b.swim.mode & 64) != 0
+    // SuperDrive (reg 10) and HD media sensor (reg 15, active-low for HD).
+    assert sense(b.drive, 10, 20000) && !sense(b.drive, 15, 20000)
+}
+
+test "VIA Port A volume attenuates compact Mac audio from mute to full scale" {
+    let b = plus(diagnostic())?
+    b.via.direction_b = 128 // PB7=0 enables sound
+    b.via.direction_a = 7   // PA0..PA2 volume outputs
+    b.ram[1048576 - 0x300] = 226 // +98 above center (128)
+    b.ram[1048576 - 0x300 + 2] = 226
+    b.ram[1048576 - 0x300 + 4] = 226
+    b.via.output_a = 0 // mute
+    sample_audio(mut b)
+    b.via.output_a = 3 // 3/7 -> 128 + 98*3/7 = 170
+    sample_audio(mut b)
+    b.via.output_a = 7 // full -> 226
+    sample_audio(mut b)
+    assert b.audio.len() == 3 && b.audio[0] == 128 && b.audio[1] == 170 && b.audio[2] == 226
+}
+
+test "writable GCR and MFM floppy overlays round-trip sector writes without mutating base" {
+    // 800K GCR overlay: write sector via IWM GCR stream, export diff overlay, reload into fresh drive.
+    let base_gcr: Vec<u8> = Vec.filled(819200, 0)
+    let d1 = Drive { media: [] }
+    mount_writable_disk(mut d1, base_gcr, [])
+    assert sense(d1, 3, 0) // writable (not write-protected)
+    d1.motor = true
+    let src_drive = Drive { media: [] }
+    let patched_img: Vec<u8> = Vec.filled(819200, 0)
+    patched_img[0] = 0x4c; patched_img[1] = 0x4b; patched_img[511] = 0xef
+    mount_disk(mut src_drive, patched_img)
+    // Stream the encoded GCR data field of sector 0 (bytes 54..763 of slot 0) into disk_write_gcr.
+    for i in 54..763 { disk_write_gcr(mut d1, 0, src_drive.media[i].to_u64()) }
+    assert d1.dirty && d1.writes == 1 && d1.raw[0] == 0x4c && d1.raw[1] == 0x4b && d1.raw[511] == 0xef
+    let ov_gcr = export_overlay(d1, base_gcr)
+    assert ov_gcr.len() == 8 + 516 // header + 1 dirty sector
+    let d2 = Drive { media: [] }
+    mount_writable_disk(mut d2, base_gcr, ov_gcr)
+    assert d2.raw[0] == 0x4c && d2.raw[1] == 0x4b && d2.raw[511] == 0xef && base_gcr[0] == 0
+    // 1.44MB MFM overlay: write sector via SWIM ISM write mode, export and reload overlay.
+    let base_hd: Vec<u8> = Vec.filled(1474560, 0)
+    let h1 = Drive { media: [], superdrive: true }
+    mount_writable_disk(mut h1, base_hd, [])
+    h1.motor = true
+    let s = Swim { mode: 0xda } // ISM + drive 1 + motor + write mode
+    s.last_sector = 2
+    let _ = swim_access(mut s, mut h1, 0, 0xdfe200, true, 0xa1, 0) // mark A1
+    let _ = swim_access(mut s, mut h1, 0, 0xdfe000, true, 0xfb, 0) // data address mark FB
+    for i in 0..512 {
+        let v: u64 = if i == 0 { 0xde } else if i == 511 { 0xad } else { 0 }
+        let _ = swim_access(mut s, mut h1, 0, 0xdfe000, true, v, 0)
+    }
+    assert h1.dirty && h1.writes == 1 && h1.raw[512] == 0xde && h1.raw[1023] == 0xad
+    let ov_hd = export_overlay(h1, base_hd)
+    assert ov_hd.len() == 8 + 516
+    let h2 = Drive { media: [], superdrive: true }
+    mount_writable_disk(mut h2, base_hd, ov_hd)
+    assert h2.raw[512] == 0xde && h2.raw[1023] == 0xad
+}
+
+test "Z8530 SCC supports WR14 local loopback and independent Modem/Printer FIFOs" {
+    let b = plus(diagnostic())?
+    // Enable local loopback (WR14 bit 4 = 0x10) on Channel A (Modem, +2).
+    write_byte(mut b, 0xbffffb, 14, 5)?
+    write_byte(mut b, 0xbffffb, 0x10, 5)?
+    // Initially RR0 bit 0 (RX available) is 0, bit 2 (TX empty) is 1.
+    assert (read_byte(mut b, 0x9ffffa, 5)? & 5) == 4
+    // Transmit "Hi" to Channel A data port (+6 -> 0xbfffff).
+    write_byte(mut b, 0xbfffff, 72, 5)?
+    write_byte(mut b, 0xbfffff, 105, 5)?
+    assert (read_byte(mut b, 0x9ffffa, 5)? & 1) == 1
+    assert read_byte(mut b, 0x9ffffe, 5)? == 72
+    assert read_byte(mut b, 0x9ffffe, 5)? == 105
+    assert (read_byte(mut b, 0x9ffffa, 5)? & 1) == 0
+    // Host-side RX injection on Channel B (Printer, +0/+4) stays independent of Channel A.
+    scc_push_rx(mut b.scc, false, 0x5a)
+    assert (read_byte(mut b, 0x9ffff8, 5)? & 1) == 1
+    assert read_byte(mut b, 0x9ffffc, 5)? == 0x5a
+    let sent_a = scc_take_tx(mut b.scc, true)
+    assert sent_a.len() == 2 && sent_a[0] == 72 && sent_a[1] == 105
+}
+
+priv fn scsi_select_and_cmd(mut b: Bus, cdb: [u8]) fails { Fault } {
+    // Put initiator (bit 7) | target 0 (bit 0) on ODR, assert DB + SEL, then release SEL.
+    write_byte(mut b, 0x580001, 0x81, 5)?
+    write_byte(mut b, 0x580011, 0x05, 5)? // DB | SEL
+    assert (read_byte(mut b, 0x580040, 5)? & 0x40) != 0 // target BSY
+    write_byte(mut b, 0x580011, 0x01, 5)? // release SEL, keep DB
+    assert (read_byte(mut b, 0x580040, 5)? & 0x3c) == 0x28 // REQ + COMMAND (C/D=1)
+    for i in 0..cdb.len() {
+        write_byte(mut b, 0x580001, cdb[i].to_u64(), 5)?
+        write_byte(mut b, 0x580011, 0x11, 5)? // DB | ACK
+        write_byte(mut b, 0x580011, 0x01, 5)? // release ACK
+    }
+    write_byte(mut b, 0x580011, 0x00, 5)? // release DB
+}
+
+priv fn scsi_finish_status(mut b: Bus) -> u64 fails { Fault } {
+    assert (read_byte(mut b, 0x580040, 5)? & 0x3c) == 0x2c // REQ + STATUS (C/D=1, I/O=1)
+    let st = read_byte(mut b, 0x580000, 5)?
+    write_byte(mut b, 0x580011, 0x10, 5)?
+    write_byte(mut b, 0x580011, 0x00, 5)?
+    assert (read_byte(mut b, 0x580040, 5)? & 0x3c) == 0x3c // REQ + MESSAGE IN
+    let msg = read_byte(mut b, 0x580000, 5)?
+    assert msg == 0
+    write_byte(mut b, 0x580011, 0x10, 5)?
+    write_byte(mut b, 0x580011, 0x00, 5)?
+    assert (read_byte(mut b, 0x580040, 5)? & 0x40) == 0 // BUS FREE
+    st
+}
+
+test "NCR 5380 SCSI disk target handles INQUIRY, READ CAPACITY, WRITE(6) and READ(6) via Pseudo-DMA" {
+    let b = plus(diagnostic())?
+    let img: Vec<u8> = Vec.filled(16 * 512, 0)
+    img[0] = 0x45; img[1] = 0x52 // 'ER' DDM signature
+    mount_scsi_disk(mut b.scsi, img)
+    // TEST UNIT READY
+    scsi_select_and_cmd(mut b, [0x00, 0, 0, 0, 0, 0])?
+    assert scsi_finish_status(mut b)? == 0
+    // INQUIRY (36 bytes)
+    scsi_select_and_cmd(mut b, [0x12, 0, 0, 0, 36, 0])?
+    let inq: Vec<u8> = []
+    for _ in 0..36 { inq.push(read_byte(mut b, 0x580200, 5)?.to_u8()) }
+    assert scsi_finish_status(mut b)? == 0
+    assert inq[0] == 0 && inq[8] == 65 && inq[9] == 80 && inq[16] == 66 // "AP..." "B..."
+    // READ CAPACITY(10) -> last LBA = 15, block size = 512
+    scsi_select_and_cmd(mut b, [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0])?
+    let cap: Vec<u8> = []
+    for _ in 0..8 { cap.push(read_byte(mut b, 0x580200, 5)?.to_u8()) }
+    assert scsi_finish_status(mut b)? == 0
+    assert cap[3] == 15 && cap[6] == 2 && cap[7] == 0
+    // WRITE(6) block 2 via Pseudo-DMA ($580201), then READ(6) block 2 via Pseudo-DMA ($580200).
+    scsi_select_and_cmd(mut b, [0x0a, 0, 0, 2, 1, 0])?
+    for i in 0..512 { write_byte(mut b, 0x580201, (i ^ 0x5a) & 255, 5)? }
+    assert scsi_finish_status(mut b)? == 0
+    assert b.scsi.dirty && b.scsi.writes == 1
+    scsi_select_and_cmd(mut b, [0x08, 0, 0, 2, 1, 0])?
+    for i in 0..512 { assert read_byte(mut b, 0x580200, 5)? == ((i ^ 0x5a) & 255) }
+    assert scsi_finish_status(mut b)? == 0
+    assert b.scsi.reads == 1
+    // Controller reset preserves mounted SCSI disk image.
+    scsi_reset_controller(mut b.scsi)
+    assert b.scsi.disk.len() == 16 * 512 && b.scsi.disk[0] == 0x45
+}
