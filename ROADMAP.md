@@ -60,3 +60,29 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
 - [x] Add NCR 5380 SCSI-1 hard disk target (`pkg/macplus/scsi.blood`, `--scsi`)
   with Pseudo-DMA and verify Macintosh Plus and SE/30 Finder boot directly from
   SCSI with no floppy inserted (`tools/scsi-test.sh`).
+
+## 0.1.3 — System 7 (next)
+
+- [ ] Configurable RAM sizes (`--ram 1m|2m|4m|8m|16m`) so Plus, Classic, SE/30,
+  IIcx, IIci, and Classic II meet System 7 memory and 32-bit addressing setups.
+- [ ] Boot System 7.0.1 / 7.1 Disk Tools floppy to Finder on **Macintosh Classic II**
+  (completing full Finder + Egret input verification), **SE/30**, **IIcx**, and
+  **IIci** (including 1/2/4/8bpp color depth switching in the Monitors Control Panel).
+- [ ] Add writable SCSI overlays (`--scsi-overlay`), Disk Copy 4.2 (`.image`)
+  unwrapping, and runtime floppy swapping so System 7 can be installed onto and
+  booted persistently from a SCSI hard disk.
+- [ ] Validate System 7 32-bit addressing and 68030 Virtual Memory (Format A/B
+  bus-error page-fault frames, `PMOVE`, `PTEST`, `PFLUSH`, `PLOAD`) on IIci and
+  Classic II.
+- [ ] Verify System 7 Sound Manager alert/chime playback, persistent PRAM across
+  restarts, and add pinned System 7 headless & native UI regressions.
+
+## Future milestones
+
+- [ ] Multi-ID SCSI bus (IDs 0–6) and SCSI CD-ROM target (System 7.5.x CD boot).
+- [ ] Live host PTY / TCP serial transport on Z8530 SCC and NuBus Ethernet
+  (MacTCP / AppleTalk).
+- [ ] Additional 68k machines (Macintosh LC / LC II, Macintosh IIx, and 68040
+  Quadra family for System 7.5–8.1).
+- [ ] External 68030 instruction/MMU/FPU conformance vectors and hardware-trace
+  timing calibration.
