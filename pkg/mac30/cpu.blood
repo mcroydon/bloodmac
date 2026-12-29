@@ -1,7 +1,7 @@
 namespace mac30
 
-/// SE/30 reset interpreter. Unsupported instructions stop execution; this
-/// does not yet model cache timing, exceptions, or the PMMU.
+/// SE/30 interpreter. Unsupported instructions stop execution. The MMU
+/// implements the ROM's short tables; caches and full FPU remain unmodeled.
 pub struct Cpu {
     d: [u64; 8] = [0; 8],
     a: [u64; 8] = [0; 8],
@@ -9,6 +9,10 @@ pub struct Cpu {
     sr: u64 = 0x2700,
     cacr: u64 = 0,
     vbr: u64 = 0,
+    usp: u64 = 0,
+    isp: u64 = 0,
+    msp: u64 = 0,
+    fpu_used: bool = false,
 }
 
 pub fn reset(b: Bus) -> Cpu fails { Fault } {
@@ -19,10 +23,30 @@ pub fn reset(b: Bus) -> Cpu fails { Fault } {
 
 priv fn fetch(mut c: Cpu, mut b: Bus, size: u64) -> u64 fails { Fault } {
     if (c.pc & 1) != 0 { fail .Alignment(c.pc) }
-    let value = read(b, c.pc, size)?
+    let value = instruction_word(c, b, c.pc, size)?
     b.cycles += 3
     c.pc = (c.pc + size) & 0xffffffff
     value
+}
+
+pub fn instruction_word(c: Cpu, b: Bus, pc: u64, size: u64) -> u64 fails { Fault } {
+    read(b, physical(b, pc, Translation { supervisor: (c.sr & 0x2000) != 0 })?, size)?
+}
+
+priv fn load(c: Cpu, mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
+    let translated = physical(b, addr, Translation { supervisor: (c.sr & 0x2000) != 0 })?
+    try { read_data(mut b, translated, size)? } catch {
+        Fault.EmptySlot(_) => fail .AccessError { address: addr, size, reading: true, data: 0 },
+        _ => ?,
+    }
+}
+
+priv fn store(c: Cpu, mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
+    let translated = physical(b, addr, Translation { supervisor: (c.sr & 0x2000) != 0, writing: true })?
+    try { write(mut b, translated, size, value)? } catch {
+        Fault.EmptySlot(_) => fail .AccessError { address: addr, size, reading: false, data: value },
+        _ => ?,
+    }
 }
 
 priv fn mask_for(size: u64) -> u64 { (1 << (size * 8)) - 1 }
@@ -94,14 +118,35 @@ priv fn address(mut c: Cpu, mut b: Bus, ea: u64, op: u64) -> u64 fails { Fault }
     if mode == 6 || ea == 59 {
         let base = if mode == 6 { c.a[reg] } else { c.pc }
         let extension = fetch(mut c, mut b, 2)?
-        if (extension & 256) != 0 { fail .Unsupported(op) } // Full extension word.
         let index = (extension >> 12) & 7
         let value = if (extension & 0x8000) != 0 { c.a[index] } else { c.d[index] }
         let width: u64 = if (extension & 0x800) != 0 { 4 } else { 2 }
         let scale: u64 = 1 << ((extension >> 9) & 3)
-        return offset(base, signed(value & mask_for(width), width) * scale.to_i64() + signed(extension & 255, 1))
+        let scaled = signed(value & mask_for(width), width) * scale.to_i64()
+        if (extension & 256) == 0 {
+            return offset(base, scaled + signed(extension & 255, 1))
+        }
+        let indirect = extension & 7
+        if (extension & 8) != 0 || indirect == 4 { fail .Unsupported(op) }
+        let displacement = indexed_displacement(mut c, mut b, (extension >> 4) & 3, op)?
+        let anchor = offset(if (extension & 128) != 0 { 0 } else { base }, displacement)
+        let index_offset = if (extension & 64) != 0 { 0 } else { scaled }
+        if indirect == 0 { return offset(anchor, index_offset) }
+        let outer = indexed_displacement(mut c, mut b, indirect & 3, op)?
+        let postindexed = indirect >= 5
+        let pointer = load(c, mut b, if postindexed { anchor } else { offset(anchor, index_offset) }, 4)?
+        return offset(pointer, outer + (if postindexed { index_offset } else { 0 }))
     }
     fail .Unsupported(op)
+}
+
+priv fn indexed_displacement(mut c: Cpu, mut b: Bus, kind: u64, op: u64) -> i64 fails { Fault } {
+    match kind {
+        1 => 0,
+        2 => signed(fetch(mut c, mut b, 2)?, 2),
+        3 => signed(fetch(mut c, mut b, 4)?, 4),
+        _ => fail .Unsupported(op),
+    }
 }
 
 priv fn source(mut c: Cpu, mut b: Bus, ea: u64, size: u64, op: u64) -> u64 fails { Fault } {
@@ -113,7 +158,7 @@ priv fn source(mut c: Cpu, mut b: Bus, ea: u64, size: u64, op: u64) -> u64 fails
         return data & mask_for(size)
     }
     let target = operand_address(mut c, mut b, ea, size, op)?
-    read_data(mut b, target, size)?
+    load(c, mut b, target, size)?
 }
 
 priv fn operand_address(mut c: Cpu, mut b: Bus, ea: u64, size: u64, op: u64) -> u64 fails { Fault } {
@@ -134,19 +179,83 @@ priv fn operand_address(mut c: Cpu, mut b: Bus, ea: u64, size: u64, op: u64) -> 
 
 priv fn push(mut c: Cpu, mut b: Bus, value: u64) fails { Fault } {
     let sp = offset(c.a[7], -4)
-    write(mut b, sp, 4, value)?
+    store(c, mut b, sp, 4, value)?
     c.a[7] = sp
+}
+
+priv fn set_sr(mut c: Cpu, value: u64) {
+    let old = c.sr & 0x3000
+    let next = value & 0xb71f
+    let bank = next & 0x3000
+    if old != bank {
+        match old {
+            0x2000 => { c.isp = c.a[7] },
+            0x3000 => { c.msp = c.a[7] },
+            _ => { c.usp = c.a[7] },
+        }
+        c.a[7] = match bank { 0x2000 => c.isp, 0x3000 => c.msp, _ => c.usp }
+    }
+    c.sr = next
+}
+
+priv fn frame(mut c: Cpu, mut b: Bus, sr: u64, vector_word: u64) fails { Fault } {
+    let sp = offset(c.a[7], -8)
+    store(c, mut b, offset(sp, 6), 2, vector_word)?
+    store(c, mut b, offset(sp, 2), 4, c.pc)?
+    store(c, mut b, sp, 2, sr)?
+    c.a[7] = sp
+}
+
+priv fn interrupt(mut c: Cpu, mut b: Bus, level: u64) fails { Fault } {
+    let saved = c.sr
+    let vector = (24 + level) * 4
+    let new_sr = 0x2000 | (level << 8) | (saved & 31)
+    if (saved & 0x3000) == 0x3000 {
+        frame(mut c, mut b, saved, vector)?
+        set_sr(mut c, new_sr)
+        frame(mut c, mut b, saved, 0x1000 | vector)?
+    } else {
+        set_sr(mut c, new_sr)
+        frame(mut c, mut b, saved, vector)?
+    }
+    c.pc = load(c, mut b, offset(c.vbr, vector.to_i64()), 4)?
+}
+
+priv fn exception(mut c: Cpu, mut b: Bus, vector: u64) fails { Fault } {
+    let saved = c.sr
+    set_sr(mut c, (saved & 0x371f) | 0x2000)
+    frame(mut c, mut b, saved, vector * 4)?
+    c.pc = load(c, mut b, offset(c.vbr, (vector * 4).to_i64()), 4)?
+}
+
+priv fn pmove(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
+    let ext = fetch(mut c, mut b, 2)?
+    if (ext & 0xe1ff) != 0x4000 || (c.sr & 0x2000) == 0 { fail .Unsupported(op) }
+    let reg = (ext >> 10) & 7
+    if reg != 0 && reg != 2 && reg != 3 { fail .Unsupported(op) }
+    let wide = reg != 0
+    let ea = op & 63
+    let regaddr = operand_address(mut c, mut b, ea, if wide { 8 } else { 4 }, op)?
+    if (ext & 0x200) != 0 {
+        let value = match reg { 0 => b.tc, 2 => b.srp, _ => b.crp }
+        if wide { store(c, mut b, regaddr, 4, value >> 32)? }
+        store(c, mut b, offset(regaddr, if wide { 4 } else { 0 }), 4, value & 0xffffffff)?
+    } else {
+        let hi = load(c, mut b, regaddr, 4)?
+        let value = if wide { (hi << 32) | load(c, mut b, offset(regaddr, 4), 4)? } else { hi }
+        match reg { 0 => { b.tc = value }, 2 => { b.srp = value }, _ => { b.crp = value } }
+    }
 }
 
 priv fn movem(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
     let registers = fetch(mut c, mut b, 2)?
     let size: u64 = if (op & 64) == 0 { 2 } else { 4 }
-    let load = (op & 0x400) != 0
+    let loading = (op & 0x400) != 0
     let ea = op & 63
     let mode = ea >> 3
     let base = ea & 7
-    if mode < 2 || (mode == 3 && !load) || (mode == 4 && load) ||
-        (!load && ea >= 58) {
+    if mode < 2 || (mode == 3 && !loading) || (mode == 4 && loading) ||
+        (!loading && ea >= 58) {
         fail .Unsupported(op)
     }
     let target = if mode == 3 || mode == 4 { c.a[base] } else { address(mut c, mut b, ea, op)? }
@@ -154,41 +263,139 @@ priv fn movem(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
         if (registers & (1 << bit)) == 0 { continue }
         let reg = if mode == 4 { 15 - bit } else { bit }
         if mode == 4 { target = offset(target, 0 - size.to_i64()) }
-        if load {
-            let value = read_data(mut b, target, size)?
+        if loading {
+            let value = load(c, mut b, target, size)?
             let extended = offset(0, signed(value, size))
             if reg < 8 { c.d[reg] = extended } else { c.a[reg - 8] = extended }
         } else {
             let value = if reg < 8 { c.d[reg] }
                 else if mode == 4 && reg == base + 8 { offset(c.a[base], 0 - size.to_i64()) }
                 else { c.a[reg - 8] }
-            write(mut b, target, size, value)?
+            store(c, mut b, target, size, value)?
         }
         if mode != 4 { target = offset(target, size.to_i64()) }
     }
     if mode == 3 || mode == 4 { c.a[base] = target }
 }
 
+priv fn bitfield(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
+    let extension = fetch(mut c, mut b, 2)?
+    let ea = op & 63
+    let reg = (extension >> 12) & 7
+    let start = if (extension & 0x800) != 0 {
+        signed(c.d[(extension >> 6) & 7], 4)
+    } else { ((extension >> 6) & 31).to_i64() }
+    let raw_width = if (extension & 32) != 0 { c.d[extension & 7] } else { extension }
+    let width = ((raw_width + 31) & 31) + 1
+    let mask = (1 << width) - 1
+    let shift = (start & 31).to_u64()
+    let within = (start & 7).to_u64()
+    let count = (within + width + 7) / 8
+    let addr = if ea < 8 { 0 }
+        else { offset(address(mut c, mut b, ea, op)?, (start - within.to_i64()) / 8) }
+    let bits: u64 = 0
+    let tail: u64 = 0
+    if ea < 8 {
+        bits = ((c.d[ea] << shift) | (c.d[ea] >> (32 - shift))) & 0xffffffff
+        tail = 32 - width
+    } else {
+        for i in 0..count { bits = (bits << 8) | load(c, mut b, offset(addr, i.to_i64()), 1)? }
+        tail = 8 * count - within - width
+    }
+    let field = (bits >> tail) & mask
+    let kind = (op >> 8) & 7
+    let flags_from = if kind == 7 { c.d[reg] & mask } else { field }
+    c.sr &= 0xfff0
+    if flags_from == 0 { c.sr |= 4 }
+    if (flags_from >> (width - 1)) != 0 { c.sr |= 8 }
+    let replacement = match kind {
+        0 => { return },
+        1 => { c.d[reg] = field; return },
+        2 => field ^ mask,
+        3 => {
+            let sign: u64 = 1 << (width - 1)
+            c.d[reg] = offset(0, (field ^ sign).to_i64() - sign.to_i64())
+            return
+        },
+        4 => 0,
+        5 => {
+            let first: u64 = 0
+            while first < width && (field & (1 << (width - 1 - first))) == 0 { first += 1 }
+            c.d[reg] = offset(0, start + first.to_i64())
+            return
+        },
+        6 => mask,
+        _ => flags_from,
+    }
+    let result = (bits & (std.u64.MAX ^ (mask << tail))) | (replacement << tail)
+    if ea < 8 { c.d[ea] = ((result >> shift) | (result << (32 - shift))) & 0xffffffff }
+    else {
+        for i in 0..count {
+            store(c, mut b, offset(addr, i.to_i64()), 1, (result >> (8 * (count - 1 - i))) & 255)?
+        }
+    }
+}
+
+priv fn access_error(mut c: Cpu, mut b: Bus, pc: u64, address: u64, size: u64, reading: bool, data: u64) fails { Fault } {
+    let saved = c.sr
+    set_sr(mut c, (saved & 0x371f) | 0x2000)
+    // A data cycle fault during an instruction uses the 68030 format-B
+    // frame. Slot discovery abandons the faulting cycle in its handler.
+    c.a[7] = offset(c.a[7], -92)
+    let sp = c.a[7]
+    for i in 0..23 { store(c, mut b, offset(sp, (4 * i).to_i64()), 4, 0)? }
+    let fc: u64 = if (saved & 0x2000) != 0 { 5 } else { 1 }
+    let transfer: u64 = if size == 1 { 32 } else if size == 2 { 16 } else { 0 }
+    let status = 256 | (if reading { 64 } else { 0 }) | transfer | fc
+    store(c, mut b, sp, 2, saved)?
+    store(c, mut b, offset(sp, 2), 4, pc)?
+    store(c, mut b, offset(sp, 6), 2, 0xb008)?
+    store(c, mut b, offset(sp, 10), 2, status)?
+    store(c, mut b, offset(sp, 16), 4, address)?
+    store(c, mut b, offset(sp, 24), 4, data)?
+    c.pc = load(c, mut b, offset(c.vbr, 8), 4)?
+}
+
 pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
+    let pc = c.pc
+    try { execute(mut c, mut b)? } catch {
+        Fault.AccessError { address, size, reading, data } => {
+            access_error(mut c, mut b, pc, address, size, reading, data)?
+        },
+        _ => ?,
+    }
+}
+
+priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
+    if ((c.sr >> 8) & 7) < 2 {
+        let level = interrupt_level(mut b)
+        if level > ((c.sr >> 8) & 7) { interrupt(mut c, mut b, level)?; return }
+    }
+    let pc = c.pc
     let op = fetch(mut c, mut b, 2)?
     let ea = op & 63
-    if (op & 0xffc0) == 0x40c0 && (c.sr & 0x2000) != 0 {
-        if ea < 8 { c.d[ea] = (c.d[ea] & 0xffff0000) | c.sr }
+    if ((op & 0xffc0) == 0x40c0 && (c.sr & 0x2000) != 0) || (op & 0xffc0) == 0x42c0 {
+        let value = if (op & 512) != 0 { c.sr & 31 } else { c.sr }
+        if ea < 8 { c.d[ea] = (c.d[ea] & 0xffff0000) | value }
         else {
             let target = operand_address(mut c, mut b, ea, 2, op)?
-            write(mut b, target, 2, c.sr)?
+            store(c, mut b, target, 2, value)?
         }
+    } else if (op & 0xffc0) == 0x44c0 {
+        let value = source(mut c, mut b, ea, 2, op)?
+        c.sr = (c.sr & 0xffe0) | (value & 31)
     } else if (op & 0xffc0) == 0x46c0 && (c.sr & 0x2000) != 0 {
-        c.sr = source(mut c, mut b, ea, 2, op)? & 0xb71f
+        set_sr(mut c, source(mut c, mut b, ea, 2, op)?)
     } else if op == 0x4e70 && (c.sr & 0x2000) != 0 {
         // RESET pulses the peripherals without reapplying the boot overlay.
         b.via1_a = 0
         b.via1_ddra = 0
-        b.via1_b = 0
-        b.via1_ddrb = 0
+        b.adb_via = macplus.Via {}
+        b.adb = macplus.Adb {}
         b.via1_ier = 0
         b.via1_acr = 0
         b.via1_pcr = 0
+        b.via1_timers = ViaTimers {}
         b.via2_a = 0
         b.via2_ddra = 0
         b.via2_b = 0
@@ -196,6 +403,8 @@ pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
         b.via2_ier = 0
         b.via2_acr = 0
         b.via2_pcr = 0
+        b.via2_timers = ViaTimers {}
+        b.via2_sr = 0
         b.scsi = macplus.Scsi {}
         b.scc = macplus.new_scc()
         b.sound = Sound {}
@@ -203,15 +412,101 @@ pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
         b.swim = macplus.Swim {}
     } else if op == 0x4e71 {
         return
-    } else if op == 0x4e75 {
-        c.pc = read_data(mut b, c.a[7], 4)?
-        c.a[7] = offset(c.a[7], 4)
+    } else if op == 0x4e73 && (c.sr & 0x2000) != 0 {
+        loop {
+            let sp = c.a[7]
+            let sr = load(c, mut b, sp, 2)?
+            let pc = load(c, mut b, offset(sp, 2), 4)?
+            let format = load(c, mut b, offset(sp, 6), 2)? >> 12
+            let length: i64 = match format { 0 | 1 => 8, 2 => 12, 10 => 32, 11 => 92, _ => fail .Unsupported(op) }
+            c.a[7] = offset(sp, length)
+            set_sr(mut c, sr)
+            if format != 1 { c.pc = pc; break }
+        }
+    } else if op == 0x4e75 || op == 0x4e74 {
+        let displacement = if op == 0x4e74 { signed(fetch(mut c, mut b, 2)?, 2) } else { 0 }
+        c.pc = load(c, mut b, c.a[7], 4)?
+        c.a[7] = offset(c.a[7], 4 + displacement)
+    } else if (op & 0xfff8) == 0x4e50 || (op & 0xfff8) == 0x4808 {
+        let reg = op & 7
+        let size: u64 = if (op & 0xfff8) == 0x4808 { 4 } else { 2 }
+        let displacement = signed(fetch(mut c, mut b, size)?, size)
+        push(mut c, mut b, c.a[reg])?
+        c.a[reg] = c.a[7]
+        c.a[7] = offset(c.a[7], displacement)
+    } else if (op & 0xfff8) == 0x4e58 {
+        let reg = op & 7
+        let base = c.a[reg]
+        let value = load(c, mut b, base, 4)?
+        c.a[7] = offset(base, 4)
+        c.a[reg] = value
+    } else if op == 0x4afc || (op & 0xf000) == 0xa000 {
+        c.pc = pc
+        exception(mut c, mut b, if op == 0x4afc { 4 } else { 10 })?
     } else if (op & 0xffc0) == 0x4ec0 || (op & 0xffc0) == 0x4e80 {
         let target = address(mut c, mut b, ea, op)?
         if (op & 64) == 0 { push(mut c, mut b, c.pc)? }
         c.pc = target
-    } else if (op & 0xf1c0) == 0x41c0 {
+    } else if (op & 0xf1c0) == 0x41c0 && ea >= 16 {
         c.a[(op >> 9) & 7] = address(mut c, mut b, ea, op)?
+    } else if (op & 0xffc0) == 0x4840 && ea >= 16 {
+        let target = address(mut c, mut b, ea, op)?
+        push(mut c, mut b, target)?
+    } else if (op & 0xffc0) == 0x4c00 {
+        let extension = fetch(mut c, mut b, 2)?
+        let low = (extension >> 12) & 7
+        let high = extension & 7
+        let wide = (extension & 1024) != 0
+        let sign = (extension & 2048) != 0
+        let rhs = source(mut c, mut b, ea, 4, op)?
+        let lhs = c.d[low]
+        let product = if sign { (signed(lhs, 4) * signed(rhs, 4)).to_u64() } else { lhs * rhs }
+        c.d[low] = product & 0xffffffff
+        if wide {
+            c.d[high] = product >> 32
+            c.sr &= 0xfff0
+            if product == 0 { c.sr |= 4 }
+            if (product >> 63) != 0 { c.sr |= 8 }
+        } else {
+            nz(mut c, c.d[low], 4)
+            let expected = if sign && (product & 0x80000000) != 0 { 0xffffffff } else { 0 }
+            if (product >> 32) != expected { c.sr |= 2 }
+        }
+    } else if (op & 0xffc0) == 0x4c40 {
+        let extension = fetch(mut c, mut b, 2)?
+        let quotient = (extension >> 12) & 7
+        let remainder = extension & 7
+        let wide = (extension & 1024) != 0
+        let sign = (extension & 2048) != 0
+        let divisor = source(mut c, mut b, ea, 4, op)?
+        if divisor == 0 { exception(mut c, mut b, 5)?; return }
+        let dividend = c.d[quotient] | (if wide { c.d[remainder] << 32 } else { 0 })
+        let q: u64 = 0
+        let r: u64 = 0
+        let overflow = false
+        if sign {
+            let a = if !wide { signed(dividend, 4) }
+                else if (dividend >> 63) != 0 { 0 - (dividend ^ std.u64.MAX).to_i64() - 1 }
+                else { dividend.to_i64() }
+            let d = signed(divisor, 4)
+            if a == std.i64.MIN && d == -1 { overflow = true }
+            else {
+                let result = a / d
+                overflow = result < -2147483648 || result > 2147483647
+                q = offset(0, result & 0xffffffff)
+                r = offset(0, (a % d) & 0xffffffff)
+            }
+        } else {
+            q = dividend / divisor
+            r = dividend % divisor
+            overflow = q > 0xffffffff
+        }
+        if overflow { c.sr = (c.sr & 0xfffe) | 2 }
+        else {
+            c.d[remainder] = r
+            c.d[quotient] = q
+            nz(mut c, q, 4)
+        }
     } else if (op & 0xfb80) == 0x4880 && ea >= 16 {
         movem(mut c, mut b, op)?
     } else if (op & 0xf000) == 0x6000 {
@@ -258,20 +553,71 @@ pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
         if ea < 8 { c.d[ea] &= 0xffffffff ^ mask_for(size) }
         else {
             let target = operand_address(mut c, mut b, ea, size, op)?
-            write(mut b, target, size, 0)?
+            store(c, mut b, target, size, 0)?
         }
         nz(mut c, 0, size)
+    } else if (op & 0xff00) == 0x4600 && (op & 0xc0) != 0xc0 {
+        let size: u64 = 1 << ((op >> 6) & 3)
+        let mask = mask_for(size)
+        let result = if ea < 8 {
+            c.d[ea] ^= mask
+            c.d[ea]
+        } else {
+            let target = operand_address(mut c, mut b, ea, size, op)?
+            let value = load(c, mut b, target, size)? ^ mask
+            store(c, mut b, target, size, value)?
+            value
+        }
+        nz(mut c, result, size)
+    } else if ((op & 0xff00) == 0x4400 || (op & 0xff00) == 0x4000) && (op & 0xc0) != 0xc0 {
+        let size: u64 = 1 << ((op >> 6) & 3)
+        let mask = mask_for(size)
+        let target = if ea < 8 { 0 } else { operand_address(mut c, mut b, ea, size, op)? }
+        let data = if ea < 8 { c.d[ea] & mask } else { load(c, mut b, target, size)? }
+        let with_extend = (op & 0x400) == 0
+        let extend = if with_extend { (c.sr >> 4) & 1 } else { 0 }
+        let old_zero = (c.sr & 4) != 0
+        let value = arithmetic(mut c, 0, data, size, true)
+        let result = (value + mask + 1 - extend) & mask
+        if extend != 0 {
+            nz(mut c, result, size)
+            c.sr |= 17
+            if data == mask >> 1 { c.sr |= 2 }
+        }
+        if with_extend && !old_zero { c.sr &= 0xfffb }
+        if ea < 8 { c.d[ea] = (c.d[ea] & (0xffffffff ^ mask)) | result }
+        else { store(c, mut b, target, size, result)? }
     } else if (op & 0xffc0) == 0xf000 {
-        let extension = fetch(mut c, mut b, 2)?
-        // PMOVE to TC. A disabled MMU leaves physical addresses unchanged.
-        if extension != 0x4000 || (c.sr & 0x2000) == 0 { fail .Unsupported(op) }
-        let value = source(mut c, mut b, ea, 4, op)?
-        if (value & 0x80000000) != 0 { fail .Unsupported(op) }
-    } else if (op & 0xff00) == 0x0800 {
-        let number = fetch(mut c, mut b, 2)?
+        pmove(mut c, mut b, op)?
+    } else if (op & 0xffbf) == 0xf280 {
+        // FBcc with a constant false condition, including FNOP.
+        let size: u64 = if (op & 64) != 0 { 4 } else { 2 }
+        let _ = fetch(mut c, mut b, size)?
+        c.fpu_used = true
+    } else if (op & 0xffc0) == 0xf300 && (c.sr & 0x2000) != 0 {
+        let size: u64 = if c.fpu_used { 60 } else { 4 }
+        let addr = operand_address(mut c, mut b, ea, size, op)?
+        store(c, mut b, addr, 4, if c.fpu_used { 0x1f380000 } else { 0 })?
+        if c.fpu_used {
+            for i in 1..15 {
+                let data: u64 = if i == 1 { 0xffff } else if i == 14 { 0x7c00ffff } else { 0 }
+                store(c, mut b, offset(addr, (i * 4).to_i64()), 4, data)?
+            }
+        }
+    } else if (op & 0xffc0) == 0xf340 && (c.sr & 0x2000) != 0 {
+        let addr = operand_address(mut c, mut b, ea, 4, op)?
+        let header = load(c, mut b, addr, 4)?
+        if (header >> 24) == 0 { c.fpu_used = false }
+        else if (header >> 16) == 0x1f38 {
+            c.fpu_used = true
+            for i in 1..15 { let _ = load(c, mut b, offset(addr, (i * 4).to_i64()), 4)? }
+            if (ea >> 3) == 3 { c.a[ea & 7] = offset(addr, 60) }
+        } else { fail .Unsupported(op) }
+    } else if (op & 0xff00) == 0x0800 || ((op & 0xf100) == 0x0100 && (ea < 8 || ea >= 16)) {
+        let number = if (op & 256) == 0 { fetch(mut c, mut b, 2)? } else { c.d[(op >> 9) & 7] }
         let kind = (op >> 6) & 3
         let target = if ea < 8 { 0 } else { operand_address(mut c, mut b, ea, 1, op)? }
-        let value = if ea < 8 { c.d[ea] } else { read_data(mut b, target, 1)? }
+        let value = if ea < 8 { c.d[ea] } else { load(c, mut b, target, 1)? }
         let bit: u64 = 1 << (number & (if ea < 8 { 31 } else { 7 }))
         c.sr &= 0xfffb
         if (value & bit) == 0 { c.sr |= 4 }
@@ -282,7 +628,7 @@ pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
                 _ => value | bit,
             }
             if ea < 8 { c.d[ea] = updated }
-            else { write(mut b, target, 1, updated)? }
+            else { store(c, mut b, target, 1, updated)? }
         }
     } else if (op & 0xf100) == 0xb000 && (op & 0xc0) != 0xc0 {
         let size: u64 = 1 << ((op >> 6) & 3)
@@ -291,26 +637,66 @@ pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
         let extend = c.sr & 16
         let _ = arithmetic(mut c, left, right, size, true)
         c.sr = (c.sr & 0xffef) | extend
-    } else if (op & 0xf1f8) == 0xb180 {
-        c.d[ea] ^= c.d[(op >> 9) & 7]
-        nz(mut c, c.d[ea], 4)
-    } else if (op & 0xf1c0) == 0xb180 && ea >= 16 {
-        let target = operand_address(mut c, mut b, ea, 4, op)?
-        let value = read_data(mut b, target, 4)? ^ c.d[(op >> 9) & 7]
-        write(mut b, target, 4, value)?
-        nz(mut c, value, 4)
-    } else if (op & 0xf1c0) == 0xb1c0 {
+    } else if (op & 0xf100) == 0xb100 && (op & 0xc0) != 0xc0 {
+        let size: u64 = 1 << ((op >> 6) & 3)
+        let mask = mask_for(size)
+        let reg = (op >> 9) & 7
+        if ea >= 8 && ea < 16 {
+            let right = source(mut c, mut b, 24 | (ea & 7), size, op)?
+            let left = source(mut c, mut b, 24 | reg, size, op)?
+            let extend = c.sr & 16
+            let _ = arithmetic(mut c, left, right, size, true)
+            c.sr = (c.sr & 0xffef) | extend
+        } else if ea < 8 {
+            c.d[ea] ^= c.d[reg] & mask
+            nz(mut c, c.d[ea], size)
+        } else {
+            let target = operand_address(mut c, mut b, ea, size, op)?
+            let value = load(c, mut b, target, size)? ^ (c.d[reg] & mask)
+            store(c, mut b, target, size, value)?
+            nz(mut c, value, size)
+        }
+    } else if (op & 0xf0c0) == 0xb0c0 {
         let left = c.a[(op >> 9) & 7]
-        let right = source(mut c, mut b, ea, 4, op)?
+        let size: u64 = if (op & 256) != 0 { 4 } else { 2 }
+        let right = offset(0, signed(source(mut c, mut b, ea, size, op)?, size))
         let result = offset(left, 0 - right.to_i64())
         nz(mut c, result, 4)
         if left < right { c.sr |= 1 }
         if ((left ^ right) & (left ^ result) & 0x80000000) != 0 { c.sr |= 2 }
+    } else if (op & 0xf1f0) == 0xc100 || (op & 0xf1f0) == 0x8100 || (op & 0xffc0) == 0x4800 {
+        let negate = (op & 0xffc0) == 0x4800
+        let dest = if negate { ea } else if (op & 8) != 0 { 32 | ((op >> 9) & 7) } else { (op >> 9) & 7 }
+        let rhs = if negate { 0 } else {
+            source(mut c, mut b, if (op & 8) != 0 { 32 | (op & 7) } else { op & 7 }, 1, op)?
+        }
+        let addr = if dest < 8 { 0 } else { operand_address(mut c, mut b, dest, 1, op)? }
+        let old = if dest < 8 { c.d[dest] & 255 } else { load(c, mut b, addr, 1)? }
+        let value = macplus.decimal_adjust(mut c.sr, if negate { 0 } else { old },
+            if negate { old } else { rhs }, negate || (op & 0x4000) == 0)
+        if dest < 8 { c.d[dest] = (c.d[dest] & 0xffffff00) | value }
+        else { store(c, mut b, addr, 1, value)? }
     } else if (op & 0xf100) == 0x8000 && (op & 0xc0) != 0xc0 {
         let reg = (op >> 9) & 7
         let size: u64 = 1 << ((op >> 6) & 3)
         c.d[reg] |= source(mut c, mut b, ea, size, op)?
         nz(mut c, c.d[reg], size)
+    } else if (op & 0xf1f8) == 0xc140 || (op & 0xf1f8) == 0xc148 || (op & 0xf1f8) == 0xc188 {
+        let first = (op >> 9) & 7
+        let second = op & 7
+        if (op & 0xf8) == 0x40 {
+            let value = c.d[first]
+            c.d[first] = c.d[second]
+            c.d[second] = value
+        } else if (op & 0xf8) == 0x48 {
+            let value = c.a[first]
+            c.a[first] = c.a[second]
+            c.a[second] = value
+        } else {
+            let value = c.d[first]
+            c.d[first] = c.a[second]
+            c.a[second] = value
+        }
     } else if (op & 0xf100) == 0xc000 && (op & 0xc0) != 0xc0 {
         let reg = (op >> 9) & 7
         let size: u64 = 1 << ((op >> 6) & 3)
@@ -320,53 +706,72 @@ pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
     } else if (op & 0xfff8) == 0x4840 {
         c.d[op & 7] = ((c.d[op & 7] << 16) | (c.d[op & 7] >> 16)) & 0xffffffff
         nz(mut c, c.d[op & 7], 4)
-    } else if (op & 0xf038) == 0xe010 && (op & 0xc0) != 0xc0 {
+    } else if (op & 0xfff8) == 0x4880 || (op & 0xfff8) == 0x48c0 || (op & 0xfff8) == 0x49c0 {
         let reg = op & 7
-        let count = (op >> 9) & 7
-        let shift: u64 = if count == 0 { 8 } else { count }
-        let size: u64 = 1 << ((op >> 6) & 3)
-        let width = size * 8
+        let from: u64 = if (op & 0xfff8) == 0x48c0 { 2 } else { 1 }
+        let size: u64 = if (op & 64) == 0 { 2 } else { 4 }
         let mask = mask_for(size)
-        let extended = (c.d[reg] & mask) | (((c.sr >> 4) & 1) << width)
-        let ring = width + 1
-        let value = if (op & 256) != 0 {
-            (extended << shift) | (extended >> (ring - shift))
-        } else { (extended >> shift) | (extended << (ring - shift)) }
-        c.d[reg] = (c.d[reg] & (0xffffffff ^ mask)) | (value & mask)
-        c.sr &= 0xffef
-        nz(mut c, c.d[reg], size)
-        if ((value >> width) & 1) != 0 { c.sr |= 0x11 }
-    } else if ((op & 0xf038) == 0xe008 || (op & 0xf038) == 0xe018) && (op & 0xc0) != 0xc0 {
+        let value = offset(0, signed(c.d[reg] & mask_for(from), from)) & mask
+        c.d[reg] = (c.d[reg] & (0xffffffff ^ mask)) | value
+        nz(mut c, value, size)
+    } else if (op & 0xf8c0) == 0xe8c0 {
+        bitfield(mut c, mut b, op)?
+    } else if (op & 0xf000) == 0xe000 && (op & 0xc0) != 0xc0 {
         let reg = op & 7
-        let count = (op >> 9) & 7
-        let shift: u64 = if count == 0 { 8 } else { count }
+        let selector = (op >> 9) & 7
+        let count: u64 = if (op & 32) != 0 { c.d[selector] & 63 }
+            else if selector == 0 { 8 } else { selector }
         let left = (op & 256) != 0
-        let rotate = (op & 24) == 24
+        let kind = (op >> 3) & 3
         let size: u64 = 1 << ((op >> 6) & 3)
-        let width = size * 8
         let mask = mask_for(size)
-        let data = c.d[reg] & mask
-        let wrap = if left { data >> (width - shift) } else { (data << (width - shift)) & mask }
-        let carry = if left { wrap & 1 } else { wrap >> (width - 1) }
-        let shifted = if left { (data << shift) & mask } else { data >> shift }
-        c.d[reg] = (c.d[reg] & (0xffffffff ^ mask)) | shifted | (if rotate { wrap } else { 0 })
-        if !rotate { c.sr &= 0xffef }
-        nz(mut c, c.d[reg], size)
-        if carry != 0 { c.sr |= if rotate { 1 } else { 0x11 } }
-    } else if (op & 0xf1c0) == 0x80c0 {
-        let divisor = source(mut c, mut b, ea, 2, op)?
-        if divisor == 0 { fail .Unsupported(op) }
-        let reg = (op >> 9) & 7
-        let quotient = c.d[reg] / divisor
-        if quotient > 65535 { c.sr = (c.sr & 0xfffe) | 2 }
-        else {
-            c.d[reg] = ((c.d[reg] % divisor) << 16) | quotient
-            nz(mut c, quotient, 2)
+        let top = size * 8 - 1
+        let value = c.d[reg] & mask
+        let extend = (c.sr >> 4) & 1
+        let carry = if kind == 2 { extend } else { 0 }
+        let overflow = false
+        for _ in 0..count {
+            let sign = value >> top
+            carry = if left { sign } else { value & 1 }
+            let incoming = match kind {
+                0 => if left { 0 } else { sign },
+                1 => 0,
+                2 => extend,
+                _ => carry,
+            }
+            value = if left { ((value << 1) | incoming) & mask }
+                else { (value >> 1) | (incoming << top) }
+            if left && kind == 0 && value >> top != sign { overflow = true }
+            if kind != 3 { extend = carry }
         }
-    } else if (op & 0xfff8) == 0x0680 {
-        let value = fetch(mut c, mut b, 4)?
-        let reg = op & 7
-        c.d[reg] = arithmetic(mut c, c.d[reg], value, 4, false)
+        c.d[reg] = (c.d[reg] & (0xffffffff ^ mask)) | value
+        c.sr &= 0xffef
+        nz(mut c, value, size)
+        c.sr |= (extend << 4) | carry | (if overflow { 2 } else { 0 })
+    } else if (op & 0xf0c0) == 0xc0c0 {
+        let reg = (op >> 9) & 7
+        let left = c.d[reg] & 65535
+        let right = source(mut c, mut b, ea, 2, op)?
+        c.d[reg] = if (op & 256) == 0 { left * right } else {
+            offset(0, signed(left, 2) * signed(right, 2))
+        }
+        nz(mut c, c.d[reg], 4)
+    } else if (op & 0xf0c0) == 0x80c0 {
+        let divisor = source(mut c, mut b, ea, 2, op)?
+        if divisor == 0 { exception(mut c, mut b, 5)?; return }
+        let reg = (op >> 9) & 7
+        let sign = (op & 256) != 0
+        let lhs = if sign { signed(c.d[reg], 4) } else { c.d[reg].to_i64() }
+        let rhs = if sign { signed(divisor, 2) } else { divisor.to_i64() }
+        let quotient = lhs / rhs
+        if (sign && (quotient < -32768 || quotient > 32767)) || (!sign && quotient > 65535) {
+            c.sr = (c.sr & 0xfffe) | 2
+        }
+        else {
+            let low = (quotient & 65535).to_u64()
+            c.d[reg] = (((lhs % rhs) & 65535).to_u64() << 16) | low
+            nz(mut c, low, 2)
+        }
     } else if ((op & 0xf100) == 0xd000 || (op & 0xf100) == 0x9000) && (op & 0xc0) != 0xc0 {
         let reg = (op >> 9) & 7
         let size: u64 = 1 << ((op >> 6) & 3)
@@ -374,59 +779,115 @@ pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
         let value = source(mut c, mut b, ea, size, op)?
         let result = arithmetic(mut c, c.d[reg] & mask, value, size, (op & 0x4000) == 0)
         c.d[reg] = (c.d[reg] & (0xffffffff ^ mask)) | result
+    } else if ((op & 0xf130) == 0xd100 || (op & 0xf130) == 0x9100) && (op & 0xc0) != 0xc0 {
+        let size: u64 = 1 << ((op >> 6) & 3)
+        let mask = mask_for(size)
+        let sign: u64 = (mask >> 1) + 1
+        let reg = (op >> 9) & 7
+        let memory = (op & 8) != 0
+        let rhs = source(mut c, mut b, if memory { 32 | (op & 7) } else { op & 7 }, size, op)?
+        let addr = if memory { operand_address(mut c, mut b, 32 | reg, size, op)? } else { 0 }
+        let lhs = if memory { load(c, mut b, addr, size)? } else { c.d[reg] & mask }
+        let x = (c.sr >> 4) & 1
+        let old_zero = (c.sr & 4) != 0
+        let subtract = (op & 0x4000) == 0
+        let value = (if subtract { lhs + mask + 1 - rhs - x } else { lhs + rhs + x }) & mask
+        let carry = if subtract { lhs < rhs + x } else { lhs + rhs + x > mask }
+        let overflow = ((lhs ^ rhs ^ (if subtract { 0 } else { sign })) & (lhs ^ value) & sign) != 0
+        c.sr &= 0xffef
+        nz(mut c, value, size)
+        if !old_zero { c.sr &= 0xfffb }
+        if carry { c.sr |= 17 }
+        if overflow { c.sr |= 2 }
+        if memory { store(c, mut b, addr, size, value)? }
+        else { c.d[reg] = (c.d[reg] & (0xffffffff ^ mask)) | value }
+    } else if ((op & 0xf100) == 0xd100 || (op & 0xf100) == 0x9100 ||
+        (op & 0xf100) == 0xc100 || (op & 0xf100) == 0x8100) && (op & 0xc0) != 0xc0 && ea >= 16 {
+        let size: u64 = 1 << ((op >> 6) & 3)
+        let addr = operand_address(mut c, mut b, ea, size, op)?
+        let old = load(c, mut b, addr, size)?
+        let value = c.d[(op >> 9) & 7] & mask_for(size)
+        let kind = op >> 12
+        let result = match kind {
+            8 => old | value,
+            12 => old & value,
+            _ => arithmetic(mut c, old, value, size, kind == 9),
+        }
+        if kind == 8 || kind == 12 { nz(mut c, result, size) }
+        store(c, mut b, addr, size, result)?
     } else if (op & 0xf0c0) == 0xd0c0 || (op & 0xf0c0) == 0x90c0 {
         let reg = (op >> 9) & 7
         let size: u64 = if (op & 256) == 0 { 2 } else { 4 }
         let value = signed(source(mut c, mut b, ea, size, op)?, size)
         let delta = if (op & 0x4000) != 0 { value } else { 0 - value }
         c.a[reg] = offset(c.a[reg], delta)
-    } else if (op & 0xfff8) == 0x51c8 {
+    } else if (op & 0xf0f8) == 0x50c8 {
         let base = c.pc
         let delta = signed(fetch(mut c, mut b, 2)?, 2)
         let index = op & 7
+        let condition = (op >> 8) & 15
+        if condition == 0 || (condition >= 2 && condition_true(c.sr, condition)) { return }
         let count = offset(c.d[index] & 65535, -1) & 65535
         c.d[index] = (c.d[index] & 0xffff0000) | count
         if count != 65535 { c.pc = offset(base, delta) }
+    } else if (op & 0xf0c0) == 0x50c0 && ea < 58 {
+        let condition = (op >> 8) & 15
+        let value: u64 = if condition != 1 && condition_true(c.sr, condition) { 255 } else { 0 }
+        if ea < 8 { c.d[ea] = (c.d[ea] & 0xffffff00) | value }
+        else {
+            let addr = operand_address(mut c, mut b, ea, 1, op)?
+            store(c, mut b, addr, 1, value)?
+        }
+    } else if (op == 0x007c || op == 0x027c || op == 0x0a7c) && (c.sr & 0x2000) != 0 {
+        let mask = fetch(mut c, mut b, 2)?
+        let next = if op == 0x007c { c.sr | mask } else if op == 0x027c { c.sr & mask } else { c.sr ^ mask }
+        set_sr(mut c, next)
     } else if op == 0x003c || op == 0x023c {
         let mask = fetch(mut c, mut b, 2)? & 31
         if op == 0x003c { c.sr |= mask }
         else { c.sr &= 0xffe0 | mask }
-    } else if (op & 0xffc0) == 0 && ea != 60 {
-        let immediate = fetch(mut c, mut b, 2)? & 255
-        let value = if ea < 8 {
-            c.d[ea] |= immediate
-            c.d[ea]
-        } else {
-            let target = operand_address(mut c, mut b, ea, 1, op)?
-            let byte = read_data(mut b, target, 1)? | immediate
-            write(mut b, target, 1, byte)?
-            byte
-        }
-        nz(mut c, value, 1)
-    } else if (op & 0xffc0) == 0x0200 && ea < 8 {
-        let immediate = fetch(mut c, mut b, 2)? & 255
-        c.d[ea] &= 0xffffff00 | immediate
-        nz(mut c, c.d[ea], 1)
-    } else if (op & 0xff00) == 0x0c00 && (op & 0xc0) != 0xc0 {
+    } else if (op & 0xf100) == 0 && (op & 0x0e00) != 0x0e00 && (op & 0xc0) != 0xc0 && ea != 60 {
+        let kind = (op >> 9) & 7
         let size: u64 = 1 << ((op >> 6) & 3)
-        let immediate = fetch(mut c, mut b, if size == 4 { 4 } else { 2 })? & mask_for(size)
-        let data = source(mut c, mut b, ea, size, op)?
-        let extend = c.sr & 16
-        let _ = arithmetic(mut c, data, immediate, size, true)
-        c.sr = (c.sr & 0xffef) | extend
-    } else if (op & 0xf000) == 0x5000 && (op & 0xc0) != 0xc0 && ea < 16 {
+        let mask = mask_for(size)
+        let immediate = fetch(mut c, mut b, if size == 4 { 4 } else { 2 })? & mask
+        let target = if ea < 8 { 0 } else { operand_address(mut c, mut b, ea, size, op)? }
+        let data = if ea < 8 { c.d[ea] & mask } else { load(c, mut b, target, size)? }
+        let value = match kind {
+            0 => data | immediate,
+            1 => data & immediate,
+            2 => arithmetic(mut c, data, immediate, size, true),
+            3 => arithmetic(mut c, data, immediate, size, false),
+            5 => data ^ immediate,
+            6 => {
+                let extend = c.sr & 16
+                let _ = arithmetic(mut c, data, immediate, size, true)
+                c.sr = (c.sr & 0xffef) | extend
+                return
+            },
+            _ => fail .Unsupported(op),
+        }
+        if kind == 0 || kind == 1 || kind == 5 { nz(mut c, value, size) }
+        if ea < 8 { c.d[ea] = (c.d[ea] & (0xffffffff ^ mask)) | value }
+        else { store(c, mut b, target, size, value)? }
+    } else if (op & 0xf000) == 0x5000 && (op & 0xc0) != 0xc0 && ea < 58 {
         let count = (op >> 9) & 7
         let delta: u64 = if count == 0 { 8 } else { count }
         let subtract = (op & 256) != 0
         let size: u64 = 1 << ((op >> 6) & 3)
-        if ea >= 8 {
+        if ea >= 8 && ea < 16 {
             if size == 1 { fail .Unsupported(op) }
             c.a[ea & 7] = offset(c.a[ea & 7], if subtract { 0 - delta.to_i64() } else { delta.to_i64() })
-        } else {
+        } else if ea < 8 {
             let mask = mask_for(size)
             let upper = c.d[ea] & (0xffffffff ^ mask)
             let value = arithmetic(mut c, c.d[ea] & mask, delta, size, subtract)
             c.d[ea] = upper | value
+        } else {
+            let addr = operand_address(mut c, mut b, ea, size, op)?
+            let old = load(c, mut b, addr, size)?
+            let value = arithmetic(mut c, old, delta, size, subtract)
+            store(c, mut b, addr, size, value)?
         }
     } else if (op >> 12) >= 1 && (op >> 12) <= 3 {
         let size: u64 = if (op >> 12) == 1 { 1 } else if (op >> 12) == 2 { 4 } else { 2 }
@@ -442,7 +903,7 @@ pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
             c.d[dest] = (c.d[dest] & (0xffffffff ^ mask)) | value
         } else {
             let target = operand_address(mut c, mut b, dest, size, op)?
-            write(mut b, target, size, value)?
+            store(c, mut b, target, size, value)?
         }
         nz(mut c, value, size)
     } else { fail .Unsupported(op) }

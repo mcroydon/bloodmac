@@ -12,8 +12,10 @@
   separate no-disk, Finder and UI regressions.
 - Boot the Macintosh SE FDHD with both 800K GCR and 1.44MB MFM, including
   TeachText input tests on both disks.
-- Add an experimental SE/30 reset probe that runs early RAM POST and
-  the startup sound register sequence. The SE/30 is not boot-supported yet.
+- Boot the Macintosh SE/30 with its original main and video ROMs and
+  either 1.44MB System 6.0.8 or 800K System 6.0.5. Add a separate
+  68030 core, VIA timers, slot-E video, shared SWIM and ADB, and a
+  native Finder input regression on 1.44MB.
 - Select with `--model plus|512ke|128k|512k|se|se-fdhd` (Plus remains the default).
 
 ## 0.1.0 — unreleased

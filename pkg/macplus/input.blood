@@ -51,10 +51,18 @@ pub fn text_key(ch: u64) -> u64 {
 }
 
 pub fn key_change(mut b: Bus, mut held: u64, code: u64, down: bool) {
+    queue_key(mut b.keys, mut held, code, down, b.model.is_se())
+}
+
+pub fn queue_adb_key(mut keys: Vec<u8>, mut held: u64, code: u64, down: bool) {
+    queue_key(mut keys, mut held, code, down, true)
+}
+
+priv fn queue_key(mut keys: Vec<u8>, mut held: u64, code: u64, down: bool, adb: bool) {
     if code > 58 { return }
     let mask: u64 = 1 << code
     if ((held & mask) != 0) == down { return }
     held ^= mask
-    b.keys.push((if b.model.is_se() { code + (if down { 0 } else { 128 }) }
+    keys.push((if adb { code + (if down { 0 } else { 128 }) }
         else { code * 2 + 1 + (if down { 0 } else { 128 }) }).to_u8())
 }

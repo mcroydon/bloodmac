@@ -11,6 +11,80 @@ pub enum Fault {
     ReadOnly(u64),
     Alignment(u64),
     Unsupported(u64),
+    EmptySlot(u64),
+    AccessError { address: u64, size: u64, reading: bool, data: u64 },
+}
+
+// Both VIAs run at C16M/20. Keep the counter deadline after the interrupt
+// so a one-shot timer continues counting even after its interrupt is latched.
+@derive(Copy)
+pub struct ViaTimer {
+    latch: u64 = 0,
+    deadline: u64 = 0,
+    armed: bool = false,
+    pb7: bool = true,
+}
+
+@derive(Copy)
+pub struct ViaTimers {
+    t1: ViaTimer = ViaTimer {},
+    t2: ViaTimer = ViaTimer {},
+    flags: u64 = 0,
+}
+
+priv fn timer_count(t: ViaTimer, tick: u64) -> u64 {
+    (t.deadline + 65536 - ((tick + 1) & 65535)) & 65535
+}
+
+priv fn timers_sync(mut t: ViaTimers, tick: u64, acr: u64) {
+    if t.t1.armed && tick >= t.t1.deadline {
+        t.flags |= 64
+        if (acr & 64) != 0 {
+            let period = t.t1.latch + 2
+            let elapsed = (tick - t.t1.deadline) / period + 1
+            t.t1.deadline += elapsed * period
+            if (elapsed & 1) != 0 { t.t1.pb7 = !t.t1.pb7 }
+        } else { t.t1.armed = false; t.t1.pb7 = true }
+    }
+    if (acr & 32) == 0 && t.t2.armed && tick >= t.t2.deadline {
+        t.flags |= 32
+        t.t2.armed = false
+    }
+}
+
+priv fn timers_read(mut t: ViaTimers, reg: u64, tick: u64, acr: u64, ier: u64) -> u64 {
+    timers_sync(mut t, tick, acr)
+    match reg {
+        4 => { t.flags &= 191; timer_count(t.t1, tick) & 255 },
+        5 => timer_count(t.t1, tick) >> 8,
+        6 => t.t1.latch & 255,
+        7 => t.t1.latch >> 8,
+        8 => { t.flags &= 223; timer_count(t.t2, tick) & 255 },
+        9 => timer_count(t.t2, tick) >> 8,
+        _ => t.flags | (if (t.flags & ier) != 0 { 128 } else { 0 }),
+    }
+}
+
+priv fn timers_write(mut t: ViaTimers, reg: u64, value: u64, tick: u64, acr: u64) {
+    timers_sync(mut t, tick, acr)
+    match reg {
+        4 | 6 => { t.t1.latch = (t.t1.latch & 0xff00) | value },
+        5 => {
+            t.t1.latch = (value << 8) | (t.t1.latch & 255)
+            t.t1.deadline = tick + t.t1.latch + 2
+            t.t1.armed = true
+            t.t1.pb7 = false
+            t.flags &= 191
+        },
+        7 => { t.t1.latch = (value << 8) | (t.t1.latch & 255); t.flags &= 191 },
+        8 => { t.t2.latch = value },
+        9 => {
+            t.t2.deadline = tick + (value << 8) + t.t2.latch + 2
+            t.t2.armed = (acr & 32) == 0
+            t.flags &= 223
+        },
+        _ => { t.flags &= 127 ^ (value & 127) },
+    }
 }
 
 pub struct Bus {
@@ -21,11 +95,14 @@ pub struct Bus {
     overlay: bool = true,
     via1_a: u64 = 0,
     via1_ddra: u64 = 0,
-    via1_b: u64 = 0,
-    via1_ddrb: u64 = 0,
+    adb_via: macplus.Via = macplus.Via {},
+    adb: macplus.Adb = macplus.Adb {},
+    keys: Vec<u8> = [],
+    key_index: u64 = 0,
     via1_ier: u64 = 0,
     via1_acr: u64 = 0,
     via1_pcr: u64 = 0,
+    via1_timers: ViaTimers = ViaTimers {},
     rtc: macplus.Rtc = macplus.new_rtc(),
     via2_a: u64 = 0,
     via2_ddra: u64 = 0,
@@ -34,6 +111,8 @@ pub struct Bus {
     via2_ier: u64 = 0,
     via2_acr: u64 = 0,
     via2_pcr: u64 = 0,
+    via2_timers: ViaTimers = ViaTimers {},
+    via2_sr: u64 = 0,
     scsi: macplus.Scsi = macplus.Scsi {},
     scc: macplus.Scc = macplus.new_scc(),
     sound: Sound = Sound {},
@@ -41,6 +120,94 @@ pub struct Bus {
     swim: macplus.Swim = macplus.Swim {},
     drive: macplus.Drive = macplus.Drive { media: [], superdrive: true },
     cycles: u64 = 0,
+    tc: u64 = 0,
+    crp: u64 = 0,
+    srp: u64 = 0,
+    video_frame: u64 = 0,
+    video_irq: bool = false,
+    legacy_vblank: bool = true,
+}
+
+// The ROM's 24- and 32-bit maps use short tables and early-termination
+// page descriptors. Keep physical bus decoding separate from translation.
+@derive(Copy)
+pub struct Translation {
+    supervisor: bool,
+    writing: bool = false,
+}
+
+pub fn physical(b: Bus, address: u64, access: Translation) -> u64 fails { Fault } {
+    if (b.tc & 0x80000000) == 0 { return address }
+    if (b.tc & 0x01000000) != 0 { fail .Unsupported(0xf000) } // Function-code table.
+    let root = if access.supervisor && (b.tc & 0x02000000) != 0 { b.srp } else { b.crp }
+    if ((root >> 32) & 3) != 2 { fail .Unsupported(0xf000) }
+    let remaining = 32 - ((b.tc >> 16) & 15)
+    let table = root & 0xfffffff0
+    let protected = false
+    for n in 0..4 {
+        let width = (b.tc >> (12 - n * 4)) & 15
+        if width == 0 || width > remaining { fail .Unmapped(address) }
+        remaining -= width
+        let index = (address >> remaining) & ((1 << width) - 1)
+        let entry = read(b, table + 4 * index, 4)?
+        protected = protected || (entry & 4) != 0
+        match entry & 3 {
+            1 => {
+                if access.writing && protected { fail .ReadOnly(address) }
+                let mask = (1 << remaining) - 1
+                return (entry & (0xffffffff ^ mask)) | (address & mask)
+            },
+            2 => { table = entry & 0xfffffff0 },
+            3 => fail .Unsupported(0xf000),
+            _ => fail .Unmapped(address),
+        }
+    }
+    fail .Unmapped(address)
+}
+
+pub fn interrupt_level(mut b: Bus) -> u64 {
+    let tick = b.cycles / 20
+    adb_sync(mut b)
+    timers_sync(mut b.via1_timers, tick, b.via1_acr)
+    timers_sync(mut b.via2_timers, tick, b.via2_acr)
+    video_sync(mut b)
+    if (b.via2_timers.flags & b.via2_ier) != 0 { 2 }
+    else if (b.via1_timers.flags & b.via1_ier) != 0 { 1 }
+    else { 0 }
+}
+
+priv fn video_sync(mut b: Bus) {
+    let field = b.cycles / 260480
+    let enabled = (b.adb_via.direction_b & 64) != 0 && (b.adb_via.output_b & 64) == 0
+    if !enabled { b.video_irq = false }
+    if field != b.video_frame {
+        if enabled && !b.video_irq && (b.via2_pcr & 1) == 0 { b.via2_timers.flags |= 2 }
+        b.video_irq = enabled
+        b.video_frame = field
+    }
+    let line = if (b.via2_acr & 128) != 0 { b.via2_timers.t1.pb7 }
+        else { (b.via2_b & b.via2_ddrb & 128) != 0 || (b.via2_ddrb & 128) == 0 }
+    if line != b.legacy_vblank {
+        if line == ((b.via1_pcr & 1) != 0) { b.via1_timers.flags |= 2 }
+        b.legacy_vblank = line
+    }
+}
+
+pub fn frame_bits(b: Bus) -> [u8] {
+    let start: u64 = if (via1_port_a(b) & 64) != 0 { 0x8040 } else { 0x40 }
+    b.video_ram.view_of()[start..start + 21888]
+}
+
+pub fn screen(b: Bus) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("P4\n512 342\n")
+    out.push_bytes(frame_bits(b))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn adb_sync(mut b: Bus) {
+    macplus.adb_port_sync(mut b.adb, mut b.adb_via, mut b.keys, mut b.key_index, b.cycles / 2)
+    b.via1_timers.flags |= b.adb_via.ifr & 4
 }
 
 pub fn machine(move rom: Vec<u8>, move video_rom: Vec<u8>) -> Bus fails { Fault } {
@@ -66,15 +233,17 @@ pub fn read(b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
     check_transfer(addr, size)?
     if size == 1 {
         match io_offset(addr) >> 9 {
-            0 => { return (b.via1_b & b.via1_ddrb) | ((254 | b.rtc.data_out) & (255 ^ b.via1_ddrb)) },
+            0 => { return (b.adb_via.output_b & b.adb_via.direction_b) |
+                (((b.adb_via.inputs_b & 254) | b.rtc.data_out) & (255 ^ b.adb_via.direction_b)) },
             1 | 15 => { return via1_port_a(b) },
-            2 => { return b.via1_ddrb },
+            2 => { return b.adb_via.direction_b },
             3 => { return b.via1_ddra },
             11 => { return b.via1_acr },
             12 => { return b.via1_pcr },
             14 => { return b.via1_ier | 128 },
             16 => { return b.via2_b | (255 ^ b.via2_ddrb) },
-            17 | 31 => { return (b.via2_a & b.via2_ddra) | (255 ^ b.via2_ddra) },
+            17 | 31 => { return (b.via2_a & b.via2_ddra) |
+                ((if b.video_irq { 223 } else { 255 }) & (255 ^ b.via2_ddra)) },
             18 => { return b.via2_ddrb },
             19 => { return b.via2_ddra },
             27 => { return b.via2_acr },
@@ -100,7 +269,8 @@ pub fn read(b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
             } else if offset >= 0xfe0000 {
                 b.video_rom[offset & 0x1fff].to_u64()
             } else { fail .Unmapped(a) }
-        } else { fail .Unmapped(a) }
+        } else if a >= 0xf9000000 && a < 0xfe000000 { fail .EmptySlot(a) }
+        else { fail .Unmapped(a) }
         value = (value << 8) | byte
     }
     value
@@ -122,6 +292,18 @@ pub fn read_data(mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
 
 priv fn read_io(mut b: Bus, addr: u64) -> u64 fails { Fault } {
     b.cycles += 3
+    let reg = io_offset(addr) >> 9
+    if reg < 16 { adb_sync(mut b) }
+    let port_reg = reg & 15
+    let tick = b.cycles / 20
+    if reg < 32 && ((port_reg >= 4 && port_reg <= 9) || port_reg == 13) {
+        if reg < 16 { return timers_read(mut b.via1_timers, port_reg, tick, b.via1_acr, b.via1_ier) }
+        return timers_read(mut b.via2_timers, port_reg, tick, b.via2_acr, b.via2_ier)
+    }
+    if reg == 10 { b.via1_timers.flags &= 251; b.adb_via.ifr &= 251; return b.adb_via.shift }
+    if reg == 26 { b.via2_timers.flags &= 251; return b.via2_sr }
+    if reg == 1 { b.via1_timers.flags &= 253 }
+    if reg == 17 { b.via2_timers.flags &= 253 }
     if (addr & 0xff01e000) == 0x50004000 {
         return macplus.scc_access(mut b.scc, addr, false, 0)
     }
@@ -144,11 +326,25 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
     b.cycles += 3
     if size == 1 {
         let reg = io_offset(addr) >> 9
+        let port_reg = reg & 15
+        if reg < 32 && ((port_reg >= 4 && port_reg <= 9) || port_reg == 13) {
+            let tick = b.cycles / 20
+            if reg < 16 {
+                adb_sync(mut b)
+                timers_write(mut b.via1_timers, port_reg, value & 255, tick, b.via1_acr)
+                if reg == 13 && (value & 4) != 0 { b.adb_via.ifr &= 251 }
+            }
+            else { timers_write(mut b.via2_timers, port_reg, value & 255, tick, b.via2_acr) }
+            return
+        }
         if reg == 0 || reg == 2 {
-            if reg == 0 { b.via1_b = value & 255 }
-            else { b.via1_ddrb = value & 255 }
-            let pins = b.via1_b | (255 ^ b.via1_ddrb)
+            adb_sync(mut b)
+            if reg == 0 { b.adb_via.output_b = value & 255 }
+            else { b.adb_via.direction_b = value & 255 }
+            let pins = b.adb_via.output_b | (255 ^ b.adb_via.direction_b)
             macplus.rtc_pins(mut b.rtc, pins, b.cycles / 2)
+            macplus.adb_port_lines(mut b.adb, mut b.adb_via, mut b.keys, mut b.key_index, b.cycles / 2)
+            video_sync(mut b)
             return
         }
         if reg == 1 || reg == 3 || reg == 15 {
@@ -175,8 +371,16 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
             return
         }
         match reg {
+            10 => {
+                adb_sync(mut b)
+                b.adb_via.shift = value & 255
+                b.adb_via.ifr &= 251
+                b.via1_timers.flags &= 251
+                return
+            },
             11 => { b.via1_acr = value; return },
             12 => { b.via1_pcr = value; return },
+            26 => { b.via2_sr = value & 255; b.via2_timers.flags &= 251; return },
             27 => { b.via2_acr = value; return },
             28 => { b.via2_pcr = value; return },
             _ => {},
@@ -210,6 +414,7 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
     }
     let slot = addr & 0xffff0000
     let vram = (slot == 0xfe000000 || slot == 0xfee00000) && (addr & 0xffff) + size <= 65536
+    if addr >= 0xf9000000 && addr < 0xfe000000 { fail .EmptySlot(addr) }
     if addr >= 0x40000000 && !vram { fail .Unmapped(addr) }
     for i in 0..size {
         let a = addr + i

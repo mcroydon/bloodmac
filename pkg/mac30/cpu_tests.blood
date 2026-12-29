@@ -22,3 +22,25 @@ test "68030 fetches a 32-bit branch displacement and updates CACR" {
     for _ in 0..3 { step(mut c, mut b)? }
     assert c.cacr == 0x2000 && c.d[1] == 0x2000
 }
+
+test "VIA1 Timer 2 interrupts through a 68030 frame and RTE returns to the guest" {
+    let b = machine(Vec.filled(262144, 0), Vec.filled(8192, 0))?
+    b.overlay = false
+    write(mut b, 0x64, 4, 0x200)?
+    write(mut b, 0x200, 2, 0x4e73)?
+    let c = Cpu { pc: 0x100, sr: 0x2000 }
+    c.a[7] = 0x2000
+    write(mut b, 0x50f01000, 1, 4)?
+    write(mut b, 0x50f01200, 1, 0)?
+    write(mut b, 0x50f01c00, 1, 0xa0)?
+    assert interrupt_level(mut b) == 0
+    b.cycles = 140
+    step(mut c, mut b)?
+    assert c.pc == 0x200 && c.sr == 0x2100 && c.a[7] == 0x1ff8
+    assert read(b, 0x1ffc, 2)? == 0x0100 && read(b, 0x1ffe, 2)? == 0x0064
+    assert read_data(mut b, 0x50f01a00, 1)? == 0xa0
+    let _ = read_data(mut b, 0x50f01000, 1)?
+    assert interrupt_level(mut b) == 0
+    step(mut c, mut b)?
+    assert c.pc == 0x100 && c.sr == 0x2000 && c.a[7] == 0x2000
+}

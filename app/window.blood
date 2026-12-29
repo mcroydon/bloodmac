@@ -75,43 +75,126 @@ test "title strip excludes clicks and display coordinates include its offset" {
 }
 
 // Read the system's reported pointer to correct for guest mouse acceleration.
-// All movement goes through SCC interrupts; the host never writes low memory.
-priv fn follow(mut b: macplus.Bus, mut p: Pointer, mut c: macplus.Cpu) fails { macplus.Fault } {
-    if !p.active { return }
-    let x = macplus.word_at(b.ram, 0x832)
-    let y = macplus.word_at(b.ram, 0x830)
+// Input goes through the guest controller; the host never writes low memory.
+@derive(Copy)
+priv struct Motion {
+    x: u64,
+    y: u64,
+    right: bool,
+    down: bool,
+    button: Option<bool>,
+}
+
+priv fn pointer_motion(mut p: Pointer, x: u64, y: u64, button_frames: u64) -> Motion {
     let tx = if p.buttons.is_empty() { p.x } else { p.buttons[0].x }
     let ty = if p.buttons.is_empty() { p.y } else { p.buttons[0].y }
     let dx = if tx > x { tx - x } else { x - tx }
     let dy = if ty > y { ty - y } else { y - ty }
     if p.hold > 0 { p.hold -= 1 }
     if dx == 0 && dy == 0 { p.settled += 1 } else { p.settled = 0 }
+    let button: Option<bool> = .None
     if p.settled >= 3 && p.hold == 0 && !p.buttons.is_empty() {
-        macplus.mouse_button(mut b, p.buttons[0].down)
+        button = .Some(p.buttons[0].down)
         for i in 1..p.buttons.len() { p.buttons[i - 1] = p.buttons[i] }
         let _ = p.buttons.pop() ?? Click { x: tx, y: ty, down: false }
-        p.hold = 6
+        p.hold = button_frames
     }
     let nx = if dx > 64 { 32 } else { (dx + 1) / 2 }
     let ny = if dy > 64 { 32 } else { (dy + 1) / 2 }
+    Motion { x: nx, y: ny, right: tx > x, down: ty > y, button }
+}
+
+priv fn follow(mut b: macplus.Bus, mut p: Pointer, mut c: macplus.Cpu) fails { macplus.Fault } {
+    if !p.active { return }
+    let motion = pointer_motion(mut p, macplus.word_at(b.ram, 0x832), macplus.word_at(b.ram, 0x830), 6)
+    if motion.button is .Some(down) { macplus.mouse_button(mut b, down) }
     if b.model.is_se() {
         macplus.adb_motion(mut b,
-            if tx > x { nx.to_i64() } else { 0 - nx.to_i64() },
-            if ty > y { ny.to_i64() } else { 0 - ny.to_i64() })
+            if motion.right { motion.x.to_i64() } else { 0 - motion.x.to_i64() },
+            if motion.down { motion.y.to_i64() } else { 0 - motion.y.to_i64() })
         return
     }
     for i in 0..32 {
-        if i >= nx && i >= ny { break }
+        if i >= motion.x && i >= motion.y { break }
         if b.scc.pending == 0 {
-            if i < nx { macplus.mouse_edge(mut b, 0, tx > x) }
-            if i < ny { macplus.mouse_edge(mut b, 1, ty > y) }
+            if i < motion.x { macplus.mouse_edge(mut b, 0, motion.right) }
+            if i < motion.y { macplus.mouse_edge(mut b, 1, motion.down) }
         }
         let next = b.cycles + 2816
         while b.cycles < next { macplus.step(mut c, mut b)? }
     }
 }
 
-pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str) -> u8 needs { ui.WindowHost, CursorHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, std.sys.IoError } {
+priv trait WindowGuest {
+    fn key(mut g: Self, mut held: u64, code: u64, down: bool);
+    fn release_mouse(mut g: Self);
+    fn tick_frame(mut g: Self, mut pointer: Pointer, frame: u64) fails { macplus.Fault, mac30.Fault };
+    fn pixels(mut g: Self, mut rgba: Vec<u8>);
+    fn capture(g: Self) -> Vec<u8>;
+    fn keymap(g: Self, index: u64) -> u8;
+}
+
+priv struct CompactGuest {
+    bus: macplus.Bus,
+    cpu: macplus.Cpu,
+}
+
+impl WindowGuest for CompactGuest {
+    fn key(mut g: CompactGuest, mut held: u64, code: u64, down: bool) {
+        macplus.key_change(mut g.bus, mut held, code, down)
+    }
+    fn release_mouse(mut g: CompactGuest) { macplus.mouse_button(mut g.bus, false) }
+    fn tick_frame(mut g: CompactGuest, mut pointer: Pointer, frame: u64) fails { macplus.Fault, mac30.Fault } {
+        follow(mut g.bus, mut pointer, mut g.cpu)?
+        let end = frame * 130240
+        while g.bus.cycles < end { macplus.step(mut g.cpu, mut g.bus)? }
+    }
+    fn pixels(mut g: CompactGuest, mut rgba: Vec<u8>) {
+        macplus.sync_video(mut g.bus)
+        expand_screen(g.bus.raster, mut rgba)
+    }
+    fn capture(g: CompactGuest) -> Vec<u8> { macplus.screen(g.bus) }
+    fn keymap(g: CompactGuest, index: u64) -> u8 { g.bus.ram[0x174 + index] }
+}
+
+priv struct Se30Guest {
+    bus: mac30.Bus,
+    cpu: mac30.Cpu,
+}
+
+impl WindowGuest for Se30Guest {
+    fn key(mut g: Se30Guest, mut held: u64, code: u64, down: bool) {
+        macplus.queue_adb_key(mut g.bus.keys, mut held, code, down)
+    }
+    fn release_mouse(mut g: Se30Guest) {
+        if g.bus.adb.button {
+            g.bus.adb.button = false
+            g.bus.adb.mouse_pending = true
+        }
+    }
+    fn tick_frame(mut g: Se30Guest, mut pointer: Pointer, frame: u64) fails { macplus.Fault, mac30.Fault } {
+        if pointer.active {
+            let motion = pointer_motion(mut pointer,
+                macplus.word_at(g.bus.ram, 0x832), macplus.word_at(g.bus.ram, 0x830), 3)
+            if motion.button is .Some(down) {
+                g.bus.adb.button = down
+                g.bus.adb.mouse_pending = true
+            }
+            g.bus.adb.dx += if motion.right { motion.x.to_i64() } else { 0 - motion.x.to_i64() }
+            g.bus.adb.dy += if motion.down { motion.y.to_i64() } else { 0 - motion.y.to_i64() }
+            if motion.x != 0 || motion.y != 0 { g.bus.adb.mouse_pending = true }
+        }
+        let end = frame * 260480
+        while g.bus.cycles < end { mac30.step(mut g.cpu, mut g.bus)? }
+    }
+    fn pixels(mut g: Se30Guest, mut rgba: Vec<u8>) {
+        expand_screen(mac30.frame_bits(g.bus), mut rgba)
+    }
+    fn capture(g: Se30Guest) -> Vec<u8> { mac30.screen(g.bus) }
+    fn keymap(g: Se30Guest, index: u64) -> u8 { g.bus.ram[0x174 + index] }
+}
+
+pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str) -> u8 needs { ui.WindowHost, CursorHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let b = macplus.machine(move image, model)?
     macplus.mount_disk(mut b.drive, disk)
     b.raster = Vec.filled(21888, 0)
@@ -124,6 +207,21 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str) -
         .SE => "Bloodmac — Macintosh SE",
         .SeFdhd => "Bloodmac — Macintosh SE FDHD",
     }
+    let hd = b.drive.high_density
+    let guest = CompactGuest { bus: move b, cpu: move c }
+    play_window(mut guest, title, check, hd, model == .Mac128K, false)?
+}
+
+pub fn play_se30(move image: Vec<u8>, move video: Vec<u8>, disk: [u8], check: str) -> u8 needs { ui.WindowHost, CursorHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+    let b = mac30.machine(move image, move video)?
+    if !disk.is_empty() { macplus.mount_disk(mut b.drive, disk) }
+    let c = mac30.reset(b)?
+    let hd = b.drive.high_density
+    let guest = Se30Guest { bus: move b, cpu: move c }
+    play_window(mut guest, "Bloodmac — Macintosh SE/30", check, hd, false, true)?
+}
+
+priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool) -> u8 needs { ui.WindowHost, CursorHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let sh = ui.Window.open(1024.0, 684.0 + TITLE_HEIGHT, title, .Dark, .Standard { min_w_pt: 512.0, min_h_pt: 342.0 + TITLE_HEIGHT })
     if !sh.is_open() { std.sys.Stdio.eprintln("Could not open the Blood window"); return 2 }
     defer sh.close()
@@ -135,8 +233,8 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str) -
     let p = Pointer { buttons: [] }
     let held: u64 = 0
     let frame: u64 = 0
-    let hd_check = !check.is_empty() && b.drive.high_density
-    let early_check = !check.is_empty() && model == .Mac128K
+    let hd_check = !check.is_empty() && high_density
+    let early_check = !check.is_empty() && early
     let deadline = std.perf.now_ns()
     let turbo = true
     loop {
@@ -164,19 +262,19 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str) -
             }
             if e.kind == 12 {
                 p.buttons.clear()
-                macplus.mouse_button(mut b, false)
+                guest.release_mouse()
                 p.active = false
                 p.pressed = false
-                for code in 0..59 { macplus.key_change(mut b, mut held, code, false) }
+                for code in 0..59 { guest.key(mut held, code, false) }
             }
             if e.kind == 14 || e.kind == 7 || e.kind == 8 || e.kind == 18 {
-                macplus.key_change(mut b, mut held, 55, (e.mods & 1) != 0)
-                macplus.key_change(mut b, mut held, 56, (e.mods & 2) != 0)
-                macplus.key_change(mut b, mut held, 58, (e.mods & 4) != 0)
+                guest.key(mut held, 55, (e.mods & 1) != 0)
+                guest.key(mut held, 56, (e.mods & 2) != 0)
+                guest.key(mut held, 58, (e.mods & 4) != 0)
                 if e.kind == 8 && e.b > 0 {
-                    macplus.key_change(mut b, mut held, macplus.text_key(e.b.to_u64()), true)
+                    guest.key(mut held, macplus.text_key(e.b.to_u64()), true)
                 } else if e.kind != 14 && e.b >= 0 {
-                    macplus.key_change(mut b, mut held, e.b.to_u64(), e.kind == 7)
+                    guest.key(mut held, e.b.to_u64(), e.kind == 7)
                 }
             }
         }
@@ -186,60 +284,74 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str) -
         // The optional UI regression drives the same mouse and key queues
         // without relying on desktop automation or guest memory writes.
         let open_disk = frame == (if hd_check { 7000 } else { 4600 })
-        let open_editor = !early_check && frame == (if hd_check { 8000 } else { 5600 })
+        let open_editor = !early_check && !se30 && frame == (if hd_check { 8000 } else { 5600 })
         let select_folder = early_check && frame == 5600
         if !check.is_empty() && (open_disk || open_editor || select_folder) {
             let x: i32 = if open_disk { 470 } else if select_folder { 63 } else if hd_check { 51 } else { 44 }
             let y: i32 = if open_disk { 41 } else if select_folder { 154 } else if hd_check { 224 } else { 155 }
             let original = Display { image: d.image }
-            let clicks: u64 = if select_folder { 1 } else { 2 }
+            let clicks: u64 = if select_folder || se30 { 1 } else { 2 }
             for _ in 0..clicks {
                 let host_y = TITLE_HEIGHT.to_i32() * 16 + y * 32 + 8
                 pointer_event(mut p, original, 4, x * 32 + 8, host_y)
                 pointer_event(mut p, original, 5, x * 32 + 8, host_y)
             }
         }
+        if se30 && !check.is_empty() {
+            if frame == 8000 { std.sys.Fs.write("$check.selected", guest.capture())? }
+            if frame == 8200 { guest.key(mut held, 55, true) }
+            if frame == 8212 { guest.key(mut held, 31, true) } // Command-O opens the selected startup disk.
+            if frame == 8224 {
+                if (guest.keymap(6) & 128) == 0 || (guest.keymap(3) & 128) == 0 {
+                    std.sys.Stdio.eprintln("Finder did not receive SE/30 Command-O")
+                    return 1
+                }
+                guest.key(mut held, 31, false)
+            }
+            if frame == 8236 { guest.key(mut held, 55, false) }
+            if frame == 8248 && ((guest.keymap(6) & 128) != 0 || (guest.keymap(3) & 128) != 0) {
+                std.sys.Stdio.eprintln("Finder did not receive SE/30 key releases")
+                return 1
+            }
+        }
         if early_check {
             // Finder 1.1 has no TeachText. Confirm a real keyboard inquiry
             // delivers both edges to the guest OS's KeyMap.
             let code = macplus.text_key(111)
-            let keymap = 0x174 + code / 8
+            let index = code / 8
             let mask: u8 = (1 << (code & 7)).to_u8()
-            if frame == 8000 { macplus.key_change(mut b, mut held, code, true) }
+            if frame == 8000 { guest.key(mut held, code, true) }
             if frame == 8012 {
-                if (b.ram[keymap] & mask) == 0 {
+                if (guest.keymap(index) & mask) == 0 {
                     std.sys.Stdio.eprintln("Finder did not receive the 128K key press")
                     return 1
                 }
-                macplus.key_change(mut b, mut held, code, false)
+                guest.key(mut held, code, false)
             }
-            if frame == 8024 && (b.ram[keymap] & mask) != 0 {
+            if frame == 8024 && (guest.keymap(index) & mask) != 0 {
                 std.sys.Stdio.eprintln("Finder did not receive the 128K key release")
                 return 1
             }
         }
-        if !check.is_empty() && !early_check && frame == (if hd_check { 10000 } else { 8400 }) {
+        if !check.is_empty() && !early_check && !se30 && frame == (if hd_check { 10000 } else { 8400 }) {
             let sample = "hello from bloodmac"
             for i in 0..sample.len() {
                 let code = macplus.text_key(sample.byte(i).to_u64())
-                macplus.key_change(mut b, mut held, code, true)
-                macplus.key_change(mut b, mut held, code, false)
+                guest.key(mut held, code, true)
+                guest.key(mut held, code, false)
             }
         }
         frame += 1
-        let end = frame * 130240
-        follow(mut b, mut p, mut c)?
-        while b.cycles < end { macplus.step(mut c, mut b)? }
+        guest.tick_frame(mut p, frame)?
         if turbo && frame % 16 != 0 { continue }
-        macplus.sync_video(mut b)
-        expand_screen(b.raster, mut rgba)
+        guest.pixels(mut rgba)
         d.image = sh.replace_image(d.image, rgba, 512, 342)
         if d.image.is_none() { std.sys.Stdio.eprintln("Display upload failed"); return 2 }
         scene.invalidate()
         let kind = scene.step_host_with(d, mut sh, draw_display)
         let _ = sh.present(mut scene, kind, true)
-        if !check.is_empty() && frame >= (if hd_check { 10600 } else { 9000 }) {
-            std.sys.Fs.write(check, macplus.screen(b))?
+        if !check.is_empty() && frame >= (if se30 { 9600 } else if hd_check { 10600 } else { 9000 }) {
+            std.sys.Fs.write(check, guest.capture())?
             let size = sh.pixel_size()
             let pixels: Vec<u8> = Vec.filled(size.w.to_u64() * size.h.to_u64() * 4, 0)
             let _ = sh.present_offscreen(mut scene, kind, true)

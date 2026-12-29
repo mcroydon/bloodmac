@@ -22,17 +22,11 @@
 - [x] Boot the original Macintosh SE ROM and System 6.0.5 to interactive
   Finder with ADB keyboard and mouse; verify the no-disk prompt separately.
 - [ ] Refine SE-family ADB, IWM/SWIM timing, and floppy sense behavior.
-- [ ] Bring up the SE/30 on a separate 68030/32-bit bus core, VIA2 and
-  slot-E monochrome video (with its separate 8 KiB video ROM); validate its
-  ROM, boot disk and native inputs. `pkg/mac30` executes reset, VIA1 overlay
-  removal, ROM checksum, early RAM POST, and the ASC startup register
-  sequence. Next are VIA timers and interrupts and slot-E video initialization.
-- [ ] Cut the next source release only after 128K, SE FDHD and SE/30 each
-  have their own ROM, boot-media and UI regressions passing. Then rerun CPU
-  conformance, check Apple Silicon frame pacing, and audit the source archive
-  for ROMs, media, captures, fixture payloads and generated binaries before tagging.
-- [ ] Separate CPU generations before attempting 68020/030 machines or color
-  expansion buses; do not assume compact-video timing applies to them.
+- [x] Boot the SE/30 on a separate 68030/32-bit bus core with both original
+  ROMs, slot-E video and VIA interrupts. Pin no-disk, 800K and 1.44MB boot,
+  and the 1.44MB Finder mouse and keyboard checks.
+- [ ] Expand 68030 instruction, MMU, and FPU coverage and validate SE/30
+  cycle timing independently of the compact 68000 models.
 - Measure sustained frame pacing on an M2 at 7.8336 MHz, including input
   and display costs. Preserve guest traces and frame hashes across optimizations.
 - Compare video fetches, RAM contention, audio DMA, VIA phase, interrupt
@@ -40,3 +34,17 @@
 - Refine keyboard and mouse timing. Add live audio and verify volume and disk PWM.
 - Verify Sony drive timing and add writable disk overlays with round-trip tests.
 - Add SCSI targets, serial communications and persistent PRAM.
+
+## Next source release
+
+1. Keep the original 128K, SE FDHD, and SE/30 boot and native input
+   regressions green. Run the full 68000 conformance suite separately.
+2. Measure sustained native-window frame pacing and input response on Apple
+   Silicon. Document the approximate SE/30 timing and the verified media,
+   applications, and hardware features.
+3. Set the release version, build from a clean checkout with the pinned
+   Blood toolchain, audit the source archive, and smoke-test that archive
+   with externally supplied ROMs and disks. Exclude ROMs, disk images,
+   captures, fixture payloads, and generated binaries.
+4. Review the candidate locally before tagging or publishing. Finish this
+   release before starting another group of machines.

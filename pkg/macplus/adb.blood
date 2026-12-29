@@ -43,150 +43,156 @@ pub fn adb_button(mut b: Bus, down: bool) {
     }
 }
 
-priv fn adb_response(mut b: Bus) {
-    b.adb.response.clear()
-    b.adb.pos = 0
-    let address = b.adb.command >> 4
-    let reg = b.adb.command & 3
-    if address == b.adb.keyboard_address {
+priv fn adb_response(mut a: Adb, mut keys: Vec<u8>, mut key_index: u64) {
+    a.response.clear()
+    a.pos = 0
+    let address = a.command >> 4
+    let reg = a.command & 3
+    if address == a.keyboard_address {
         if reg == 3 {
-            b.adb.response.push((0x60 | address).to_u8())
-            b.adb.response.push(2)
+            a.response.push((0x60 | address).to_u8())
+            a.response.push(2)
         } else if reg == 2 {
-            b.adb.response.push(255)
-            b.adb.response.push(255)
-        } else if reg == 0 && b.key_index < b.keys.len() {
-            b.adb.response.push(b.keys[b.key_index])
-            b.key_index += 1
-            b.adb.response.push(if b.key_index < b.keys.len() { b.keys[b.key_index] } else { 255 })
-            if b.key_index < b.keys.len() { b.key_index += 1 }
-            if b.key_index == b.keys.len() { b.keys.clear(); b.key_index = 0 }
+            a.response.push(255)
+            a.response.push(255)
+        } else if reg == 0 && key_index < keys.len() {
+            a.response.push(keys[key_index])
+            key_index += 1
+            a.response.push(if key_index < keys.len() { keys[key_index] } else { 255 })
+            if key_index < keys.len() { key_index += 1 }
+            if key_index == keys.len() { keys.clear(); key_index = 0 }
         }
-    } else if address == b.adb.mouse_address {
+    } else if address == a.mouse_address {
         if reg == 3 {
-            b.adb.response.push((0x60 | address).to_u8())
-            b.adb.response.push(1)
-        } else if reg == 0 && b.adb.mouse_pending {
-            let x = if b.adb.dx < -31 { -31 } else if b.adb.dx > 31 { 31 } else { b.adb.dx }
-            let y = if b.adb.dy < -31 { -31 } else if b.adb.dy > 31 { 31 } else { b.adb.dy }
-            b.adb.dx -= x
-            b.adb.dy -= y
-            b.adb.mouse_pending = b.adb.dx != 0 || b.adb.dy != 0
-            b.adb.response.push((mouse_delta(y).to_u64() | (if b.adb.button { 0 } else { 128 })).to_u8())
-            b.adb.response.push(mouse_delta(x))
+            a.response.push((0x60 | address).to_u8())
+            a.response.push(1)
+        } else if reg == 0 && a.mouse_pending {
+            let x = if a.dx < -31 { -31 } else if a.dx > 31 { 31 } else { a.dx }
+            let y = if a.dy < -31 { -31 } else if a.dy > 31 { 31 } else { a.dy }
+            a.dx -= x
+            a.dy -= y
+            a.mouse_pending = a.dx != 0 || a.dy != 0
+            a.response.push((mouse_delta(y).to_u64() | (if a.button { 0 } else { 128 })).to_u8())
+            a.response.push(mouse_delta(x))
         }
     }
-    b.adb.srq = (address != b.adb.keyboard_address && b.key_index < b.keys.len()) ||
-        (address != b.adb.mouse_address && b.adb.mouse_pending)
-    b.adb.timeout = b.adb.response.len() < 2
-    if b.adb.timeout {
-        b.adb.response.clear()
-        b.adb.response.push(255)
-        b.adb.response.push(255)
+    a.srq = (address != a.keyboard_address && key_index < keys.len()) ||
+        (address != a.mouse_address && a.mouse_pending)
+    a.timeout = a.response.len() < 2
+    if a.timeout {
+        a.response.clear()
+        a.response.push(255)
+        a.response.push(255)
     }
 }
 
-priv fn adb_send(mut b: Bus) {
-    b.adb.interrupt = if b.adb.pos == 0 { b.adb.timeout }
-        else if b.adb.pos == 1 { b.adb.srq }
+priv fn adb_send(mut a: Adb, mut v: Via, now: u64) {
+    a.interrupt = if a.pos == 0 { a.timeout }
+        else if a.pos == 1 { a.srq }
         else { true }
-    b.via.inputs_b = (b.via.inputs_b & 247) | (if b.adb.interrupt { 0 } else { 8 })
-    b.adb.due = b.cycles + 700
+    v.inputs_b = (v.inputs_b & 247) | (if a.interrupt { 0 } else { 8 })
+    a.due = now + 700
 }
 
 pub fn adb_lines(mut b: Bus) {
-    let pins = (b.via.output_b & b.via.direction_b) | (b.via.inputs_b & (255 ^ b.via.direction_b))
+    adb_port_lines(mut b.adb, mut b.via, mut b.keys, mut b.key_index, b.cycles)
+}
+
+pub fn adb_port_lines(mut a: Adb, mut v: Via, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    let pins = (v.output_b & v.direction_b) | (v.inputs_b & (255 ^ v.direction_b))
     let state = (pins >> 4) & 3
-    if state == b.adb.state { return }
-    b.adb.state = state
-    b.adb.interrupt = false
-    b.via.inputs_b |= 8
+    if state == a.state { return }
+    a.state = state
+    a.interrupt = false
+    v.inputs_b |= 8
     if state == 0 {
-        b.adb.phase = 1
-        b.adb.due = b.cycles + 700
-        b.adb.bus_due = 0
+        a.phase = 1
+        a.due = now + 700
+        a.bus_due = 0
     } else if state == 3 {
-        if b.adb.phase == 2 && ((b.adb.command >> 2) & 3) == 3 {
-            b.adb.autopoll = b.adb.command
-            b.adb.poll_due = b.cycles + 32000
+        if a.phase == 2 && ((a.command >> 2) & 3) == 3 {
+            a.autopoll = a.command
+            a.poll_due = now + 32000
         }
-        if b.adb.phase == 3 && b.adb.listen_count >= 2 &&
-            (b.adb.command & 3) == 3 && ((b.adb.command >> 2) & 3) == 2 {
-            let address = b.adb.command >> 4
-            let replacement = b.adb.listen_first & 15
+        if a.phase == 3 && a.listen_count >= 2 &&
+            (a.command & 3) == 3 && ((a.command >> 2) & 3) == 2 {
+            let address = a.command >> 4
+            let replacement = a.listen_first & 15
             if replacement != 0 {
-                if address == b.adb.keyboard_address { b.adb.keyboard_address = replacement }
-                if address == b.adb.mouse_address { b.adb.mouse_address = replacement }
+                if address == a.keyboard_address { a.keyboard_address = replacement }
+                if address == a.mouse_address { a.mouse_address = replacement }
             }
         }
-        b.adb.phase = 0
-        b.adb.due = 0
-    } else if b.adb.phase == 5 && state == 1 {
-        b.adb.phase = 2
-        adb_response(mut b)
-        adb_send(mut b)
-    } else if b.adb.phase == 2 {
-        if b.adb.bus_due == 0 {
-            if b.adb.response.is_empty() { adb_response(mut b) }
-            adb_send(mut b)
+        a.phase = 0
+        a.due = 0
+    } else if a.phase == 5 && state == 1 {
+        a.phase = 2
+        adb_response(mut a, mut keys, mut key_index)
+        adb_send(mut a, mut v, now)
+    } else if a.phase == 2 {
+        if a.bus_due == 0 {
+            if a.response.is_empty() { adb_response(mut a, mut keys, mut key_index) }
+            adb_send(mut a, mut v, now)
         }
-    } else if b.adb.phase == 3 {
-        b.adb.due = b.cycles + 700
+    } else if a.phase == 3 {
+        a.due = now + 700
     }
 }
 
 pub fn adb_sync(mut b: Bus) {
-    if b.adb.poll_due != 0 && b.adb.state == 3 && b.adb.phase == 0 &&
-        b.cycles >= b.adb.poll_due {
-        b.adb.poll_due = b.cycles + 86000
-        if b.adb.autopoll != 0 && (b.key_index < b.keys.len() || b.adb.mouse_pending) {
-            b.adb.command = b.adb.autopoll
-            b.adb.phase = 4
-            b.adb.interrupt = true
-            b.via.inputs_b &= 247
-            b.adb.due = b.cycles + 700
+    adb_port_sync(mut b.adb, mut b.via, mut b.keys, mut b.key_index, b.cycles)
+}
+
+pub fn adb_port_sync(mut a: Adb, mut v: Via, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    if a.poll_due != 0 && a.state == 3 && a.phase == 0 && now >= a.poll_due {
+        a.poll_due = now + 86000
+        if a.autopoll != 0 && (key_index < keys.len() || a.mouse_pending) {
+            a.command = a.autopoll
+            a.phase = 4
+            a.interrupt = true
+            v.inputs_b &= 247
+            a.due = now + 700
         }
     }
-    if b.adb.bus_due != 0 && b.cycles >= b.adb.bus_due {
-        b.adb.bus_due = 0
-        if (b.adb.phase == 2 || b.adb.phase == 0) &&
-            b.adb.state != 3 {
-            b.adb.phase = 2
-            adb_response(mut b)
-            adb_send(mut b)
+    if a.bus_due != 0 && now >= a.bus_due {
+        a.bus_due = 0
+        if (a.phase == 2 || a.phase == 0) && a.state != 3 {
+            a.phase = 2
+            adb_response(mut a, mut keys, mut key_index)
+            adb_send(mut a, mut v, now)
         }
     }
-    if b.adb.due == 0 || b.cycles < b.adb.due { return }
-    b.adb.due = 0
-    if b.adb.phase == 4 {
-        b.via.shift = b.adb.command
-        b.adb.phase = 5
-    } else if b.adb.phase == 1 {
-        b.adb.command = b.via.shift
-        b.via.shift = 255
-        let operation = (b.adb.command >> 2) & 3
-        b.adb.phase = if operation == 3 { 2 } else if operation == 2 { 3 } else { 0 }
-        b.adb.response.clear()
-        b.adb.listen_count = 0
-        if b.adb.phase == 2 { b.adb.bus_due = b.cycles + 17000 }
+    if a.due == 0 || now < a.due { return }
+    a.due = 0
+    if a.phase == 4 {
+        v.shift = a.command
+        a.phase = 5
+    } else if a.phase == 1 {
+        a.command = v.shift
+        v.shift = 255
+        let operation = (a.command >> 2) & 3
+        a.phase = if operation == 3 { 2 } else if operation == 2 { 3 } else { 0 }
+        a.response.clear()
+        a.listen_count = 0
+        if a.phase == 2 { a.bus_due = now + 17000 }
         if operation == 0 {
-            if (b.adb.command & 3) == 0 {
-                b.adb.keyboard_address = 2
-                b.adb.mouse_address = 3
+            if (a.command & 3) == 0 {
+                a.keyboard_address = 2
+                a.mouse_address = 3
             }
             // Reset holds the ADB bus low for 3 ms; Flush and reserved
             // commands still take a command time before the next phase.
-            b.adb.bus_due = b.cycles + (if (b.adb.command & 3) == 0 { 23500 } else { 15000 })
+            a.bus_due = now + (if (a.command & 3) == 0 { 23500 } else { 15000 })
         }
-    } else if b.adb.phase == 2 {
-        b.via.shift = if b.adb.pos < b.adb.response.len() {
-            b.adb.response[b.adb.pos].to_u64()
+    } else if a.phase == 2 {
+        v.shift = if a.pos < a.response.len() {
+            a.response[a.pos].to_u64()
         } else { 255 }
-        b.adb.pos += 1
-    } else if b.adb.phase == 3 {
-        if b.adb.listen_count == 0 { b.adb.listen_first = b.via.shift }
-        b.adb.listen_count += 1
-        b.via.shift = 255
+        a.pos += 1
+    } else if a.phase == 3 {
+        if a.listen_count == 0 { a.listen_first = v.shift }
+        a.listen_count += 1
+        v.shift = 255
     }
-    b.via.ifr |= 4
+    v.ifr |= 4
 }

@@ -812,7 +812,11 @@ priv fn move_operand(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
 }
 
 priv fn decimal(mut c: Cpu, lhs: u64, rhs: u64, sub: bool) -> u64 {
-    let old = c.sr
+    decimal_adjust(mut c.sr, lhs, rhs, sub)
+}
+
+pub fn decimal_adjust(mut sr: u64, lhs: u64, rhs: u64, sub: bool) -> u64 {
+    let old = sr
     let x = (old >> 4) & 1
     let raw = if sub { 512 + lhs - rhs - x } else { lhs + rhs + x }
     let low = (rhs & 15) + x
@@ -821,11 +825,10 @@ priv fn decimal(mut c: Cpu, lhs: u64, rhs: u64, sub: bool) -> u64 {
     let carry = if sub { adjusted < 512 } else { adjusted >= 160 }
     let value = (if sub && raw < 512 { adjusted - 96 }
         else if !sub && carry { adjusted + 96 } else { adjusted }) & 255
-    flags(mut c, value, 128)
-    c.sr &= 0xffef
-    if carry { c.sr |= 17 }
-    if (old & 4) == 0 { c.sr &= 0xfffb }
-    if ((raw & 128) != 0) == sub && ((value & 128) != 0) != sub { c.sr |= 2 }
+    sr = (sr & 0xffe0) | (if (value & 128) != 0 { 8 } else { 0 }) |
+        (if value == 0 && (old & 4) != 0 { 4 } else { 0 })
+    if carry { sr |= 17 }
+    if ((raw & 128) != 0) == sub && ((value & 128) != 0) != sub { sr |= 2 }
     value
 }
 

@@ -12,10 +12,13 @@ System 6.0.5 disk to Finder, with ADB mouse and keyboard input.
 Drive writes, SCSI targets and full ADB bus timing remain future work.
 The SE FDHD boots both that 800K disk and a read-only 1.44MB System 6.0.8
 Startup disk through SWIM. Both pass the TeachText mouse and keyboard check.
-The separate `pkg/mac30` SE/30 core executes reset, ROM checksum,
-early RAM POST, and the startup sound register sequence. It currently stops
-at the first VIA1 Timer 2 write; there is no audio output.
-It has not reached a no-disk prompt, disk boot, or native UI.
+The Macintosh SE/30 uses the separate `pkg/mac30` core and original main
+and built-in video ROMs. It reaches the no-disk prompt and boots both
+the 1.44MB System 6.0.8 Startup disk and the 800K System 6.0.5 Tools
+disk to Finder. The 1.44MB native-window regression selects the startup
+disk with the ADB mouse and opens it with Command-O.
+SE/30 CPU, MMU and FPU coverage is limited to the paths implemented so far;
+timing is approximate and the 68000 conformance suite does not cover it.
 There are no ROM patches or Toolbox trap replacements.
 
 ## Interactive Macintosh
@@ -34,10 +37,13 @@ sh scripts/build.sh
 ./target/bloodmac --model se-fdhd play /path/to/Macintosh-SE-FDHD.rom "/path/to/System Tools.img"
 ./target/bloodmac --model se-fdhd play /path/to/Macintosh-SE-FDHD.rom "/path/to/System 6.0.8 HD 1440K.img"
 ./target/bloodmac --model 128k play /path/to/128k.rom "/path/to/System 1.1 400K.img"
+./target/bloodmac se30-play /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System 6.0.8 HD 1440K.img"
 ```
 
 Use Blood 0.0.25 on Apple Silicon with macOS 15+ and Clang 16+.
 `blood pkg fetch` installs the locked dependencies before the frozen build.
+If a newer launcher rejects the workspace pin, set `BLOOD_TOOLCHAIN=0.0.25`
+to use the pinned toolchain explicitly.
 Startup runs accelerated for 4,400 guest frames, then targets the Plus
 refresh rate. Double-click System Tools, then TeachText, to try typing.
 Close the window to stop. The disk is **read-only**. Unsaved documents
@@ -48,9 +54,9 @@ The macOS window controls sit in a separate 36-point strip. A small AppKit
 helper (`cursor.m`) hides the host cursor over the active guest display.
 The Macintosh draws its own cursor, including text and busy cursors.
 Mouse motion feeds SCC/VIA quadrature on early models and the ADB
-transceiver on the SE. The host reads the guest's reported cursor position
+transceiver on the SE family and SE/30. The host reads the guest's reported cursor position
 to compensate for acceleration. The US keyboard uses the VIA shift register,
-directly on early models and through ADB on the SE. Extended
+directly on early models and through ADB on the SE family and SE/30. Extended
 keys, non-US layouts and shortcuts intercepted by macOS are limited.
 
 `sh tools/ui-test.sh` opens a temporary window, drives the disk and TeachText
@@ -62,6 +68,8 @@ For the SE, pass its ROM and disk to `BLOODMAC_MODEL=se sh tools/ui-test.sh`.
 Use `BLOODMAC_MODEL=se-fdhd` with either of its boot images. Use
 `BLOODMAC_MODEL=128k` with its ROM and 400K System 1.1 image to open the
 disk, select the System Folder, and verify key press/release in the guest.
+Use `BLOODMAC_MODEL=se30 sh tools/ui-test.sh` for the SE/30 Finder test.
+With custom media, pass the main ROM, video ROM, and 1.44MB disk, in that order.
 
 ## Run
 
@@ -80,7 +88,7 @@ sh tools/model-test.sh /path/to/plus-v3.rom "/path/to/System Tools.img"
 sh tools/early-test.sh /path/to/128k.rom /path/to/512k.rom /path/to/400k.img
 sh tools/se-test.sh /path/to/Macintosh-SE.rom "/path/to/System Tools.img"
 sh tools/fdhd-test.sh /path/to/Macintosh-SE-FDHD.rom "/path/to/System Tools.img" "/path/to/System 6.0.8 HD 1440K.img"
-sh tools/se30-test.sh /path/to/SE30.rom /path/to/SE30-video.rom
+sh tools/se30-test.sh /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System 6.0.8 HD 1440K.img" "/path/to/System Tools.img"
 BLOODMAC_MODEL=se sh tools/ui-test.sh /path/to/Macintosh-SE.rom "/path/to/System Tools.img"
 ```
 
@@ -117,8 +125,10 @@ hashes and compares complete PBM captures at three instruction counts:
 both original ROM no-disk prompts and System 1.1 Finder on each model.
 `tools/se-test.sh` and `tools/fdhd-test.sh` check the respective SE ROMs'
 no-disk prompts and 800K System 6.0.5 Finder. The FDHD test also checks
-1.44MB System 6.0.8 Finder. `tools/se30-test.sh` checks the experimental
-SE/30 reset path through ROM checksum via `se30-probe ROM VIDEO_ROM STEPS`.
+1.44MB System 6.0.8 Finder. `tools/se30-test.sh` checks the SE/30 POST
+checkpoint, its no-disk prompt, and both Finder boots via
+`se30-probe ROM VIDEO_ROM STEPS [PBM [DISK]]`. Omit the disk from
+`se30-play` to start the native window without media.
 
 | Instructions | Disk | Expected display |
 | ---: | --- | --- |
@@ -206,6 +216,6 @@ Keep ROMs and disks outside the source tree. Reference images for local checks:
 | [Macintosh SE original ROM (256 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `0dea05180e66fddb5f5577c89418de31b97e2d9dc6affe84871b031df8245487` |
 | [Macintosh SE FDHD ROM (256 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `bb0cb4786e2e004b701dda9bec475598bc82a4f27eb7b11e6b78dfcee1434f71` |
 | [System 6.0.8 HD Startup (raw 1.44MB)](https://archive.org/details/mac_MacOS_6.0.8) | `6861a10e435b378c17fbbfb68502dca6ce563d874bf2a575b13e3f08cd9a6c9e` |
-| [Macintosh SE/30 main ROM (256 KiB, not yet supported)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `79fae48e2d5cfde68520e46616503963f8c16430903f410514b62c1379af20cb` |
-| [Macintosh SE/30 built-in video ROM (8 KiB, not yet supported)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `8af892fd7fff89c2151bb3027f3dc61e531f24e4adb0e3face95c90daece4409` |
+| [Macintosh SE/30 main ROM (256 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `79fae48e2d5cfde68520e46616503963f8c16430903f410514b62c1379af20cb` |
+| [Macintosh SE/30 built-in video ROM (8 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `8af892fd7fff89c2151bb3027f3dc61e531f24e4adb0e3face95c90daece4409` |
 | [System 1.1 System Disk (raw 400K)](https://archive.org/details/mac-os-system-1.1-finder-1.1g-macintosh-system-disk-apr-1984-3.5-400k) | `b0a35cfb484dd91c70e5a5a16e382f1d1ec41b87b5f8ebeaddd8da643c8ce5ef` |

@@ -24,7 +24,22 @@ test "SE/30 uses 32-bit ROM overlay and does not mirror RAM across 16MB" {
     assert read(b, 0x01000000, 1)? == 255
     write(mut b, 0x01000000, 1, 0)?
     assert read(b, 0x01000000, 1)? == 255 && read(b, 1, 4)? == 0x12345678
-    assert (try read(b, 0x50000a00, 1)).is_err() // VIA1 T1 is not implemented.
+    write(mut b, 0x50000c00, 1, 17)?
+    assert read_data(mut b, 0x50f00c00, 1)? == 17
+}
+
+test "SE/30 ROM-style 24-bit table maps high aliases through short descriptors" {
+    let b = machine(Vec.filled(262144, 0), Vec.filled(8192, 0))?
+    b.overlay = false
+    write(mut b, 0x1020, 4, 0x40800019)?
+    write(mut b, 0x1038, 4, 0xfe00001d)?
+    b.crp = 0x7fff000200001000
+    b.tc = 0x80f84500
+    let access = Translation { supervisor: true }
+    assert physical(b, 0x80800620, access)? == 0x40800620
+    assert physical(b, 0x00e00100, access)? == 0xfe000100
+    access.writing = true
+    assert (try physical(b, 0x00e00100, access)).is_err()
 }
 
 test "SE/30 built-in slot E mirrors VRAM but not its separate video ROM" {
