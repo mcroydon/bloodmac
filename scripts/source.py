@@ -13,7 +13,7 @@ README_SCREENSHOT_SHA256 = "96beb687f9e43fc42eaf1d7a43b4134cf1808d2b8d3c0d8688f3
 
 ALLOWED = set("""
 .gitattributes .gitignore .githooks/pre-commit .github/workflows/ci.yml
-AGENTS.md CHANGELOG.md LICENSE README.md ROADMAP.md THIRD-PARTY-NOTICES.md
+AGENTS.md BACKLOG.md CHANGELOG.md LICENSE README.md ROADMAP.md THIRD-PARTY-NOTICES.md
 workspace.blood package.lock play.command scripts/build.sh scripts/source.py
 app/cursor.m app/main.blood app/package.blood app/vectors.blood app/window.blood
 tools/boot-test.sh tools/conformance.py tools/early-test.sh tools/extra.sha256 tools/fdhd-test.sh tools/model-test.sh tools/se-test.sh tools/se30-test.sh tools/ui-test.sh

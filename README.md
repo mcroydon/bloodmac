@@ -202,7 +202,8 @@ No coverage is implied for other addressing modes or instruction families.
 ## Development
 
 `pkg/macplus` contains the machine and its tests. `app` owns the CLI,
-native window and file access. See [ROADMAP.md](ROADMAP.md) for milestones.
+native window and file access. See [BACKLOG.md](BACKLOG.md) for upcoming work
+and [ROADMAP.md](ROADMAP.md) for completed milestones.
 
 Enable the staged source check with `git config core.hooksPath .githooks`.
 Review new files and their licenses before extending `scripts/source.py`.
@@ -217,13 +218,13 @@ Keep ROMs and disks outside the source tree. Reference images for local checks:
 
 | Image | SHA-256 |
 | --- | --- |
-| [Macintosh Plus v3](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `dd908e2b65772a6b1f0c859c24e9a0d3dcde17b1c6a24f4abd8955846d7895e7` |
+| Macintosh Plus v3 ROM | `dd908e2b65772a6b1f0c859c24e9a0d3dcde17b1c6a24f4abd8955846d7895e7` |
 | [System 6.0.5 System Tools, 800K](https://archive.org/details/apple-mac-os-6.0.5-3.5-800k.-7z) | `0ac4787916ee4dbe2193c2cd2cb720742b501c06b73e310806e96e6477a7e9e1` |
-| [Macintosh 128K original ROM (64 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `13fe8312cf6167a2bb4351297b48cc1ee29c523b788e58270434742bfeda864c` |
-| [Macintosh 512K original ROM (64 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `fe6a1ceff5b3eefe32f20efea967cdf8cd4cada291ede040600e7f6c9e2dfc0e` |
-| [Macintosh SE original ROM (256 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `0dea05180e66fddb5f5577c89418de31b97e2d9dc6affe84871b031df8245487` |
-| [Macintosh SE FDHD ROM (256 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `bb0cb4786e2e004b701dda9bec475598bc82a4f27eb7b11e6b78dfcee1434f71` |
+| Macintosh 128K original ROM (64 KiB) | `13fe8312cf6167a2bb4351297b48cc1ee29c523b788e58270434742bfeda864c` |
+| Macintosh 512K original ROM (64 KiB) | `fe6a1ceff5b3eefe32f20efea967cdf8cd4cada291ede040600e7f6c9e2dfc0e` |
+| Macintosh SE original ROM (256 KiB) | `0dea05180e66fddb5f5577c89418de31b97e2d9dc6affe84871b031df8245487` |
+| Macintosh SE FDHD ROM (256 KiB) | `bb0cb4786e2e004b701dda9bec475598bc82a4f27eb7b11e6b78dfcee1434f71` |
 | [System 6.0.8 HD Startup (raw 1.44MB)](https://archive.org/details/mac_MacOS_6.0.8) | `6861a10e435b378c17fbbfb68502dca6ce563d874bf2a575b13e3f08cd9a6c9e` |
-| [Macintosh SE/30 main ROM (256 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `79fae48e2d5cfde68520e46616503963f8c16430903f410514b62c1379af20cb` |
-| [Macintosh SE/30 built-in video ROM (8 KiB)](https://archive.org/details/Macintosh_ROMs_Collection_1990s) | `8af892fd7fff89c2151bb3027f3dc61e531f24e4adb0e3face95c90daece4409` |
+| Macintosh SE/30 main ROM (256 KiB) | `79fae48e2d5cfde68520e46616503963f8c16430903f410514b62c1379af20cb` |
+| Macintosh SE/30 built-in video ROM (8 KiB) | `8af892fd7fff89c2151bb3027f3dc61e531f24e4adb0e3face95c90daece4409` |
 | [System 1.1 System Disk (raw 400K)](https://archive.org/details/mac-os-system-1.1-finder-1.1g-macintosh-system-disk-apr-1984-3.5-400k) | `b0a35cfb484dd91c70e5a5a16e382f1d1ec41b87b5f8ebeaddd8da643c8ce5ef` |
