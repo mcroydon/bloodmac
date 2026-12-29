@@ -45,6 +45,7 @@ private/
 *.tar
 *.pbm
 *.png
+!/docs/se30-finder.png
 *.bgra
 *.wav
 *.mov

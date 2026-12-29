@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - Add a Macintosh 512Ke model with 512 KiB RAM, mirrored 128 KiB ROM,
   absent SCSI controller, and separate boot and UI regressions.
@@ -17,8 +17,9 @@
   68030 core, VIA timers, slot-E video, shared SWIM and ADB, and a
   native Finder input regression on 1.44MB.
 - Select with `--model plus|512ke|128k|512k|se|se-fdhd` (Plus remains the default).
+- Add an SE/30 Finder screenshot and document Bloodmac's experimental status.
 
-## 0.1.0 — unreleased
+## 0.1.0
 
 First Macintosh Plus source candidate for macOS on Apple Silicon.
 

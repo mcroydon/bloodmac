@@ -8,6 +8,9 @@ import re
 import subprocess
 import tarfile
 
+README_SCREENSHOT = "docs/se30-finder.png"
+README_SCREENSHOT_SHA256 = "96beb687f9e43fc42eaf1d7a43b4134cf1808d2b8d3c0d8688f3aa7a33cb241b"
+
 ALLOWED = set("""
 .gitattributes .gitignore .githooks/pre-commit .github/workflows/ci.yml
 AGENTS.md CHANGELOG.md LICENSE README.md ROADMAP.md THIRD-PARTY-NOTICES.md
@@ -15,6 +18,7 @@ workspace.blood package.lock play.command scripts/build.sh scripts/source.py
 app/cursor.m app/main.blood app/package.blood app/vectors.blood app/window.blood
 tools/boot-test.sh tools/conformance.py tools/early-test.sh tools/extra.sha256 tools/fdhd-test.sh tools/model-test.sh tools/se-test.sh tools/se30-test.sh tools/ui-test.sh
 """.split())
+ALLOWED.add(README_SCREENSHOT)
 ALLOWED.update(f"pkg/macplus/{name}.blood" for name in """
     adb bus core_tests cpu device_tests devices diagnostic floppy input mfm model package rtc rtc_tests swim
 """.split())
@@ -35,6 +39,11 @@ def checked_files():
         if name not in ALLOWED or stage != "0" or mode not in ("100644", "100755"):
             raise SystemExit(f"Unreviewed path or mode: {name!r}")
         data = git("cat-file", "blob", oid)
+        if name == README_SCREENSHOT:
+            if mode != "100644" or hashlib.sha256(data).hexdigest() != README_SCREENSHOT_SHA256:
+                raise SystemExit(f"Unreviewed README screenshot: {name}")
+            files[name] = (0o644, data)
+            continue
         if (len(data) >= 100_000 or re.search(rb"[^\t\n\r\x20-\x7e\x80-\xff]", data)
                 or re.search(rb"[A-Za-z0-9+/]{256}", data)):
             raise SystemExit(f"Binary, oversized or encoded content: {name}")
@@ -49,7 +58,7 @@ def checked_files():
 def archive(files):
     if ALLOWED != files.keys():
         raise SystemExit(f"Missing source: {sorted(ALLOWED - files.keys())}")
-    root = "bloodmac-0.1.0"
+    root = "bloodmac-0.1.1"
     path = Path("target") / f"{root}-source.tar.gz"
     path.parent.mkdir(exist_ok=True)
     with path.open("wb") as output:

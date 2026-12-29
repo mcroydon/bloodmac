@@ -45,6 +45,6 @@
 3. Set the release version, build from a clean checkout with the pinned
    Blood toolchain, audit the source archive, and smoke-test that archive
    with externally supplied ROMs and disks. Exclude ROMs, disk images,
-   captures, fixture payloads, and generated binaries.
+   test captures, fixture payloads, and generated binaries.
 4. Review the candidate locally before tagging or publishing. Finish this
    release before starting another group of machines.

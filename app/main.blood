@@ -1,6 +1,6 @@
 namespace bloodmac
 
-priv const VERSION: str = "0.1.0"
+priv const VERSION: str = "0.1.1"
 
 priv fn hex(x: u64, digits: u64) -> str {
     std.text.fmt_hex_u64_upper(x, digits)

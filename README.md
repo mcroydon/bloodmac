@@ -1,7 +1,15 @@
 # Bloodmac
 
-A compact Macintosh emulator with a native Blood 0.0.25 window and headless
-tools. The unmodified 128 KiB Plus ROM boots a read-only 800K System 6.0.5
+Bloodmac is an **experimental** classic Macintosh emulator with a native Blood
+window and headless tools. For a more fully featured, stable emulator, try
+[Infinite Mac](https://infinitemac.org/) in your browser or
+[Snow](https://github.com/twvd/snow) on your desktop.
+
+![System 6.0.8 Finder on the emulated Macintosh SE/30, with the System Startup disk window open](docs/se30-finder.png)
+
+## Supported boot configurations
+
+The unmodified 128 KiB Plus ROM boots a read-only 800K System 6.0.5
 disk to Finder on the Plus (1 MiB RAM, SCSI) and 512Ke (512 KiB, no SCSI).
 The original Macintosh 128K and 512K ROMs boot a 400K System 1.1 disk
 to Finder using the PWM-controlled spindle. The 128K passes Finder

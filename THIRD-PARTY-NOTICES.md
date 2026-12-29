@@ -15,5 +15,6 @@ includes dependency metadata only.
 
 The optional test runner fetches [SingleStepTests/m68000](https://github.com/SingleStepTests/m68000)
 fixtures (MIT, © 2024 SingleStepTests) into the user's cache. Only checksums
-and test code ship here. Apple ROMs, system software and derived captures
-are excluded. Bloodmac's license grants no rights to those materials.
+and test code ship here. Apple ROMs, system software and regression captures
+are excluded. The README includes one screenshot of System 6.0.8 running
+in Bloodmac. Bloodmac's license grants no rights to Apple's materials.
