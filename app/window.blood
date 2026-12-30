@@ -571,15 +571,25 @@ impl WindowGuest for PpcGuest {
     fn pixels(mut g: PpcGuest, mut rgba: Vec<u8>) { macppc.pdm_render_rgba(g.bus, mut rgba) }
     fn capture(g: PpcGuest) -> Vec<u8> { macppc.pdm_screen_ppm(g.bus) }
     fn keymap(g: PpcGuest, index: u64) -> u8 { macppc.peek_read8(g.cpu, g.bus, 0x174 + index.to_u32()) }
-    fn set_audio_capture(mut _g: PpcGuest, _on: bool) {}
-    fn drain_audio(mut _g: PpcGuest, mut _out: Vec<u8>) {}
+    fn set_audio_capture(mut g: PpcGuest, on: bool) {
+        g.bus.pdm.capture_audio = on
+        g.bus.pdm.audio.clear()
+    }
+    fn drain_audio(mut g: PpcGuest, mut out: Vec<u8>) {
+        for s in g.bus.pdm.audio.view_of() { out.push(s) }
+        g.bus.pdm.audio.clear()
+    }
     fn drive_empty(g: PpcGuest) -> bool { g.bus.pdm.drive.media.is_empty() }
     fn eject_floppy(mut g: PpcGuest) { macplus.eject_disk(mut g.bus.pdm.drive) }
     fn insert_floppy(mut g: PpcGuest, data: [u8]) { macplus.insert_disk(mut g.bus.pdm.drive, data) }
     fn take_serial_tx(mut g: PpcGuest) -> Vec<u8> { macplus.scc_take_tx(mut g.bus.pdm.scc, true) }
     fn push_serial_rx(mut g: PpcGuest, byte: u8) { macplus.scc_push_rx(mut g.bus.pdm.scc, true, byte) }
-    fn take_eth_tx(mut _g: PpcGuest) -> Vec<Vec<u8>> { [] }
-    fn push_eth_rx(mut _g: PpcGuest, _frame: [u8]) {}
+    fn take_eth_tx(mut g: PpcGuest) -> Vec<Vec<u8>> { macppc.mace_take_tx(mut g.bus.pdm.mace) }
+    fn push_eth_rx(mut g: PpcGuest, frame: [u8]) {
+        let _ = macppc.mace_push_rx(mut g.bus.pdm.mace, frame)
+        macppc.mace_deliver_rx(mut g.bus.pdm.mace, mut g.bus.ram, g.bus.pdm.dma_base, g.bus.pdm.model)
+        g.bus.irq_pending = macppc.pdm_update_irq(mut g.bus.pdm)
+    }
     fn save_snapshot(g: PpcGuest) -> Vec<u8> { macppc.save_state(g.cpu, g.bus) }
     fn load_snapshot(mut g: PpcGuest, data: [u8]) -> bool { macppc.load_state(mut g.cpu, mut g.bus, data) }
     fn hard_reset(mut g: PpcGuest) fails { macplus.Fault, mac30.Fault } {
@@ -986,12 +996,14 @@ pub fn play_macppc(model: macppc.Model, move rom: Vec<u8>, disk: [u8], check: st
         .PowerMac8100 => "Bloodmac — Power Macintosh 8100",
     }
     let has_cd = for m in opts.scsi_mounts.view_of() { if m.cdrom { break true } } else { false }
-    let (serial_live, _) = if check.is_empty() { open_host_io(opts, false) } else { (false, false) }
+    let has_eth = opts.ethernet || opts.eth_nat || (opts.eth_local_port != 0 && opts.eth_remote_port != 0)
+    let (serial_live, eth_live) = if check.is_empty() { open_host_io(opts, has_eth) } else { (false, false) }
+    let nat_live = check.is_empty() && opts.eth_nat
     let ram_len = b.ram.len()
-    let title = format_window_title(base_title, ram_len, b.pdm.scsi.has_targets, has_cd, false, serial_live)
+    let title = format_window_title(base_title, ram_len, b.pdm.scsi.has_targets, has_cd, has_eth, serial_live)
     let guest = PpcGuest { bus: move b, cpu: move c }
     let swaps = load_swap_disks(opts.swap_disks, true, 819200)
-    let rc = play_window(mut guest, title, check, true, false, true, gw, gh, ram_len, swaps, serial_live, false, false, true, 819200, state_path, opts.share_dir)?
+    let rc = play_window(mut guest, title, check, true, false, true, gw, gh, ram_len, swaps, serial_live, eth_live, nat_live, true, 819200, state_path, opts.share_dir)?
     if !opts.state_save_path.is_empty() {
         std.sys.Fs.write(opts.state_save_path, guest.save_snapshot())?
     }

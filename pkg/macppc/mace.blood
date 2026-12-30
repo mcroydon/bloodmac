@@ -1,0 +1,324 @@
+namespace macppc
+
+// Clean-room Am79C940 MACE Ethernet controller + AMIC Ethernet TX/RX DMA
+// for PDM Power Macintosh 6100 / 7100 / 8100.
+//
+// Physical memory map:
+// - 0x50F08000..0x50F09FFF: Ethernet Address PROM (bit-reversed MAC + XOR-FF checksum)
+// - 0x50F0A000..0x50F0BFFF: MACE registers (stride 0x10, 32 registers)
+// - 0x50F31C20: AMIC Ethernet TX DMA Control (bit 7=IFG W1C, 3=IE, 1=RUN, 0=RST; DMA IRQ #4)
+// - 0x50F32028: AMIC Ethernet RX DMA Control (bit 7=IFG W1C, 6=OVR W1C, 3=IE, 1=RUN, 0=RST; DMA IRQ #5)
+// - 0x50F32030: AMIC Ethernet RX Ring Head (0..191, hardware-updated 256-byte block index)
+// - 0x50F32034: AMIC Ethernet RX Ring Tail (0..191, software-updated 256-byte block index)
+// - 0x50F32044..0x50F32049: AMIC Ethernet TX Byte Count (BE u16 for double-buffered slots 0/1)
+//
+// AMIC DMA buffers relative to dma_base (0x50F31000):
+// - dma_base + 0x00000..0x0BFFF: 48 KiB RX ring (192 x 256-byte blocks; 8-byte header + frame + 4-byte FCS)
+// - dma_base + 0x14000..0x147FF: 2 KiB TX buffer 0
+// - dma_base + 0x14800..0x14FFF: 2 KiB TX buffer 1
+
+pub const MACE_RX_BLOCKS: u32 = 192 // 0xC0 blocks * 256 bytes = 48 KiB
+
+pub struct Mace {
+    regs: [u8; 32] = [0; 32],
+    mac: [u8; 6] = [0x08, 0x00, 0x07, 0x61, 0x00, 0x01],
+    ladrf: [u8; 8] = [0; 8],
+    padr_idx: u64 = 0,
+    ladrf_idx: u64 = 0,
+    // AMIC Ethernet DMA state
+    tx_ctrl: u32 = 0,
+    rx_ctrl: u32 = 0,
+    rx_head: u32 = 0,
+    rx_tail: u32 = 0,
+    tx_len: [u32; 2] = [0; 2],
+    tx_slot: u64 = 0,
+    tx_pending: bool = false,
+    // Host bridge packet queues (pure caps: [])
+    tx_queue: Vec<Vec<u8>> = [],
+    rx_pending: Vec<Vec<u8>> = [],
+    tx_packets: u64 = 0,
+    rx_packets: u64 = 0,
+}
+
+pub fn new_mace() -> Mace {
+    let m = Mace {}
+    // Am79C940 rev A chip ID: reg 16 (CHIPID_LO) = 0x40, reg 17 (CHIPID_HI) = 0x09
+    m.regs[16] = 0x40
+    m.regs[17] = 0x09
+    m
+}
+
+priv fn bitrev8(v: u8) -> u32 {
+    let x = v.to_u32()
+    let r: u32 = 0
+    for i in 0..8 {
+        let s = i.to_u32()
+        if ((x >> s) & 1) != 0 {
+            r |= 1 << (7 - s)
+        }
+    }
+    r
+}
+
+pub fn mace_prom_read(m: Mace, idx: u32) -> u32 {
+    let i = idx & 7
+    if i < 6 {
+        return bitrev8(m.mac[i.to_u64()])
+    }
+    if i == 6 {
+        let x: u32 = 0xff
+        for k in 0..6 {
+            x ^= bitrev8(m.mac[k])
+        }
+        return x
+    }
+    0
+}
+
+pub fn mace_reg_read(mut m: Mace, reg: u64) -> u32 {
+    let r = reg & 31
+    if r == 8 {
+        // IR (Interrupt Register): read clears pending interrupt flags
+        let v = m.regs[8].to_u32()
+        m.regs[8] = 0
+        return v
+    }
+    if r == 16 { return 0x40 }
+    if r == 17 { return 0x09 }
+    if r == 20 {
+        let v = m.ladrf[m.ladrf_idx & 7].to_u32()
+        m.ladrf_idx = (m.ladrf_idx + 1) & 7
+        return v
+    }
+    if r == 21 {
+        let idx = if m.padr_idx < 6 { m.padr_idx } else { 0 }
+        let v = m.mac[idx].to_u32()
+        m.padr_idx = (idx + 1) % 6
+        return v
+    }
+    m.regs[r].to_u32()
+}
+
+pub fn mace_reg_write(mut m: Mace, reg: u64, byte: u32) {
+    let r = reg & 31
+    let v = byte & 255
+    if r == 11 {
+        // BIUCC: bit 0 is SWRST (self-clearing)
+        if (v & 1) != 0 {
+            m.padr_idx = 0
+            m.ladrf_idx = 0
+            m.regs[8] = 0
+            m.regs[13] = 0
+        }
+        m.regs[11] = (v & 0xfe).to_u8()
+        return
+    }
+    if r == 12 {
+        // FIFOCC: FIFO reset bits 2 & 3 self-clear
+        m.regs[12] = (v & 0xf3).to_u8()
+        return
+    }
+    if r == 16 || r == 17 {
+        return
+    }
+    if r == 18 {
+        // IAC: bit 7 (ADDRCHG) self-clears immediately so ROM polling exits
+        if (v & 0x04) != 0 { m.padr_idx = 0 }
+        if (v & 0x02) != 0 { m.ladrf_idx = 0 }
+        m.regs[18] = (v & 0x7f).to_u8()
+        return
+    }
+    if r == 20 {
+        m.ladrf[m.ladrf_idx & 7] = v.to_u8()
+        m.ladrf_idx = (m.ladrf_idx + 1) & 7
+        return
+    }
+    if r == 21 {
+        let idx = if m.padr_idx < 6 { m.padr_idx } else { 0 }
+        m.mac[idx] = v.to_u8()
+        m.padr_idx = (idx + 1) % 6
+        return
+    }
+    m.regs[r] = v.to_u8()
+}
+
+pub fn mace_dma_tx_ctrl_write(mut m: Mace, byte: u32) {
+    let v = byte & 255
+    if (v & 1) != 0 {
+        // Reset TX DMA channel
+        m.tx_ctrl = 0
+        m.tx_pending = false
+        m.tx_slot = 0
+        return
+    }
+    let ifg = if (v & 0x80) != 0 { 0 } else { m.tx_ctrl & 0x80 }
+    let ctrl = (v & 0x0e) | ifg
+    m.tx_ctrl = ctrl
+    if (v & 0x02) != 0 {
+        m.tx_pending = true
+    }
+}
+
+pub fn mace_dma_rx_ctrl_write(mut m: Mace, byte: u32) {
+    let v = byte & 255
+    if (v & 1) != 0 {
+        // Reset RX DMA channel & ring pointers
+        m.rx_ctrl = 0
+        m.rx_head = 0
+        m.rx_tail = 0
+        return
+    }
+    let ifg = if (v & 0x80) != 0 { 0 } else { m.rx_ctrl & 0x80 }
+    let ovr = if (v & 0x40) != 0 { 0 } else { m.rx_ctrl & 0x40 }
+    m.rx_ctrl = (v & 0x0e) | ifg | ovr
+}
+
+pub fn mace_dma_tx_len_write(mut m: Mace, slot: u64, is_lo: bool, byte: u32) {
+    let s = slot & 1
+    let v = byte & 255
+    if is_lo {
+        m.tx_len[s] = (m.tx_len[s] & 0xff00) | v
+    } else {
+        m.tx_len[s] = (m.tx_len[s] & 0x00ff) | (v << 8)
+    }
+    m.tx_slot = s
+}
+
+pub fn mace_dma_tx_len_read(m: Mace, slot: u64, is_lo: bool) -> u32 {
+    let s = slot & 1
+    if is_lo { m.tx_len[s] & 255 } else { (m.tx_len[s] >> 8) & 255 }
+}
+
+pub fn mace_tx_irq(m: Mace) -> bool {
+    (m.tx_ctrl & 0x88) == 0x88
+}
+
+pub fn mace_rx_irq(m: Mace) -> bool {
+    (m.rx_ctrl & 0x88) == 0x88
+}
+
+pub fn mace_pump_tx(mut m: Mace, ram: [u8], dma_base: u32, model: Model) {
+    if !m.tx_pending { return }
+    m.tx_pending = false
+    let slot = m.tx_slot & 1
+    let len = (m.tx_len[slot] & 0x0fff).to_u64()
+    let pa = std.u32.wrapping_add(dma_base & 0xffff0000, (0x14000 + slot * 0x800).to_u32())
+    let base = pdm_ram_index(true, model, ram.len(), pa)
+    if len >= 14 && len <= 1518 && base + len <= ram.len() {
+        if m.tx_queue.len() < 64 {
+            let pkt: Vec<u8> = Vec.with_capacity(len)
+            for i in 0..len {
+                pkt.push(ram[base + i])
+            }
+            m.tx_queue.push(move pkt)
+        }
+        m.tx_packets += 1
+    }
+    // Mark TX complete: clear RUN, raise IFG (DMA IRQ #4 fires when IE is set)
+    m.tx_ctrl = (m.tx_ctrl & 0xfd) | 0x80
+}
+
+priv fn mace_accept_frame(m: Mace, frame: [u8]) -> bool {
+    if frame.len() < 14 { return false }
+    if (m.regs[13] & 0x80) != 0 { return true } // Promiscuous mode
+    // Broadcast or multicast (LSB of destination byte 0 set)
+    if (frame[0] & 1) != 0 { return true }
+    // Exact unicast match against MACE PADR
+    for i in 0..6 {
+        if frame[i] != m.mac[i] { return false }
+    }
+    true
+}
+
+priv fn mace_crc32(data: [u8], padded_len: u64) -> u32 {
+    let crc: u32 = 0xffffffff
+    for i in 0..padded_len {
+        let b: u32 = if i < data.len() { data[i].to_u32() } else { 0 }
+        crc ^= b
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb88320
+            } else {
+                crc >>= 1
+            }
+        }
+    }
+    crc ^ 0xffffffff
+}
+
+pub fn mace_deliver_rx(mut m: Mace, mut ram: Vec<u8>, dma_base: u32, model: Model) {
+    if m.rx_pending.is_empty() { return }
+    if (m.rx_ctrl & 0x02) == 0 || (m.regs[13] & 0x02) == 0 { return }
+    let ring_pa = dma_base & 0xffff0000
+    if ring_pa == 0 { return }
+    let ring_base = pdm_ram_index(true, model, ram.len(), ring_pa)
+    if ring_base + (MACE_RX_BLOCKS.to_u64() * 256) > ram.len() { return }
+    let delivered: u64 = 0
+    while delivered < m.rx_pending.len() {
+        let frame = m.rx_pending[delivered].view_of()
+        if !mace_accept_frame(m, frame) {
+            delivered += 1
+            continue
+        }
+        let raw_len: u64 = if frame.len() < 60 { 60 } else if frame.len() > 1514 { 1514 } else { frame.len() }
+        let total_len = raw_len + 4 // includes 4-byte FCS (Apple .ENET subtracts 18 = 14 hdr + 4 FCS)
+        let blocks = ((total_len + 8 + 255) / 256).to_u32()
+        let used = (m.rx_head + MACE_RX_BLOCKS - (m.rx_tail % MACE_RX_BLOCKS)) % MACE_RX_BLOCKS
+        if used + blocks >= MACE_RX_BLOCKS {
+            // Ring full: flag overrun and wait for guest to advance rx_tail
+            m.rx_ctrl |= 0x40
+            break
+        }
+        let fcs = mace_crc32(frame, raw_len)
+        // Write 8-byte AMIC RX header + frame payload + 4-byte FCS across 256-byte ring blocks
+        let total_bytes = 8 + total_len
+        for idx in 0..total_bytes {
+            let blk = (m.rx_head + (idx / 256).to_u32()) % MACE_RX_BLOCKS
+            let off = ring_base + blk.to_u64() * 256 + (idx % 256)
+            let b: u8 = if idx == 0 {
+                ((total_len >> 8) & 0x0f).to_u8() // upper nibble 0 = valid, no RX error
+            } else if idx == 1 {
+                (total_len & 0xff).to_u8()
+            } else if idx < 8 {
+                0
+            } else if idx < 8 + frame.len() && idx < 8 + raw_len {
+                frame[idx - 8]
+            } else if idx < 8 + raw_len {
+                0
+            } else {
+                let fi = (idx - (8 + raw_len)).to_u32()
+                ((fcs >> (fi * 8)) & 0xff).to_u8()
+            }
+            ram[off] = b
+        }
+        m.rx_head = (m.rx_head + blocks) % MACE_RX_BLOCKS
+        m.rx_ctrl |= 0x80 // raise RX IFG (DMA IRQ #5)
+        m.rx_packets += 1
+        delivered += 1
+    }
+    if delivered > 0 {
+        let rest: Vec<Vec<u8>> = []
+        for i in delivered..m.rx_pending.len() {
+            let copy: Vec<u8> = Vec.with_capacity(m.rx_pending[i].len())
+            for j in 0..m.rx_pending[i].len() { copy.push(m.rx_pending[i][j]) }
+            rest.push(move copy)
+        }
+        m.rx_pending = move rest
+    }
+}
+
+pub fn mace_take_tx(mut m: Mace) -> Vec<Vec<u8>> {
+    let out = move m.tx_queue
+    m.tx_queue = []
+    move out
+}
+
+pub fn mace_push_rx(mut m: Mace, frame: [u8]) -> bool {
+    if frame.len() < 14 || frame.len() > 1518 || m.rx_pending.len() >= 64 {
+        return false
+    }
+    let copy: Vec<u8> = Vec.with_capacity(frame.len())
+    for i in 0..frame.len() { copy.push(frame[i]) }
+    m.rx_pending.push(move copy)
+    true
+}

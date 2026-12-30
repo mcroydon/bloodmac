@@ -400,6 +400,9 @@ priv fn probe_macppc(model: macppc.Model, rom: str, limit: u64, capture: str, di
             std.sys.Stdio.eprintln("failed to load save-state ${opts.state_load_path} (incompatible model, RAM, or version)")
             return 2
         }
+        if !disk.is_empty() && !b.pdm.drive.media.is_empty() {
+            b.pdm.drive.switched = true
+        }
     }
     macppc.run(mut c, mut b, limit)
     if !capture.is_empty() {
@@ -414,7 +417,7 @@ priv fn probe_macppc(model: macppc.Model, rom: str, limit: u64, capture: str, di
     if !opts.scsi_overlay_path.is_empty() && !scsi_base.is_empty() && b.pdm.scsi.dirty {
         std.sys.Fs.write(opts.scsi_overlay_path, macplus.export_scsi_overlay(b.pdm.scsi, scsi_base))?
     }
-    std.sys.Stdio.write_out("instructions=$limit PC=${hex(c.pc.to_u64(),8)} MSR=${hex(c.msr.to_u64(),8)} io=${b.pdm.io_hits} scsi_reads=${b.pdm.scsi.reads + b.pdm.scsi1.reads} last_io=${hex(b.pdm.last_io_addr.to_u64(),8)}\n")?
+    std.sys.Stdio.write_out("instructions=$limit PC=${hex(c.pc.to_u64(),8)} MSR=${hex(c.msr.to_u64(),8)} io=${b.pdm.io_hits} scsi_reads=${b.pdm.scsi.reads + b.pdm.scsi1.reads} floppy_reads=${b.pdm.drive.reads} last_io=${hex(b.pdm.last_io_addr.to_u64(),8)}\n")?
     0
 }
 
@@ -692,7 +695,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     else { .Se30 }
                 return play_mac30(m30, read_bounded(args[1], MAX_ROM_BYTES)?, read_bounded(args[2], MAX_VIDEO_ROM_BYTES)?, disk, capture, opts)?
             } else if args.len() == 1 && args[0] == "launch" {
-                return run_launcher(opts)?
+                return run_launcher(move opts)?
             } else if args.len() == 1 && args[0] == "bench" {
                 benchmark()?
             } else if args.len() == 2 && args[0] == "rom" {

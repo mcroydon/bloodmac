@@ -758,3 +758,68 @@ test "End-to-end Quadra 800 SONIC DMA and IIci NuBus DP8390 exchange ARP, DHCP, 
         assert mac30.read(ci, 0xfa000604 + 22, 1)? == 0x52 && mac30.read(ci, 0xfa000604 + 27, 1)? == 0x02
     }
 }
+
+test "End-to-end Power Macintosh 6100 MACE DMA exchanges ARP and DHCP with NatRouter" {
+    let b = macppc.new_pdm_bus(.PowerMac6100, 1048576, Vec.filled(4096, 0))
+    let r = new_nat_router(true)
+    // 1. Ethernet Address PROM checksum XORs to 0xFF (verified by Apple PDM .ENET driver)
+    let xsum: u32 = 0
+    for i in 0..8 {
+        xsum ^= macppc.phys_read8(mut b, 0x50f08001 + (i.to_u32() << 4))
+    }
+    assert xsum == 0xff
+    // 2. Verify MACE Am79C940 chip ID (0x0940) and BIUCC/IAC self-clearing reset & address load
+    assert macppc.phys_read8(mut b, 0x50f0a100) == 0x40
+    assert macppc.phys_read8(mut b, 0x50f0a110) == 0x09
+    macppc.phys_write8(mut b, 0x50f0a0b0, 0x01) // BIUCC SWRST
+    assert (macppc.phys_read8(mut b, 0x50f0a0b0) & 1) == 0
+    macppc.phys_write8(mut b, 0x50f0a120, 0x80) // IAC ADDRCHG
+    assert (macppc.phys_read8(mut b, 0x50f0a120) & 0x80) == 0
+    macppc.phys_write8(mut b, 0x50f0a120, 0x04) // IAC PHYADDR
+    let pmac: [u8; 6] = [0x08, 0x00, 0x07, 0x61, 0x00, 0x01]
+    for i in 0..6 { macppc.phys_write8(mut b, 0x50f0a150, pmac[i].to_u32()) }
+    // 3. Configure AMIC DMA base at 0x00020000, enable MACE TX/RX (MACCC=0x03) and RX DMA (0x8A)
+    macppc.phys_write32(mut b, 0x50f31000, 0x00020000)
+    macppc.phys_write8(mut b, 0x50f32028, 0x01) // RX DMA reset
+    macppc.phys_write8(mut b, 0x50f32028, 0x8a) // RX DMA RUN | IE
+    macppc.phys_write8(mut b, 0x50f32034, 0x00) // RX tail = 0
+    macppc.phys_write8(mut b, 0x50f0a0d0, 0x03) // MACCC = ENXMT | ENRCV
+    // 4. Write DHCP DISCOVER into TX buffer 0 (dma_base + 0x14000 = 0x00034000) and trigger TX DMA
+    let dp: Vec<u8> = Vec.filled(260, 0)
+    dp[0] = 1; dp[1] = 1; dp[2] = 6; wr32(mut dp, 4, 0x6100cafe)
+    for i in 0..6 { dp[28 + i] = pmac[i] }
+    dp[236] = 99; dp[237] = 130; dp[238] = 83; dp[239] = 99
+    dp[240] = 53; dp[241] = 1; dp[242] = 1; dp[243] = 255
+    let disc = build_udp_frame(mut r, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 0, 68, 0xffffffff, 67, dp.view_of())
+    for i in 0..6 { disc[6 + i] = pmac[i] }
+    for i in 0..disc.len() { b.ram[0x34000 + i] = disc[i] }
+    macppc.phys_write8(mut b, 0x50f32044, ((disc.len() >> 8) & 0xff).to_u32())
+    macppc.phys_write8(mut b, 0x50f32045, (disc.len() & 0xff).to_u32())
+    macppc.phys_write8(mut b, 0x50f31c20, 0x8a) // TX DMA RUN | IE | clear IFG
+    // Verify DMA IRQ #4 (dma_ifr0 bit 4 = 0x10) raised and acked cleanly
+    assert (macppc.phys_read8(mut b, 0x50f2a008) & 0x10) != 0
+    macppc.phys_write8(mut b, 0x50f31c20, 0x80) // ISR ack clears IFG
+    assert (macppc.phys_read8(mut b, 0x50f2a008) & 0x10) == 0
+    // 5. Feed TX packet to NatRouter -> DHCP OFFER -> deliver via MACE RX DMA into 0x00020000 ring
+    let p_tx = macppc.mace_take_tx(mut b.pdm.mace)
+    assert p_tx.len() == 1 && p_tx[0].len() == disc.len()
+    let offer = nat_handle_local(mut r, p_tx[0].view_of())
+    assert offer is .Some(_)
+    if offer is .Some(rep) {
+        assert macppc.mace_push_rx(mut b.pdm.mace, rep.view_of())
+        macppc.mace_deliver_rx(mut b.pdm.mace, mut b.ram, b.pdm.dma_base, b.pdm.model)
+        b.irq_pending = macppc.pdm_update_irq(mut b.pdm)
+        // Verify DMA IRQ #5 (dma_ifr0 bit 5 = 0x20), rx_head advanced, 8-byte AMIC header + payload + 4-byte FCS
+        assert (macppc.phys_read8(mut b, 0x50f2a008) & 0x20) != 0
+        let rx_head = macppc.phys_read8(mut b, 0x50f32030)
+        assert rx_head >= 2
+        let hdr_len = (b.ram[0x20000].to_u64() << 8) | b.ram[0x20001].to_u64()
+        assert (hdr_len & 0xf000) == 0 && (hdr_len & 0x0fff) == rep.len() + 4
+        // Payload starts at offset +8 (Apple .ENET PEA 8(A0)): BOOTP reply = 2, offered IP = NAT_GUEST_IP
+        assert b.ram[0x20008 + 42] == 2 && rd32(b.ram.view_of(), 0x20008 + 42 + 16) == NAT_GUEST_IP
+        // Software acks RX DMA IRQ and advances rx_tail
+        macppc.phys_write8(mut b, 0x50f32028, 0x8a)
+        macppc.phys_write8(mut b, 0x50f32034, rx_head)
+        assert (macppc.phys_read8(mut b, 0x50f2a008) & 0x20) == 0
+    }
+}

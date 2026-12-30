@@ -1335,15 +1335,26 @@ priv fn advance_timers(mut c: Cpu, mut b: Bus) {
     } else {
         c.rtcl = next_rtcl
     }
-    // Decrementer: MSB 0 -> 1 transition latches pending decrementer exception.
+    // Decrementer: on PowerPC 601, DEC counts in nanoseconds (1 GHz nominal, 128ns ticks).
+    // On PDM machines, step DEC by model ns/instruction so Apple's booter measures true
+    // 6100/60 (<=60 MHz -> BoxFlag 0x45), 7100/66 (60..73 MHz -> 0x6A), and 8100/80 (73..100 MHz -> 0x3B).
+    let dec_step: u32 = if !b.is_pdm {
+        1
+    } else {
+        match b.pdm.model {
+            .PowerMac6100 => 16,
+            .PowerMac7100 => 13,
+            .PowerMac8100 => 11,
+        }
+    }
     let old_dec = c.dec
-    let new_dec = std.u32.wrapping_sub(old_dec, 1)
+    let new_dec = std.u32.wrapping_sub(old_dec, dec_step)
     c.dec = new_dec
     if (old_dec & 0x80000000) == 0 && (new_dec & 0x80000000) != 0 {
         c.dec_pending = true
     }
     if b.is_pdm && (b.cycles & 63) == 0 {
-        b.irq_pending = pdm_sync(mut b.pdm, b.cycles)
+        b.irq_pending = pdm_sync(mut b.pdm, mut b.ram, b.cycles)
     }
 }
 

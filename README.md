@@ -103,12 +103,15 @@ desktop, compact, and portable Macs:
   `pm7100-play` / `pm7100-probe`, `pm8100-play` / `pm8100-probe`): clean-room
   `pkg/macppc` **PowerPC 601** 32-bit CPU/FPU/MMU (601 unified BATs, 16 segment
   registers, primary/secondary HTAB walker, O(1) generation-tagged software TLB,
-  IEEE-754 FPU, POWER/601 legacy ops) running the unmodified 4 MiB Apple PDM ROM
-  (`9FEB69B3`) through Apple's Nanokernel and built-in 68LC040 emulator, HMC,
+  IEEE-754 FPU, POWER/601 legacy ops, calibrated 60/66/80 MHz `DEC` clock)
+  running the unmodified 4 MiB Apple PDM ROM (`9FEB69B3`) through Apple's
+  Nanokernel and built-in 68LC040 emulator, HMC SIMM bank RAM (up to **128 MiB**),
   AMIC Mode 1 edge-triggered IRQ controller, CUDA, Ariel II RAMDAC + DRAM video
-  (`640×480` / `832×624` 1/2/4/8/16bpp via `--monitor 13|16`), SWIM3, NCR 53C96
-  ESP SCSI + AMIC SCSI DMA (and dual Fast SCSI-2 on Power Mac 8100), up to
-  **128 MiB RAM**, save/load snapshots, and full-color **Mac OS 7.5.3** Finder
+  (`640×480` / `832×624` 1/2/4/8/16bpp via `--monitor 13|16`), **AWACS** stereo
+  sound DMA, **Am79C940 MACE** Ethernet + AMIC TX/RX DMA (`--eth-nat` & AFP 2.2),
+  **SWIM3** 800K GCR & 1.44MB MFM floppy DMA, NCR 53C96 ESP SCSI + AMIC SCSI
+  DMA (and dual Fast SCSI-2 on Power Mac 8100), save/load snapshots, and
+  full-color **Mac OS 7.5.3** and Universal PowerPC **Mac OS 8.1** Finder
   (`tools/pm6100-test.sh`).
 
 Both Macintosh Plus and Macintosh SE/30 also boot directly to Finder from an
@@ -157,9 +160,9 @@ sh scripts/build.sh
 ./target/bloodmac --ram 16m --scsi "/path/to/MacOS 8.1.dsk" q700-play "/path/to/Macintosh PowerBook 140-170.rom"
 ./target/bloodmac --ram 16m --scsi "/path/to/MacOS 8.1.dsk" q650-play "/path/to/Macintosh Quadra 800.rom"
 ./target/bloodmac --ram 16m --monitor 16 --scsi "/path/to/MacOS 8.1.dsk" q800-play "/path/to/Macintosh Quadra 800.rom"
-./target/bloodmac --ram 16m --scsi "/path/to/System 7.5.3 HD.img" pm6100-play "/path/to/Power Macintosh 6100.rom"
-./target/bloodmac --ram 16m --scsi "/path/to/System 7.5.3 HD.img" pm7100-play "/path/to/Power Macintosh 6100.rom"
-./target/bloodmac --ram 16m --scsi "/path/to/System 7.5.3 HD.img" pm8100-play "/path/to/Power Macintosh 6100.rom"
+./target/bloodmac --ram 32m --scsi-cd "/path/to/Mac OS 8.1.iso" --eth-nat pm6100-play "/path/to/Power Macintosh 6100.rom"
+./target/bloodmac --ram 32m --scsi-cd "/path/to/Mac OS 8.1.iso" --eth-nat pm7100-play "/path/to/Power Macintosh 6100.rom"
+./target/bloodmac --ram 32m --scsi-cd "/path/to/Mac OS 8.1.iso" --eth-nat pm8100-play "/path/to/Power Macintosh 6100.rom"
 ./target/bloodmac --ram 16m --video-rom /path/to/Display-Card-8-24.rom --monitor 13 --scsi "/path/to/System 7.5.3 HD.img" iici-play "/path/to/Macintosh IIci.rom"
 ```
 
@@ -167,7 +170,7 @@ Optional device flags before any subcommand: `--ram 1m|2m|4m|6m|8m|10m|16m|36m|6
 (configurable RAM: 1/2/4m on Plus/SE/Classic, 2/4/6m on Classic II, 2/4/6/8m on
 PowerBook 100/140/170, 2/4/6/8/10m on LC II/Color Classic, 4/8/16m/36m on
 LC III/Color Classic II, 4/8/16m on SE/30/Mac II/IIcx/IIx/IIci/IIsi,
-4/8/16/32/64/128m on IIfx and Quadra 700/650/800), `--video-rom PATH` (plug a 4 KiB Toby or
+4/8/16/32/64/128m on IIfx, Quadra 700/650/800/900/950, and Power Macintosh 6100/7100/8100), `--video-rom PATH` (plug a 4 KiB Toby or
 32 KiB Apple Display Card 8•24 ROM into NuBus Slot 9 on Mac II/IIx/IIcx/IIci/IIsi/IIfx),
 `--monitor 12|13|16|21` (12" 512×384 or 13" 640×480 on LC II/LC III; 12"/13"/16"
 832×624/21" 1152×870 on Quadra 700/650/800 or Display Card 8•24), `--state PATH` /
@@ -189,8 +192,9 @@ directly onto the Classic Mac desktop), `--serial-loopback` / `--serial-pty` /
 TCP bridge; Level 4 SCC interrupts and SDLC LocalTalk handshaking allow
 unmodified System 7.1–7.5.5 disks to boot with AppleTalk active), `--ethernet`
 / `--eth-udp LOCAL:REMOTE` (NuBus Slot A DP8390 Ethernet on Mac
-II/IIx/IIcx/IIci/IIsi/IIfx and onboard DP83932C SONIC DMA on Quadra
-700/650/800 with optional `127.0.0.1` UDP packet bridge), and `--eth-nat`
+II/IIx/IIcx/IIci/IIsi/IIfx, onboard DP83932C SONIC DMA on Quadra
+700/650/800/900/950 & PowerBook 520c/540c, and onboard Am79C940 MACE + AMIC DMA
+on Power Macintosh 6100/7100/8100 with optional `127.0.0.1` UDP packet bridge), and `--eth-nat`
 (zero-setup user-mode Ethernet NAT router: ARP, BOOTP/DHCP assigning
 `10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`, ICMP ping, UDP/DNS proxy,
 and TCP NAT proxy — no root or tun/tap required). In the interactive window, a
@@ -205,7 +209,7 @@ Disk Copy 4.2 (`.image`) floppy file onto the window to insert it immediately;
 guest resolution changes dynamically resize the display buffer. Run
 `./target/bloodmac launch` (or double-click `play.command`) to open the native
 macOS Machine Launcher, which auto-discovers ROMs and boot disks in
-`~/Library/Caches/bloodmac` (or `$BLOODMAC_MEDIA`) across all 25 classic Macs
+`~/Library/Caches/bloodmac` (or `$BLOODMAC_MEDIA`) across all 32 classic Macs
 and remembers your last-used machine, RAM, monitor, NAT, and share-folder
 configuration.
 
@@ -274,6 +278,9 @@ sh tools/pb-test.sh "/path/to/Macintosh PowerBook 140-170.rom" "/path/to/MacOS 7
 sh tools/iifx-test.sh "/path/to/Macintosh IIfx.rom" /path/to/Display-Card-8-24.rom "/path/to/System 6.0.8 HD 1440K.img" "/path/to/MacOS 7.0.1 Compilation HD1.img" "/path/to/System 7.5.3 HD.img"
 sh tools/q700-test.sh "/path/to/Macintosh PowerBook 140-170.rom" "/path/to/System 7.5.3 HD.img" "/path/to/MacOS 8.1.dsk"
 sh tools/q800-test.sh "/path/to/Macintosh Quadra 800.rom" "/path/to/System 7.5.3 HD.img" "/path/to/MacOS 8.1.dsk"
+sh tools/q900-test.sh "/path/to/Macintosh PowerBook 140-170.rom" "/path/to/Macintosh Quadra 950.rom" "/path/to/System 7.5.3 HD.img" "/path/to/MacOS 8.1.dsk"
+sh tools/pb500-test.sh "/path/to/Macintosh PowerBook 520-540.rom" "/path/to/System 7.5.3 HD.img" "/path/to/MacOS 8.1.dsk"
+sh tools/pm6100-test.sh "/path/to/Power Macintosh 6100.rom" "/path/to/System 7.5.3 HD.img" "/path/to/Mac OS 8.1.iso"
 sh tools/video824-test.sh "/path/to/Macintosh IIci.rom" /path/to/SE30.rom /path/to/Display-Card-8-24.rom "/path/to/MacOS 7.0.1 Compilation HD1.img" "/path/to/System 7.5.3 HD.img"
 sh tools/scsi-test.sh /path/to/plus-v3.rom /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System Tools.img"
 sh tools/sys7-test.sh "/path/to/MacOS 7.0.1 Compilation HD1.img"

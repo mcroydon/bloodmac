@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.3.1
+
+- Add **PDM AWACS Audio DMA & Live Sound** (`pkg/macppc/pdm.blood`,
+  `app/window.blood`): full AWACS registers (`0x50F14000..1F`), AMIC Sound-Out
+  DMA (`0x50F320C0`, DMA IRQ #8), and 16-bit big-endian stereo downsampling to
+  22.05 kHz live CoreAudio output for Power Macintosh startup chimes and alerts.
+- Add **PDM Am79C940 MACE Ethernet + AMIC DMA + `--eth-nat` / AFP 2.2**
+  (`pkg/macppc/mace.blood`, `app/window.blood`, `app/launcher.blood`,
+  `app/net.blood`): bit-reversed Ethernet Address PROM (`0x50F08000` with
+  XOR-FF checksum), Am79C940 MACE controller (`0x50F0A000`, chip ID `0x0940`),
+  AMIC TX DMA (`0x50F31C20`, DMA IRQ #4), and 48 KiB RX ring DMA
+  (`0x50F32028..34`, DMA IRQ #5 with 8-byte AMIC header + CRC-32 FCS), wired
+  into `--eth-nat`, `--eth-udp`, AFP 2.2 (`10.0.2.2:548`), and the Native
+  Launcher, with an end-to-end ARP/DHCP `NatRouter` test.
+- Add **PDM SWIM3 Floppy Media Support** (`pkg/macppc/swim3.blood`,
+  `pkg/macplus/floppy.blood`, `pkg/macppc/ppc_tests.blood`): full SWIM3
+  register set (`0x50F16000` stride `0x200`), Sony SuperDrive sense/strobe,
+  async seek/sector completion via VIA2 bit 5 IRQ, and AMIC Floppy DMA
+  (`0x50F32060..68`, DMA IRQ #6) supporting both **1.44MB MFM** and **800K GCR**
+  (hardware 8-to-6 nibble decode) mounting live onto Finder.
+- Add **Universal PowerPC Mac OS 8.1 Support on Power Macintosh 6100, 7100 &
+  8100** (`pkg/macppc/cpu.blood`, `pkg/macppc/bus.blood`, `pkg/macppc/mmu.blood`,
+  `pkg/macppc/state.blood`, `pkg/macplus/state.blood`, `app/launcher.blood`):
+  - Calibrated PowerPC 601 `DEC` clock stepping (`BoxFlag` `0x45` 6100/60,
+    `0x6A` 7100/66, `0x3B` 8100/80) so Apple's Universal Mac OS 8.1 CD boots on
+    all three PDM models.
+  - Implemented true PDM HMC physical RAM bank mapping (8 MiB Bank 0 + 6100
+    `0x08000000` / 7100–8100 `0x01000000+` SIMM banks up to **128 MiB**) across
+    CPU, MMU, and all 4 AMIC DMA engines.
+  - Added full in-flight SCSI bus state serialization (`save_scsi_state` /
+    `load_scsi_state`) for bit-exact Power Mac save/load + `--scsi-overlay`
+    round-trips.
+  - Added `.iso`/`.toast`/`.cdr` CD-ROM discovery (defaulting Power Macs to
+    32 MiB RAM) in the Native Launcher, and pinned deterministic **Mac OS 8.1**
+    Platinum Finder + 1.44MB/800K SWIM3 floppy mount regressions in
+    `tools/pm6100-test.sh`.
+
 ## 0.3.0
 
 - Add clean-room **`pkg/macppc` PowerPC 601 CPU, FPU & MMU (`caps: []`)**:

@@ -1,0 +1,343 @@
+namespace macppc
+
+// Clean-room Apple SWIM3 floppy controller + AMIC Floppy DMA
+// for PDM Power Macintosh 6100 / 7100 / 8100.
+//
+// Physical memory map:
+// - 0x50F16000..0x50F17FFF: SWIM3 registers (16 regs at 0x200 stride)
+// - 0x50F32060..0x50F32063: AMIC Floppy DMA Address (resets to dma_base + 0x15000)
+// - 0x50F32064..0x50F32065: AMIC Floppy DMA Byte Count (BE u16)
+// - 0x50F32068: AMIC Floppy DMA Control (bit 7=IFG W1C, 6=DIR, 3=IE, 1=RUN, 0=RST; DMA IRQ #6)
+// - VIA2 IFR bit 5 (0x20): SWIM3 interrupt ((intr & intr_enable) != 0)
+
+pub struct Swim3 {
+    data: u32 = 0,
+    timer: u32 = 0,
+    error: u32 = 0,
+    param: u32 = 0,
+    select: u32 = 0,
+    setup: u32 = 0,
+    control: u32 = 0,
+    intr: u32 = 0,
+    nseek: u32 = 0,
+    ctrack: u32 = 0,
+    csect: u32 = 0,
+    cside: u32 = 0,
+    sector: u32 = 0,
+    nsect: u32 = 0,
+    intr_enable: u32 = 0,
+    cur_sector: u64 = 0,
+    // AMIC Floppy DMA registers (0x50F32060..0x50F32068)
+    dma_addr: u32 = 0,
+    dma_cnt: u32 = 0,
+    dma_ctrl: u32 = 0,
+    pending_op: u32 = 0, // 0=idle, 1=seek, 2=action, 3=timer
+    pending_due: u64 = 0,
+}
+
+pub fn swim3_irq(s: Swim3) -> bool {
+    (s.intr & s.intr_enable & 0x3f) != 0
+}
+
+pub fn swim3_dma_irq(s: Swim3) -> bool {
+    (s.dma_ctrl & 0x88) == 0x88
+}
+
+priv fn swim3_sector_offset(d: macplus.Drive, track: u64, head: u64, sec: u64) -> Option<u64> {
+    if track >= 80 || head >= d.sides || d.raw.is_empty() {
+        return .None
+    }
+    if d.high_density {
+        if sec < 1 || sec > 18 { return .None }
+        let off = (track * 2 + head) * 9216 + (sec - 1) * 512
+        if off + 512 <= d.raw.len() { return .Some(off) }
+        return .None
+    }
+    let zone = track / 16
+    let count = 12 - zone
+    if sec >= count { return .None }
+    let base = 8 * zone * (25 - zone) * d.sides + (d.sides * (track & 15) + head) * count
+    let off = (base + sec) * 512
+    if off + 512 <= d.raw.len() { return .Some(off) }
+    .None
+}
+
+priv const SWIM3_GCR_TABLE: [u8; 64] = [
+    0x96,0x97,0x9a,0x9b,0x9d,0x9e,0x9f,0xa6,0xa7,0xab,0xac,0xad,0xae,0xaf,0xb2,0xb3,
+    0xb4,0xb5,0xb6,0xb7,0xb9,0xba,0xbb,0xbc,0xbd,0xbe,0xbf,0xcb,0xcd,0xce,0xcf,0xd3,
+    0xd6,0xd7,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf,0xe5,0xe6,0xe7,0xe9,0xea,0xeb,0xec,
+    0xed,0xee,0xef,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff,
+]
+
+priv fn swim3_gcr_decode6(b: u8) -> u8 {
+    for i in 0..64 {
+        if SWIM3_GCR_TABLE[i] == b { return i.to_u8() }
+    }
+    0
+}
+
+priv fn swim3_gcr_media_offset(d: macplus.Drive, track: u64, head: u64, sec: u64) -> Option<u64> {
+    if d.high_density || track >= 80 || head >= d.sides || d.media.is_empty() {
+        return .None
+    }
+    let zone = track / 16
+    let count = 12 - zone
+    if sec >= count { return .None }
+    let slot: u64 = 0
+    for s in 0..count {
+        let id = s / 2 + (s & 1) * ((count + 1) / 2)
+        if id == sec { slot = s; break }
+    }
+    let base = 8 * zone * (25 - zone) * d.sides + (d.sides * (track & 15) + head) * count
+    let m_off = (base + slot) * 765 + 57 // starts at table[sec_id] right after D5 AA AD
+    if m_off + 704 <= d.media.len() { return .Some(m_off) }
+    .None
+}
+
+priv fn swim3_sectors_on_track(d: macplus.Drive) -> u64 {
+    if d.high_density { 18 } else { 12 - (d.track / 16) }
+}
+
+pub fn swim3_reg_read(mut s: Swim3, d: macplus.Drive, reg: u64, cycles: u64) -> u32 {
+    let r = reg & 15
+    match r {
+        0 => s.data & 255,
+        1 => s.timer & 255,
+        2 => {
+            let e = s.error & 255
+            s.error = 0
+            e
+        },
+        3 => s.param & 255,
+        4 => s.select & 255,
+        5 => s.setup & 255,
+        6 => s.control & 255,
+        7 => {
+            // Status register: bit 2 = Sony SuperDrive SENSE line (1 = high / no drive / no disk).
+            let internal = (s.control & 0x02) != 0
+            let sel = ((s.control >> 5) & 1).to_u64()
+            let sense_reg = ((s.select & 7).to_u64() << 1) | sel
+            let high = !internal || macplus.sense(d, sense_reg, cycles)
+            (s.control & 0xfb) | (if high { 0x04 } else { 0 })
+        },
+        8 => {
+            let v = s.intr & 0x3f
+            s.intr = 0
+            v
+        },
+        9 => s.nseek & 255,
+        10 => s.ctrack & 255,
+        11 => s.csect & 255,
+        12 => s.cside & 255,
+        13 => s.sector & 255,
+        14 => s.nsect & 255,
+        15 => s.intr_enable & 0x3f,
+        _ => 0,
+    }
+}
+
+pub fn swim3_reg_write(mut s: Swim3, mut d: macplus.Drive, reg: u64, byte: u32, cycles: u64) {
+    let r = reg & 15
+    let v = byte & 255
+    match r {
+        0 => { s.data = v },
+        1 => {
+            s.timer = v
+            if v == 0 {
+                s.intr |= 0x01
+            } else if s.pending_op == 0 {
+                s.pending_op = 3
+                s.pending_due = cycles + 2000
+            }
+        },
+        2 => { s.error = 0 },
+        3 => { s.param = v },
+        4 => {
+            let old_lstrb = (s.select & 0x08) != 0
+            s.select = v
+            let new_lstrb = (v & 0x08) != 0
+            let internal = (s.control & 0x02) != 0
+            if internal && !old_lstrb && new_lstrb {
+                let sel = ((s.control >> 5) & 1).to_u64()
+                let strobe_reg = ((v & 7).to_u64() << 1) | sel
+                macplus.strobe(mut d, strobe_reg, cycles)
+            }
+        },
+        5 => { s.setup = v },
+        6 => {
+            // Write to control_zero clears bits in control
+            s.control &= v ^ 255
+        },
+        7 => {
+            // Write to control_one sets bits in control.
+            // Schedule seek/action completion asynchronously so ROM's SWIM3 wait helper
+            // returns cleanly before the VIA2 bit 5 ISR fires!
+            s.control |= v
+            if (v & 0x80) != 0 {
+                s.pending_op = 1
+                s.pending_due = cycles + 2000
+            }
+            if (v & 0x08) != 0 {
+                s.pending_op = 2
+                s.pending_due = cycles + 2000
+            }
+        },
+        8 => { s.intr &= v ^ 255 },
+        9 => { s.nseek = v },
+        10 => { s.ctrack = v },
+        11 => { s.csect = v },
+        12 => { s.cside = v },
+        13 => { s.sector = v },
+        14 => { s.nsect = v },
+        15 => { s.intr_enable = v & 0x3f },
+        _ => {},
+    }
+}
+
+pub fn swim3_dma_read(s: Swim3, roff: u32) -> u32 {
+    if roff < 4 {
+        let shift = (3 - roff) * 8
+        return (s.dma_addr >> shift) & 255
+    }
+    if roff == 4 { return (s.dma_cnt >> 8) & 255 }
+    if roff == 5 { return s.dma_cnt & 255 }
+    if roff == 8 { return s.dma_ctrl & 255 }
+    0
+}
+
+pub fn swim3_dma_write(mut s: Swim3, roff: u32, byte: u32, dma_base: u32) {
+    let v = byte & 255
+    if roff < 4 {
+        let shift = (3 - roff) * 8
+        let mask: u32 = 255 << shift
+        s.dma_addr = (s.dma_addr & (mask ^ 0xffffffff)) | (v << shift)
+        return
+    }
+    if roff == 4 {
+        s.dma_cnt = (s.dma_cnt & 0x00ff) | (v << 8)
+        return
+    }
+    if roff == 5 {
+        s.dma_cnt = (s.dma_cnt & 0xff00) | v
+        return
+    }
+    if roff == 8 {
+        if (v & 1) != 0 {
+            // Reset AMIC Floppy DMA channel -> default buffer at dma_base + 0x15000 (44 KiB = 0xB000)
+            s.dma_addr = std.u32.wrapping_add(dma_base & 0xffff0000, 0x15000)
+            s.dma_cnt = 0
+            s.dma_ctrl = 0
+            return
+        }
+        let ifg = if (v & 0x80) != 0 { 0 } else { s.dma_ctrl & 0x80 }
+        s.dma_ctrl = (v & 0x4e) | ifg
+    }
+}
+
+pub fn swim3_tick(mut s: Swim3, mut d: macplus.Drive, mut ram: Vec<u8>, model: Model, cycles: u64) {
+    if s.pending_op == 0 || cycles < s.pending_due { return }
+    let op = s.pending_op
+    s.pending_op = 0
+    if op == 3 {
+        s.timer = 0
+        s.intr |= 0x01 // TIMER_DONE
+        return
+    }
+    if op == 1 {
+        // DO_SEEK: step drive.track by nseek steps in drive.down direction
+        let steps = s.nseek.to_u64()
+        if d.down {
+            if d.track >= steps { d.track -= steps } else { d.track = 0 }
+        } else {
+            d.track += steps
+            if d.track > 79 { d.track = 79 }
+        }
+        s.nseek = 0
+        s.control &= 0x7f
+        s.intr |= 0x02 // STEP_DONE
+        return
+    }
+    let head = ((s.control >> 5) & 1).to_u64()
+    let internal = (s.control & 0x02) != 0
+    if !internal || d.media.is_empty() || d.raw.is_empty() {
+        s.error |= 0x01
+        s.control &= 0xf7
+        s.intr |= 0x10 // ERROR
+        return
+    }
+    let count = swim3_sectors_on_track(d)
+    // Sector read/write via AMIC Floppy DMA
+    if s.nsect > 0 && (s.dma_ctrl & 0x02) != 0 {
+        let is_write = (s.control & 0x10) != 0
+        let is_gcr = (s.setup & 0x04) != 0
+        let sec = s.sector.to_u64()
+        let ok = true
+        let pa = s.dma_addr
+        let ram_len = ram.len()
+        let n = s.nsect.to_u64()
+        for k in 0..n {
+            let cur_sec = sec + k
+            let addr = pdm_ram_index(true, model, ram_len, pa)
+            if is_gcr && !is_write {
+                let m_opt = swim3_gcr_media_offset(d, d.track, head, cur_sec)
+                if m_opt is .Some(m_off) && addr + 704 <= ram_len {
+                    // SWIM3 hardware translates each GCR disk byte (0x96..0xFF) to its 6-bit value (0..63) before DMA.
+                    for i in 0..704 { ram[addr + i] = swim3_gcr_decode6(d.media[m_off + i]) }
+                    d.reads += 1
+                    pa = std.u32.wrapping_add(pa, 704)
+                    s.csect = cur_sec.to_u32() & 0x7f
+                } else {
+                    ok = false
+                    break
+                }
+            } else {
+                let off_opt = swim3_sector_offset(d, d.track, head, cur_sec)
+                if off_opt is .Some(off) && addr + 512 <= ram_len {
+                    if is_write {
+                        let payload: Vec<u8> = Vec.with_capacity(512)
+                        for i in 0..512 { payload.push(ram[addr + i]) }
+                        let _ = macplus.write_sector_raw(mut d, d.track, head, cur_sec, payload.view_of())
+                    } else {
+                        for i in 0..512 { ram[addr + i] = d.raw[off + i] }
+                        d.reads += 1
+                    }
+                    pa = std.u32.wrapping_add(pa, 512)
+                    s.csect = cur_sec.to_u32() & 0x7f
+                } else {
+                    ok = false
+                    break
+                }
+            }
+        }
+        s.dma_addr = pa
+        s.ctrack = ((head << 7) | (d.track & 0x7f)).to_u32()
+        s.cside = if d.high_density { 0x02 } else if d.sides == 1 { 0x02 } else { 0x22 }
+        s.nsect = 0
+        s.control &= 0xf7 // clear DO_ACTION
+        if ok {
+            s.error = 0
+            s.intr |= 0x08 // SECTOR_DONE
+        } else {
+            s.error |= 0x02
+            s.intr |= 0x18 // ERROR | SECTOR_DONE
+        }
+        return
+    }
+    // Read ID (address mark)
+    if (s.intr_enable & 0x04) != 0 {
+        let sec_id = if d.high_density { (s.cur_sector % 18) + 1 } else { s.cur_sector % count }
+        s.cur_sector = (s.cur_sector + 1) % count
+        s.ctrack = ((head << 7) | (d.track & 0x7f)).to_u32()
+        s.csect = sec_id.to_u32() & 0x7f
+        s.cside = if d.high_density { 0x02 } else if d.sides == 1 { 0x02 } else { 0x22 }
+        s.error = 0
+        s.control &= 0xf7
+        s.intr |= 0x04 // ID_READ
+        return
+    }
+    // Raw track DMA completion (AMIC DMA IRQ #6)
+    if (s.dma_ctrl & 0x02) != 0 {
+        s.dma_ctrl = (s.dma_ctrl & 0xfd) | 0x80
+        s.control &= 0xf7
+    }
+}

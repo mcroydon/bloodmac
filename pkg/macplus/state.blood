@@ -188,6 +188,51 @@ pub fn load_floppy_state(mut r: StateReader, data: [u8], mut iwm: Iwm, mut swim:
     d.consumed = sr_u64(mut r, data); d.reads = sr_u64(mut r, data); d.writes = sr_u64(mut r, data)
 }
 
+pub fn save_scsi_state(mut w: StateWriter, s: Scsi) {
+    sw_u64(mut w, s.data); sw_u64(mut w, s.initiator); sw_u64(mut w, s.mode)
+    sw_u64(mut w, s.target); sw_u64(mut w, s.select_enable)
+    sw_u64(mut w, s.selected_id); sw_u64(mut w, s.phase)
+    sw_bool(mut w, s.target_bsy); sw_bool(mut w, s.target_req)
+    sw_bool(mut w, s.dma_req_drop); sw_u64(mut w, s.dma_dir); sw_u64(mut w, s.data_out_kind)
+    for i in 0..12 { sw_u8(mut w, s.cdb[i]) }
+    sw_u64(mut w, s.cdb_len); sw_u64(mut w, s.cdb_pos)
+    sw_bytes(mut w, s.buf.view_of())
+    sw_u64(mut w, s.buf_pos); sw_u64(mut w, s.write_lba)
+    sw_u8(mut w, s.status); sw_u8(mut w, s.message)
+    let nt = if s.targets.len() < 7 { s.targets.len() } else { 7 }
+    sw_u64(mut w, nt)
+    for i in 0..nt {
+        sw_u64(mut w, s.targets[i].block_size)
+        sw_u8(mut w, s.targets[i].sense_key)
+        sw_u8(mut w, s.targets[i].sense_asc)
+    }
+}
+
+pub fn load_scsi_state(mut r: StateReader, data: [u8], mut s: Scsi) {
+    s.data = sr_u64(mut r, data); s.initiator = sr_u64(mut r, data); s.mode = sr_u64(mut r, data)
+    s.target = sr_u64(mut r, data); s.select_enable = sr_u64(mut r, data)
+    s.selected_id = sr_u64(mut r, data); s.phase = sr_u64(mut r, data)
+    s.target_bsy = sr_bool(mut r, data); s.target_req = sr_bool(mut r, data)
+    s.dma_req_drop = sr_bool(mut r, data); s.dma_dir = sr_u64(mut r, data); s.data_out_kind = sr_u64(mut r, data)
+    for i in 0..12 { s.cdb[i] = sr_u8(mut r, data) }
+    s.cdb_len = sr_u64(mut r, data); s.cdb_pos = sr_u64(mut r, data)
+    s.buf = sr_read_vec(mut r, data, 1048576)
+    s.buf_pos = sr_u64(mut r, data); s.write_lba = sr_u64(mut r, data)
+    s.status = sr_u8(mut r, data); s.message = sr_u8(mut r, data)
+    let nt = sr_u64(mut r, data)
+    if nt > 7 { r.ok = false; return }
+    for i in 0..nt {
+        let bs = sr_u64(mut r, data)
+        let sk = sr_u8(mut r, data)
+        let sa = sr_u8(mut r, data)
+        if i < s.targets.len() {
+            s.targets[i].block_size = bs
+            s.targets[i].sense_key = sk
+            s.targets[i].sense_asc = sa
+        }
+    }
+}
+
 priv fn model_id(m: Model) -> u64 {
     match m {
         .Plus => 1,

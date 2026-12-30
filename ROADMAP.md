@@ -302,8 +302,36 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   `pm8100-play`, CUDA/ADB mouse/keyboard tracking via read-only MMU `MTemp` peek,
   `"BMST"` kind=3 save/load state, and Native Launcher integration (32 classic Macs).
 
+## 0.3.1 — PowerPC Peripherals & Universal PowerPC Mac OS 8.1
+
+- [x] **PDM AWACS Audio DMA & Live Sound** (`pkg/macppc/pdm.blood`,
+  `app/window.blood`): full AWACS registers (`0x50F14000..1F`), AMIC Sound-Out
+  DMA (`0x50F320C0`, DMA IRQ #8) reading dual 16-bit BE stereo buffers from
+  HMC-mapped RAM and downsampling to live CoreAudio output for startup chimes
+  and system alerts.
+- [x] **PDM Am79C940 MACE Ethernet + AMIC DMA + `--eth-nat` / AFP 2.2**
+  (`pkg/macppc/mace.blood`, `app/window.blood`, `app/launcher.blood`): bit-reversed
+  Ethernet Address PROM (`0x50F08000` with XOR-FF checksum), Am79C940 MACE
+  registers (`0x50F0A000`), AMIC TX DMA (`0x50F31C20`, DMA IRQ #4) & 48 KiB RX
+  descriptor-ring DMA (`0x50F32028..34`, DMA IRQ #5 with 8-byte AMIC header +
+  CRC-32 FCS), wired into `--eth-nat`, `--eth-udp`, AFP 2.2 (`10.0.2.2:548`),
+  and Native Launcher, with end-to-end ARP/DHCP integration test.
+- [x] **PDM SWIM3 Floppy Media Support** (`pkg/macppc/swim3.blood`): full SWIM3
+  register set (`0x50F16000` stride `0x200`), Sony SuperDrive sense/strobe,
+  async seek/sector completion via VIA2 bit 5 IRQ, and AMIC Floppy DMA
+  (`0x50F32060..68`, DMA IRQ #6) supporting both **1.44MB MFM** and **800K GCR**
+  (8-to-6 hardware nibble translation) floppies mounting live on the desktop
+  (including toolbar `Floppy…` picker and drag-and-drop).
+- [x] **Universal PowerPC Mac OS 8.1 on Power Macintosh 6100, 7100 & 8100**:
+  calibrated PowerPC 601 `DEC` clock (`BoxFlag` `0x45` 6100/60, `0x6A` 7100/66,
+  `0x3B` 8100/80), true PDM HMC physical RAM bank mapping (8 MiB Bank 0 +
+  6100 `0x08000000` / 7100-8100 `0x01000000+` SIMM banks up to 128 MiB across
+  CPU, MMU, and all 4 AMIC DMA engines), Launcher `.iso`/`.toast`/`.cdr` CD-ROM
+  auto-discovery, and pinned deterministic **Mac OS 8.1** Platinum Finder +
+  live 1.44MB/800K SWIM3 floppy mount regressions (`tools/pm6100-test.sh`).
+
 ## Future milestones
 
-- [ ] **0.3.1 PowerPC Peripherals & Mac OS 8.1–9.1**: PDM AWACS audio DMA + MACE
-  Ethernet NAT, SWIM3 floppy media reads/writes, Universal PowerPC Mac OS 8.1 /
-  8.6 boot, and PCI Power Macintosh (7500/8500/9500 / PowerPC 604/G3).
+- [ ] **0.4.0 PCI Power Macintosh & Mac OS 8.6–9.1**: PowerPC 604 / 750 (G3)
+  CPU/MMU upgrades, Bandit PCI bridge, Grand Central / Heathrow I/O, MESH SCSI,
+  DBDMA, and Power Macintosh 7500 / 8500 / 9500 / G3 boot to Mac OS 8.6–9.1.

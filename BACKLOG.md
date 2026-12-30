@@ -89,16 +89,28 @@ through **Mac OS 8.1**, up to 128 MiB RAM and 24-bit Millions of Colors; see
   and Native Launcher — verified booting full-color Mac OS 7.5.3 Finder at ~80+
   PPC MIPS).
 
-## Track 8 — PowerPC Peripherals, Mac OS 8.1–9.1 & PCI Power Macs
+## Track 8 (complete — `0.3.1`) — PowerPC Peripherals & Universal PowerPC Mac OS 8.1
 
-- [ ] **PDM AWACS Audio DMA & MACE Ethernet NAT** — wire PDM AMIC sound-out
-  DMA (`0x50F320C0`) for startup chimes & system alerts and Am79C940 MACE
-  Ethernet DMA into `--eth-nat` + AFP 2.2 (`10.0.2.2:548`).
-- [ ] **SWIM3 Floppy Media Support** — connect `pkg/macppc` SWIM3 registers to
-  `macplus.Drive` 800K/1.44MB floppy sector DMA.
-- [ ] **Universal PowerPC Mac OS 8.1 / 8.6 & PCI Power Macintosh** — verify
-  PowerPC Mac OS 8.1 & 8.6 boot on PDM and add PCI Power Macintosh (PowerPC
-  604/G3, Bandit PCI bridge, Grand Central / Heathrow I/O).
+- [x] **PDM AWACS Audio DMA & MACE Ethernet NAT** — full PDM AWACS registers &
+  AMIC Sound-Out DMA (`0x50F320C0`, DMA IRQ #8) streaming live audio, plus
+  Am79C940 MACE Ethernet (`pkg/macppc/mace.blood`, bit-reversed PROM, AMIC TX
+  & 48 KiB RX ring DMA) wired into `--eth-nat`, AFP 2.2 (`10.0.2.2:548`), and
+  Native Launcher.
+- [x] **SWIM3 Floppy Media Support** — `pkg/macppc/swim3.blood` SWIM3 controller
+  + AMIC Floppy DMA (`0x50F32060..68`, VIA2 bit 5 & DMA IRQ #6) mounting both
+  **1.44MB MFM** and **800K GCR** floppies live on Power Macintosh Finder.
+- [x] **Universal PowerPC Mac OS 8.1 on Power Macintosh 6100 / 7100 / 8100** —
+  calibrated PowerPC 601 `DEC` clock (`BoxFlag` `0x45`/`0x6A`/`0x3B`), true PDM
+  HMC physical RAM bank mapping (up to 128 MiB across CPU/MMU/DMA), Launcher
+  `.iso` CD-ROM discovery, and pinned Mac OS 8.1 Finder + SWIM3 floppy
+  regressions (`tools/pm6100-test.sh`).
+
+## Track 9 (`0.4.0`) — PCI Power Macintosh & Mac OS 8.6–9.1
+
+- [ ] **PowerPC 604 / 750 (G3) & PCI Power Macintosh** — add split IBAT/DBAT
+  604/G3 CPU/MMU support, Bandit PCI host bridge, Grand Central / Heathrow I/O,
+  MESH SCSI, DBDMA, and boot Power Macintosh 7500 / 8500 / 9500 / G3 to
+  **Mac OS 8.6 – 9.1**.
 
 ## Track 2 (complete — `0.2.0`) — 68040 Quadra family (Mac OS 7.5.3 – 8.1)
 

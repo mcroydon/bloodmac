@@ -117,14 +117,14 @@ priv fn gcr_decode6(b: u8) -> u64 {
 }
 
 pub fn mount_writable_disk(mut d: Drive, data: [u8], overlay: [u8]) {
-    d.raw = Vec.with_capacity<u8>(data.len())
-    for b in data { d.raw.push(b) }
-    apply_overlay(mut d.raw, overlay)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    for b in data { raw.push(b) }
+    apply_overlay(mut raw, overlay)
     d.writable = true
     d.dirty = false
     d.writes = 0
     d.write_buf.clear()
-    mount_disk(mut d, d.raw)
+    mount_disk(mut d, raw.view_of())
 }
 
 pub fn apply_overlay(mut raw: Vec<u8>, overlay: [u8]) {
@@ -281,6 +281,11 @@ pub fn insert_disk(mut d: Drive, data: [u8]) {
 }
 
 pub fn mount_disk(mut d: Drive, data: [u8]) {
+    if d.raw.len() != data.len() {
+        d.raw = Vec.with_capacity<u8>(data.len())
+        for b in data { d.raw.push(b) }
+    }
+    d.sides = if data.len() == 409600 { 1 } else { 2 }
     d.high_density = data.len() == 1474560
     if !d.high_density {
         d.media = encode_disk(data)

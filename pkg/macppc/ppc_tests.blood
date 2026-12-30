@@ -602,4 +602,91 @@ test "PDM motherboard: machine IDs, HMC serial shift, AMIC Mode 1 edge IRQs, and
     assert !load_state(mut c2, mut b71_2, snap.view_of())
     pdm_hard_reset(mut c2, mut b61_2)
     assert c2.pc == 0xfff00100 && b61_2.cycles == 0 && peek_read16(c2, b61_2, 0x82a) == 0
+
+    // AWACS Sound Out DMA + AMIC 0x50F2A00A DMA IFR #8
+    let ba = new_pdm_bus(.PowerMac6100, 1048576, [])
+    ba.pdm.capture_audio = true
+    phys_write8(mut ba, 0x50f31000, 0x00)
+    phys_write8(mut ba, 0x50f31001, 0x04) // dma_base = 0x00040000 -> buf0 at 0x00050000
+    phys_write8(mut ba, 0x50f14008, 0x00)
+    phys_write8(mut ba, 0x50f14009, 0x20) // 32 frames
+    // Write a bright positive stereo 16-bit sample (+16384 = 0x4000) into buf0
+    for k in 0..32 {
+        let a: u32 = 0x50000 + (k * 4).to_u32()
+        phys_write16(mut ba, a, 0x4000)
+        phys_write16(mut ba, a + 2, 0x4000)
+    }
+    phys_write8(mut ba, 0x50f14018, 0x0e) // enable Sound Out DMA IRQs (bits 1..3)
+    phys_write8(mut ba, 0x50f14010, 0x01) // RUN at 22.05 kHz
+    let _ = pdm_sync(mut ba.pdm, mut ba.ram, 100)
+    assert (phys_read8(mut ba, 0x50f14018) & 0xc0) == 0
+    let _ = pdm_sync(mut ba.pdm, mut ba.ram, 100000)
+    assert (phys_read8(mut ba, 0x50f14018) & 0x40) != 0 // buf0 done!
+    assert (phys_read8(mut ba, 0x50f2a00a) & 0x01) != 0 // DMA IFR1 bit 0 (IRQ #8)!
+    assert (phys_read8(mut ba, 0x50f2a000) & 0x10) != 0 // AMIC DMA IRQ level bit 4!
+    assert ba.pdm.audio.len() == 32 && ba.pdm.audio[0] == 192 // 128 + (16384 >> 8) = 192!
+    phys_write8(mut ba, 0x50f14018, 0x4e) // ack buf0 done while keeping IRQ enabled
+    assert (phys_read8(mut ba, 0x50f14018) & 0x40) == 0
+    assert (phys_read8(mut ba, 0x50f2a00a) & 0x01) == 0
+}
+
+test "PDM SWIM3 SuperDrive sense, seek, Read ID, and AMIC Floppy DMA sector read/write" {
+    let b = new_pdm_bus(.PowerMac6100, 1048576, Vec.filled(4096, 0))
+    // 1. Mount a 1.44MB SuperDrive floppy with a distinctive pattern in Track 3, Head 1, Sector 5
+    let img: Vec<u8> = Vec.filled(1474560, 0)
+    let off = (3 * 2 + 1) * 9216 + (5 - 1) * 512
+    img[off] = 0x42; img[off + 1] = 0x4d; img[off + 511] = 0xa5
+    macplus.mount_writable_disk(mut b.pdm.drive, img.view_of(), [])
+    // 2. Configure AMIC DMA base = 0x00020000 and reset Floppy DMA (0x50F32068 |= 1) -> 0x00035000
+    phys_write32(mut b, 0x50f31000, 0x00020000)
+    phys_write8(mut b, 0x50f32068, 0x01)
+    assert phys_read32(mut b, 0x50f32060) == 0x00035000
+    // 3. Select internal drive 1 (control_one = 0x02) and verify Apple SuperDrive 4-bit type sense (0b0011 = 3 -> SuperDrive)
+    phys_write8(mut b, 0x50f16e00, 0x02) // DRIVE_ENABLE
+    phys_write8(mut b, 0x50f16800, 0x07) // select = 7
+    phys_write8(mut b, 0x50f16e00, 0x20) // SEL = 1 -> sense(15) = 0 (HD disk inserted)
+    assert (phys_read8(mut b, 0x50f16e00) & 0x04) == 0
+    phys_write8(mut b, 0x50f16c00, 0x20) // SEL = 0
+    phys_write8(mut b, 0x50f16800, 0x05) // select = 5 -> sense(10) = 1 (SuperDrive)
+    assert (phys_read8(mut b, 0x50f16e00) & 0x04) != 0
+    // 4. Seek inward 3 tracks (nseek=3, intr_enable=STEP_DONE, DO_SEEK=0x80) -> VIA2 bit 5 IRQ
+    phys_write8(mut b, 0x50f16800, 0x00); phys_write8(mut b, 0x50f16800, 0x08); phys_write8(mut b, 0x50f16800, 0x00) // down = false
+    phys_write8(mut b, 0x50f17200, 3)    // nseek = 3
+    phys_write8(mut b, 0x50f17e00, 0x02) // intr_enable = STEP_DONE
+    phys_write8(mut b, 0x50f16e00, 0x80) // DO_SEEK
+    let _ = pdm_sync(mut b.pdm, mut b.ram, 5000)
+    assert b.pdm.drive.track == 3
+    assert (phys_read8(mut b, 0x50f26003) & 0x20) != 0 // VIA2 bit 5 SWIM3 IRQ!
+    assert (phys_read8(mut b, 0x50f17000) & 0x02) != 0 // intr STEP_DONE (read clears)
+    assert (phys_read8(mut b, 0x50f26003) & 0x20) == 0
+    // 5. Read ID on Track 3, Head 1 -> ctrack = 0x83, csect = 1
+    phys_write8(mut b, 0x50f16e00, 0x20) // head 1
+    phys_write8(mut b, 0x50f17e00, 0x04) // intr_enable = ID_READ
+    phys_write8(mut b, 0x50f16e00, 0x08) // DO_ACTION
+    let _ = pdm_sync(mut b.pdm, mut b.ram, 10000)
+    assert (phys_read8(mut b, 0x50f17000) & 0x04) != 0
+    assert phys_read8(mut b, 0x50f17400) == 0x83 && phys_read8(mut b, 0x50f17600) == 1
+    // 6. Read Sector 5 via AMIC Floppy DMA into 0x00035000
+    phys_write8(mut b, 0x50f32062, 0x50); phys_write8(mut b, 0x50f32063, 0x00)
+    phys_write8(mut b, 0x50f32068, 0x02) // DMA RUN, DIR=0 (read)
+    phys_write8(mut b, 0x50f17a00, 5)    // sector = 5
+    phys_write8(mut b, 0x50f17c00, 1)    // nsect = 1
+    phys_write8(mut b, 0x50f17e00, 0x08) // intr_enable = SECTOR_DONE
+    phys_write8(mut b, 0x50f16e00, 0x08) // DO_ACTION
+    let _ = pdm_sync(mut b.pdm, mut b.ram, 15000)
+    assert (phys_read8(mut b, 0x50f17000) & 0x08) != 0
+    assert phys_read8(mut b, 0x50f16400) == 0 // no error
+    assert b.ram[0x35000] == 0x42 && b.ram[0x35001] == 0x4d && b.ram[0x351ff] == 0xa5
+    // 7. Write modified sector back to Track 3, Head 1, Sector 5 and verify drive.raw updated
+    b.ram[0x35000] = 0x55; b.ram[0x351ff] = 0x77
+    phys_write8(mut b, 0x50f32062, 0x50); phys_write8(mut b, 0x50f32063, 0x00)
+    phys_write8(mut b, 0x50f32068, 0x42) // DMA RUN | DIR=1 (write)
+    phys_write8(mut b, 0x50f17a00, 5)
+    phys_write8(mut b, 0x50f17c00, 1)
+    phys_write8(mut b, 0x50f16e00, 0x10) // WRITE_SECTORS
+    phys_write8(mut b, 0x50f17e00, 0x08)
+    phys_write8(mut b, 0x50f16e00, 0x08) // DO_ACTION
+    let _ = pdm_sync(mut b.pdm, mut b.ram, 20000)
+    assert (phys_read8(mut b, 0x50f17000) & 0x08) != 0
+    assert b.pdm.drive.dirty && b.pdm.drive.raw[off] == 0x55 && b.pdm.drive.raw[off + 511] == 0x77
 }

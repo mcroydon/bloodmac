@@ -42,19 +42,44 @@ pub fn new_pdm_bus(model: Model, ram_bytes: u64, move rom: Vec<u8>) -> Bus {
     }
 }
 
-pub fn phys_read8(mut b: Bus, pa: u32) -> u32 {
+pub fn pdm_ram_index(is_pdm: bool, model: Model, ram_size: u64, pa: u32) -> u64 {
     let a = pa.to_u64()
+    if !is_pdm || ram_size <= 8388608 || a < 8388608 {
+        return a
+    }
+    if model == .PowerMac6100 {
+        // Power Mac 6100 HMC: Bank 0 (8 MiB soldered) at 0x00000000, SIMM Bank A at 0x08000000..0x0FFFFFFF.
+        if a >= 0x08000000 && a < 0x10000000 {
+            return 8388608 + (a - 0x08000000)
+        }
+        return ram_size
+    }
+    // Power Mac 7100/8100 HMC: Bank 0 (8 MiB) at 0x00000000, 32 MiB SIMM windows at 0x01000000 + bank*0x04000000.
+    if a >= 0x01000000 && a < 0x11000000 {
+        let rel = a - 0x01000000
+        let bank = rel >> 26
+        let boff = rel & 0x03ffffff
+        if boff < 0x02000000 {
+            return 8388608 + bank * 0x02000000 + boff
+        }
+    }
+    ram_size
+}
+
+pub fn phys_read8(mut b: Bus, pa: u32) -> u32 {
+    let a = pdm_ram_index(b.is_pdm, b.pdm.model, b.ram_size, pa)
     if a < b.ram_size {
         return b.ram[a].to_u32()
     }
+    let raw = pa.to_u64()
     if b.rom_size > 0 {
         let rb = b.rom_base.to_u64()
-        if a >= rb && a < rb + b.rom_size {
-            return b.rom[a - rb].to_u32()
+        if raw >= rb && raw < rb + b.rom_size {
+            return b.rom[raw - rb].to_u32()
         }
         let ra = b.rom_alias.to_u64()
-        if a >= ra && a < ra + b.rom_size {
-            return b.rom[a - ra].to_u32()
+        if raw >= ra && raw < ra + b.rom_size {
+            return b.rom[raw - ra].to_u32()
         }
     }
     if b.is_pdm && pa >= 0x50000000 && pa < 0x60000000 {
@@ -66,8 +91,8 @@ pub fn phys_read8(mut b: Bus, pa: u32) -> u32 {
 }
 
 pub fn phys_read16(mut b: Bus, pa: u32) -> u32 {
-    let a = pa.to_u64()
-    if a + 1 < b.ram_size {
+    let a = pdm_ram_index(b.is_pdm, b.pdm.model, b.ram_size, pa)
+    if (pa & 0xfff) <= 0xffe && a + 1 < b.ram_size {
         return (b.ram[a].to_u32() << 8) | b.ram[a + 1].to_u32()
     }
     if b.is_pdm {
@@ -92,25 +117,26 @@ pub fn phys_read16(mut b: Bus, pa: u32) -> u32 {
 }
 
 pub fn phys_read32(mut b: Bus, pa: u32) -> u32 {
-    let a = pa.to_u64()
-    if a + 3 < b.ram_size {
+    let a = pdm_ram_index(b.is_pdm, b.pdm.model, b.ram_size, pa)
+    if (pa & 0xfff) <= 0xffc && a + 3 < b.ram_size {
         return (b.ram[a].to_u32() << 24)
             | (b.ram[a + 1].to_u32() << 16)
             | (b.ram[a + 2].to_u32() << 8)
             | b.ram[a + 3].to_u32()
     }
+    let raw = pa.to_u64()
     if b.rom_size > 0 {
         let rb = b.rom_base.to_u64()
-        if a >= rb && a + 3 < rb + b.rom_size {
-            let off = a - rb
+        if raw >= rb && raw + 3 < rb + b.rom_size {
+            let off = raw - rb
             return (b.rom[off].to_u32() << 24)
                 | (b.rom[off + 1].to_u32() << 16)
                 | (b.rom[off + 2].to_u32() << 8)
                 | b.rom[off + 3].to_u32()
         }
         let ra = b.rom_alias.to_u64()
-        if a >= ra && a + 3 < ra + b.rom_size {
-            let off = a - ra
+        if raw >= ra && raw + 3 < ra + b.rom_size {
+            let off = raw - ra
             return (b.rom[off].to_u32() << 24)
                 | (b.rom[off + 1].to_u32() << 16)
                 | (b.rom[off + 2].to_u32() << 8)
@@ -147,7 +173,7 @@ pub fn phys_read64(mut b: Bus, pa: u32) -> u64 {
 }
 
 pub fn phys_write8(mut b: Bus, pa: u32, v: u32) {
-    let a = pa.to_u64()
+    let a = pdm_ram_index(b.is_pdm, b.pdm.model, b.ram_size, pa)
     if a < b.ram_size {
         b.ram[a] = (v & 255).to_u8()
         return
@@ -157,13 +183,19 @@ pub fn phys_write8(mut b: Bus, pa: u32, v: u32) {
         if (pa >= 0x50f10000 && pa < 0x50f12000) || (pa >= 0x50f32000 && pa < 0x50f32010) {
             pdm_pump_scsi_dma(mut b.pdm, mut b.ram)
         }
+        if pa == 0x50f31c20 {
+            mace_pump_tx(mut b.pdm.mace, b.ram.view_of(), b.pdm.dma_base, b.pdm.model)
+        }
+        if pa == 0x50f32028 || pa == 0x50f32034 || pa == 0x50f0a0d0 {
+            mace_deliver_rx(mut b.pdm.mace, mut b.ram, b.pdm.dma_base, b.pdm.model)
+        }
         b.irq_pending = pdm_update_irq(mut b.pdm)
     }
 }
 
 pub fn phys_write16(mut b: Bus, pa: u32, v: u32) {
-    let a = pa.to_u64()
-    if a + 1 < b.ram_size {
+    let a = pdm_ram_index(b.is_pdm, b.pdm.model, b.ram_size, pa)
+    if (pa & 0xfff) <= 0xffe && a + 1 < b.ram_size {
         b.ram[a] = ((v >> 8) & 255).to_u8()
         b.ram[a + 1] = (v & 255).to_u8()
         return
@@ -189,8 +221,8 @@ pub fn phys_write16(mut b: Bus, pa: u32, v: u32) {
 }
 
 pub fn phys_write32(mut b: Bus, pa: u32, v: u32) {
-    let a = pa.to_u64()
-    if a + 3 < b.ram_size {
+    let a = pdm_ram_index(b.is_pdm, b.pdm.model, b.ram_size, pa)
+    if (pa & 0xfff) <= 0xffc && a + 3 < b.ram_size {
         b.ram[a] = ((v >> 24) & 255).to_u8()
         b.ram[a + 1] = ((v >> 16) & 255).to_u8()
         b.ram[a + 2] = ((v >> 8) & 255).to_u8()

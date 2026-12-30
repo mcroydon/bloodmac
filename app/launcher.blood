@@ -29,7 +29,8 @@ priv struct DiskChoice {
     label: str,
     path: str,
     is_scsi: bool,
-    os_tier: u64, // 0=none, 1=Sys1(400K), 2=Sys6(800K), 3=Sys6(1.44M), 4=Sys7.0(SCSI), 5=Sys7.5.3(SCSI), 6=MacOS8.1(SCSI)
+    is_cdrom: bool = false,
+    os_tier: u64, // 0=none, 1=Sys1(400K), 2=Sys6(800K), 3=Sys6(1.44M), 4=Sys7.0(SCSI), 5=Sys7.5.3(SCSI), 6=MacOS8.1(68k HD), 7=MacOS8.1(Universal CD)
 }
 
 @derive(Copy, Eq)
@@ -76,19 +77,19 @@ priv struct LauncherState {
 priv fn make_presets() -> Vec<Preset> {
     let out: Vec<Preset> = []
     out.push(Preset {
-        id: "pm8100", name: "Power Macintosh 8100", era: "1994 • PowerPC 601 • AMIC 16-bit • Dual SCSI • CUDA",
-        rom_file: "Power Macintosh 6100.rom", vrom_file: "", is_mac30: false, is_ppc: true, has_eth: false, has_scsi: true,
-        min_os: 5, max_os: 5, ram_mb: [16, 32, 64, 128], default_ram_idx: 0, monitors: [13, 16], default_mon_idx: 0,
+        id: "pm8100", name: "Power Macintosh 8100", era: "1994 • PowerPC 601 • AMIC 16-bit • Dual SCSI • MACE • AWACS",
+        rom_file: "Power Macintosh 6100.rom", vrom_file: "", is_mac30: false, is_ppc: true, has_eth: true, has_scsi: true,
+        min_os: 5, max_os: 7, ram_mb: [16, 32, 64, 128], default_ram_idx: 1, monitors: [13, 16], default_mon_idx: 0,
     })
     out.push(Preset {
-        id: "pm7100", name: "Power Macintosh 7100", era: "1994 • PowerPC 601 • AMIC 16-bit • ESP SCSI DMA • CUDA",
-        rom_file: "Power Macintosh 6100.rom", vrom_file: "", is_mac30: false, is_ppc: true, has_eth: false, has_scsi: true,
-        min_os: 5, max_os: 5, ram_mb: [16, 32, 64, 128], default_ram_idx: 0, monitors: [13, 16], default_mon_idx: 0,
+        id: "pm7100", name: "Power Macintosh 7100", era: "1994 • PowerPC 601 • AMIC 16-bit • ESP SCSI • MACE • AWACS",
+        rom_file: "Power Macintosh 6100.rom", vrom_file: "", is_mac30: false, is_ppc: true, has_eth: true, has_scsi: true,
+        min_os: 5, max_os: 7, ram_mb: [16, 32, 64, 128], default_ram_idx: 1, monitors: [13, 16], default_mon_idx: 0,
     })
     out.push(Preset {
-        id: "pm6100", name: "Power Macintosh 6100", era: "1994 • PowerPC 601 • AMIC 16-bit • ESP SCSI DMA • CUDA",
-        rom_file: "Power Macintosh 6100.rom", vrom_file: "", is_mac30: false, is_ppc: true, has_eth: false, has_scsi: true,
-        min_os: 5, max_os: 5, ram_mb: [16, 32, 64, 128], default_ram_idx: 0, monitors: [13, 16], default_mon_idx: 0,
+        id: "pm6100", name: "Power Macintosh 6100", era: "1994 • PowerPC 601 • AMIC 16-bit • ESP SCSI • MACE • AWACS",
+        rom_file: "Power Macintosh 6100.rom", vrom_file: "", is_mac30: false, is_ppc: true, has_eth: true, has_scsi: true,
+        min_os: 5, max_os: 7, ram_mb: [16, 32, 64, 128], default_ram_idx: 1, monitors: [13, 16], default_mon_idx: 0,
     })
     out.push(Preset {
         id: "q950", name: "Macintosh Quadra 950", era: "1992 • 68040 • DAFB 24-bit • Dual IOP • ESP • SONIC",
@@ -245,29 +246,30 @@ priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
 
 priv fn has_disk_ext(name: str) -> bool {
     let low = std.text.ascii_lower_str(name)
-    low.ends_with(".dsk") || low.ends_with(".img") || low.ends_with(".image") || low.ends_with(".hfv") || low.ends_with(".hda")
+    low.ends_with(".dsk") || low.ends_with(".img") || low.ends_with(".image") || low.ends_with(".hfv") || low.ends_with(".hda") || low.ends_with(".iso") || low.ends_with(".toast") || low.ends_with(".cdr")
 }
 
 priv fn discover_disks(media_dir: str) -> Vec<DiskChoice> needs { std.sys.Fs } {
     let out: Vec<DiskChoice> = []
     let seen: Vec<str> = []
-    let candidates: [(str, str, bool, u64); 7] = [
-        ("Mac OS 8.1 (SCSI HD)", "MacOS 8.1.dsk", true, 6),
-        ("Mac OS 7.5.3 (SCSI HD)", "System 7.5.3 HD.img", true, 5),
-        ("Mac OS 7.5.3 SCSI", "System 7.5.3 SCSI.img", true, 5),
-        ("System 7.0.1 (SCSI HD)", "MacOS 7.0.1 Compilation HD1.img", true, 4),
-        ("System 6.0.8 (1.44MB Floppy)", "System 6.0.8 HD 1440K.img", false, 3),
-        ("System 6.0.5 (800K Floppy)", "System Tools.img", false, 2),
-        ("System 1.1 (400K Floppy)", "System 1.1 400K.img", false, 1),
+    let candidates: [(str, str, bool, bool, u64); 8] = [
+        ("Mac OS 8.1 Universal (CD-ROM)", "Mac OS 8.1.iso", true, true, 7),
+        ("Mac OS 8.1 (SCSI HD)", "MacOS 8.1.dsk", true, false, 6),
+        ("Mac OS 7.5.3 (SCSI HD)", "System 7.5.3 HD.img", true, false, 5),
+        ("Mac OS 7.5.3 SCSI", "System 7.5.3 SCSI.img", true, false, 5),
+        ("System 7.0.1 (SCSI HD)", "MacOS 7.0.1 Compilation HD1.img", true, false, 4),
+        ("System 6.0.8 (1.44MB Floppy)", "System 6.0.8 HD 1440K.img", false, false, 3),
+        ("System 6.0.5 (800K Floppy)", "System Tools.img", false, false, 2),
+        ("System 1.1 (400K Floppy)", "System 1.1 400K.img", false, false, 1),
     ]
     for c in candidates {
         let full = "$media_dir/${c.1}"
         if file_exists(full) {
             seen.push(c.1.clone())
-            out.push(DiskChoice { label: c.0.clone(), path: move full, is_scsi: c.2, os_tier: c.3 })
+            out.push(DiskChoice { label: c.0.clone(), path: move full, is_scsi: c.2, is_cdrom: c.3, os_tier: c.4 })
         }
     }
-    // Also discover any other .dsk/.img/.image/.hfv/.hda files in the selected folder.
+    // Also discover any other .dsk/.img/.image/.hfv/.hda/.iso/.toast/.cdr files in the selected folder.
     let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(media_dir)
     if listed is .Some(entries) {
         for ent in entries.view_of() {
@@ -276,18 +278,20 @@ priv fn discover_disks(media_dir: str) -> Vec<DiskChoice> needs { std.sys.Fs } {
             if dup { continue }
             let full = "$media_dir/${ent.name}"
             let low = std.text.ascii_lower_str(ent.name)
-            let is_floppy = low.contains("400k") || low.contains("800k") || low.contains("1440k") || low.contains("floppy") || low.ends_with(".image")
+            let is_cd = low.ends_with(".iso") || low.ends_with(".toast") || low.ends_with(".cdr")
+            let is_floppy = !is_cd && (low.contains("400k") || low.contains("800k") || low.contains("1440k") || low.contains("floppy") || low.ends_with(".image"))
             let tier: u64 = if low.contains("400k") { 1 }
                 else if low.contains("800k") { 2 }
                 else if is_floppy { 3 }
+                else if is_cd { 7 }
                 else if low.contains("ppc") || low.contains("power") || low.contains("7.5") || low.contains("7.6") || low.contains("8.") { 5 }
                 else { 4 }
-            let kind_lbl = if is_floppy { "Floppy" } else { "SCSI" }
-            out.push(DiskChoice { label: "${ent.name} ($kind_lbl)", path: move full, is_scsi: !is_floppy, os_tier: tier })
+            let kind_lbl = if is_cd { "CD-ROM" } else if is_floppy { "Floppy" } else { "SCSI" }
+            out.push(DiskChoice { label: "${ent.name} ($kind_lbl)", path: move full, is_scsi: !is_floppy, is_cdrom: is_cd, os_tier: tier })
             if out.len() >= 48 { break }
         }
     }
-    out.push(DiskChoice { label: "No Disk (Flashing ? Prompt)", path: "", is_scsi: false, os_tier: 0 })
+    out.push(DiskChoice { label: "No Disk (Flashing ? Prompt)", path: "", is_scsi: false, is_cdrom: false, os_tier: 0 })
     move out
 }
 
@@ -410,6 +414,7 @@ priv fn display_dir(path: str, home: str) -> str {
 priv fn disk_compatible(p: Preset, d: DiskChoice) -> bool {
     if d.os_tier == 0 { return true }
     if d.is_scsi && !p.has_scsi { return false }
+    if d.os_tier == 6 && p.is_ppc { return false } // 68040-only Mac OS 8.1 HD
     if d.os_tier < p.min_os || d.os_tier > p.max_os { return false }
     if d.os_tier == 3 && (p.id == "plus" || p.id == "se" || p.id == "mac2" || p.id == "512ke") { return false }
     true
@@ -683,7 +688,7 @@ priv fn macplus_model_for_id(id: str) -> macplus.Model {
     else { .Plus }
 }
 
-pub fn run_launcher(base_opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let home = std.sys.Env.var("HOME") ?? "."
     let cfg_dir = "$home/Library/Caches/bloodmac"
     let cfg_path = "$cfg_dir/launcher.cfg"
@@ -833,7 +838,9 @@ pub fn run_launcher(base_opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost,
     if st.disk_idx < st.disks.len() {
         let d = st.disks[st.disk_idx]
         if !d.path.is_empty() {
-            if d.is_scsi {
+            if d.is_cdrom {
+                opts.scsi_mounts.push(ScsiMount { id: 3, path: d.path.clone(), cdrom: true })
+            } else if d.is_scsi {
                 if opts.scsi_path.is_empty() { opts.scsi_path = d.path.clone() }
             } else {
                 let loaded: Option<Vec<u8>> = try read_floppy(d.path)
