@@ -187,6 +187,110 @@ priv fn tt_matches(tt: u64, address: u64, access: Translation) -> bool {
     (((address >> 24) & 255) & (255 ^ addr_mask)) == (addr_base & (255 ^ addr_mask))
 }
 
+@derive(Copy)
+pub struct PtestResult {
+    mmusr: u64,
+    desc_addr: u64,
+}
+
+pub fn ptest(b: Bus, address: u64, access: Translation, max_level: u64) -> PtestResult {
+    if (b.tc & 0x80000000) == 0 { return PtestResult { mmusr: 0, desc_addr: 0 } }
+    if tt_matches(b.tt0, address, access) || tt_matches(b.tt1, address, access) {
+        return PtestResult { mmusr: 0x0040, desc_addr: 0 }
+    }
+    if max_level == 0 { return PtestResult { mmusr: 0, desc_addr: 0 } }
+    let root = if access.supervisor && (b.tc & 0x02000000) != 0 { b.srp } else { b.crp }
+    let dt = (root >> 32) & 3
+    if dt == 1 { return PtestResult { mmusr: 0, desc_addr: 0 } }
+    if dt != 2 && dt != 3 { return PtestResult { mmusr: 0x0400, desc_addr: 0 } }
+    let long_fmt = dt == 3
+    let remaining = 32 - ((b.tc >> 16) & 15)
+    let table = root & 0xfffffff0
+    let protected = false
+    let sup_only = false
+    let levels: u64 = 0
+    let desc_addr: u64 = 0
+    if (b.tc & 0x01000000) != 0 {
+        let fc: u64 = if access.supervisor { 5 } else { 1 }
+        let stride: u64 = if long_fmt { 8 } else { 4 }
+        desc_addr = table + stride * fc
+        let hi_r = try read(b, desc_addr, 4)
+        let .Ok(hi) = hi_r else { return PtestResult { mmusr: 0x8400 | (levels & 7), desc_addr } }
+        let lo = if long_fmt { read(b, desc_addr + 4, 4) ?? 0 } else { hi }
+        levels += 1
+        protected = protected || (hi & 4) != 0
+        if long_fmt && (hi & 0x100) != 0 { sup_only = true }
+        let d = hi & 3
+        if d == 1 {
+            let m: u64 = if (hi & 0x10) != 0 { 0x0200 } else { 0 }
+            let w: u64 = if protected { 0x0800 } else { 0 }
+            let s: u64 = if sup_only && !access.supervisor { 0x2000 } else { 0 }
+            return PtestResult { mmusr: (levels & 7) | m | w | s, desc_addr }
+        }
+        if d != 2 && d != 3 { return PtestResult { mmusr: 0x0400 | (levels & 7), desc_addr } }
+        if levels >= max_level {
+            let w: u64 = if protected { 0x0800 } else { 0 }
+            let s: u64 = if sup_only && !access.supervisor { 0x2000 } else { 0 }
+            return PtestResult { mmusr: (levels & 7) | w | s, desc_addr }
+        }
+        table = lo & 0xfffffff0
+        long_fmt = d == 3
+    }
+    for n in 0..4 {
+        let width = (b.tc >> (12 - n * 4)) & 15
+        if width == 0 || width > remaining {
+            return PtestResult { mmusr: 0x0400 | (levels & 7), desc_addr }
+        }
+        remaining -= width
+        let index = (address >> remaining) & ((1 << width) - 1)
+        let stride: u64 = if long_fmt { 8 } else { 4 }
+        desc_addr = table + stride * index
+        let hi_r = try read(b, desc_addr, 4)
+        let .Ok(hi) = hi_r else { return PtestResult { mmusr: 0x8400 | (levels & 7), desc_addr } }
+        let lo = if long_fmt { read(b, desc_addr + 4, 4) ?? 0 } else { hi }
+        levels += 1
+        protected = protected || (hi & 4) != 0
+        if long_fmt && (hi & 0x100) != 0 { sup_only = true }
+        let d = hi & 3
+        if d == 1 {
+            let m: u64 = if (hi & 0x10) != 0 { 0x0200 } else { 0 }
+            let w: u64 = if protected { 0x0800 } else { 0 }
+            let s: u64 = if sup_only && !access.supervisor { 0x2000 } else { 0 }
+            return PtestResult { mmusr: (levels & 7) | m | w | s, desc_addr }
+        }
+        if d != 2 && d != 3 { return PtestResult { mmusr: 0x0400 | (levels & 7), desc_addr } }
+        let leaf = n == 3 || ((b.tc >> (12 - (n + 1) * 4)) & 15) == 0
+        if leaf {
+            // Indirect descriptor at leaf level points to final short (dt=2) or long (dt=3) page descriptor.
+            if levels >= max_level {
+                let w: u64 = if protected { 0x0800 } else { 0 }
+                let s: u64 = if sup_only && !access.supervisor { 0x2000 } else { 0 }
+                return PtestResult { mmusr: (levels & 7) | w | s, desc_addr }
+            }
+            let ind_long = d == 3
+            desc_addr = lo & 0xfffffffc
+            let ihi_r = try read(b, desc_addr, 4)
+            let .Ok(ihi) = ihi_r else { return PtestResult { mmusr: 0x8400 | (levels & 7), desc_addr } }
+            levels += 1
+            protected = protected || (ihi & 4) != 0
+            if ind_long && (ihi & 0x100) != 0 { sup_only = true }
+            if (ihi & 3) != 1 { return PtestResult { mmusr: 0x0400 | (levels & 7), desc_addr } }
+            let m: u64 = if (ihi & 0x10) != 0 { 0x0200 } else { 0 }
+            let w: u64 = if protected { 0x0800 } else { 0 }
+            let s: u64 = if sup_only && !access.supervisor { 0x2000 } else { 0 }
+            return PtestResult { mmusr: (levels & 7) | m | w | s, desc_addr }
+        }
+        if levels >= max_level {
+            let w: u64 = if protected { 0x0800 } else { 0 }
+            let s: u64 = if sup_only && !access.supervisor { 0x2000 } else { 0 }
+            return PtestResult { mmusr: (levels & 7) | w | s, desc_addr }
+        }
+        table = lo & 0xfffffff0
+        long_fmt = d == 3
+    }
+    PtestResult { mmusr: 0x0400 | (levels & 7), desc_addr }
+}
+
 pub fn physical(b: Bus, address: u64, access: Translation) -> u64 fails { Fault } {
     if (b.tc & 0x80000000) == 0 { return address }
     if tt_matches(b.tt0, address, access) || tt_matches(b.tt1, address, access) { return address }
@@ -200,15 +304,17 @@ pub fn physical(b: Bus, address: u64, access: Translation) -> u64 fails { Fault 
     let remaining = 32 - ((b.tc >> 16) & 15)
     let table = root & 0xfffffff0
     let protected = false
+    let sup_only = false
     if (b.tc & 0x01000000) != 0 {
         let fc: u64 = if access.supervisor { 5 } else { 1 }
         let stride: u64 = if long_fmt { 8 } else { 4 }
         let hi = read(b, table + stride * fc, 4)?
         let lo = if long_fmt { read(b, table + stride * fc + 4, 4)? } else { hi }
         protected = protected || (hi & 4) != 0
+        if long_fmt && (hi & 0x100) != 0 { sup_only = true }
         match hi & 3 {
             1 => {
-                if access.writing && protected { fail .ReadOnly(address) }
+                if (access.writing && protected) || (sup_only && !access.supervisor) { fail .ReadOnly(address) }
                 let mask = (1 << remaining) - 1
                 return ((lo & (0xffffffff ^ page_mask)) + (address & mask)) & 0xffffffff
             },
@@ -226,16 +332,29 @@ pub fn physical(b: Bus, address: u64, access: Translation) -> u64 fails { Fault 
         let hi = read(b, table + stride * index, 4)?
         let lo = if long_fmt { read(b, table + stride * index + 4, 4)? } else { hi }
         protected = protected || (hi & 4) != 0
-        match hi & 3 {
-            1 => {
-                if access.writing && protected { fail .ReadOnly(address) }
-                let mask = (1 << remaining) - 1
-                return ((lo & (0xffffffff ^ page_mask)) + (address & mask)) & 0xffffffff
-            },
-            2 => { table = lo & 0xfffffff0; long_fmt = false },
-            3 => { table = lo & 0xfffffff0; long_fmt = true },
-            _ => fail .Unmapped(address),
+        if long_fmt && (hi & 0x100) != 0 { sup_only = true }
+        let d = hi & 3
+        if d == 1 {
+            if (access.writing && protected) || (sup_only && !access.supervisor) { fail .ReadOnly(address) }
+            let mask = (1 << remaining) - 1
+            return ((lo & (0xffffffff ^ page_mask)) + (address & mask)) & 0xffffffff
         }
+        if d != 2 && d != 3 { fail .Unmapped(address) }
+        let leaf = n == 3 || ((b.tc >> (12 - (n + 1) * 4)) & 15) == 0
+        if leaf {
+            let ind_long = d == 3
+            let ind_addr = lo & 0xfffffffc
+            let ihi = read(b, ind_addr, 4)?
+            let ilo = if ind_long { read(b, ind_addr + 4, 4)? } else { ihi }
+            protected = protected || (ihi & 4) != 0
+            if ind_long && (ihi & 0x100) != 0 { sup_only = true }
+            if (ihi & 3) != 1 { fail .Unmapped(address) }
+            if (access.writing && protected) || (sup_only && !access.supervisor) { fail .ReadOnly(address) }
+            let mask = (1 << remaining) - 1
+            return ((ilo & (0xffffffff ^ page_mask)) + (address & mask)) & 0xffffffff
+        }
+        table = lo & 0xfffffff0
+        long_fmt = d == 3
     }
     fail .Unmapped(address)
 }
@@ -261,6 +380,7 @@ pub fn translate(mut b: Bus, address: u64, access: Translation) -> u64 fails { F
     let remaining = 32 - ((b.tc >> 16) & 15)
     let table = root & 0xfffffff0
     let protected = false
+    let sup_only = false
     if (b.tc & 0x01000000) != 0 {
         let fc: u64 = if access.supervisor { 5 } else { 1 }
         let stride: u64 = if long_fmt { 8 } else { 4 }
@@ -270,9 +390,14 @@ pub fn translate(mut b: Bus, address: u64, access: Translation) -> u64 fails { F
         let hi = read(b, pte_addr, 4)?
         let lo = if long_fmt { read(b, pte_addr + 4, 4)? } else { hi }
         protected = protected || (hi & 4) != 0
+        if long_fmt && (hi & 0x100) != 0 { sup_only = true }
         match hi & 3 {
             1 => {
-                if access.writing && protected { fail .ReadOnly(address) }
+                if (access.writing && protected) || (sup_only && !access.supervisor) { fail .ReadOnly(address) }
+                let um: u8 = if access.writing { 0x18 } else { 0x08 }
+                if !b.overlay && pte_addr + 3 < b.ram.len() && (b.ram[pte_addr + 3] & um) != um {
+                    b.ram[pte_addr + 3] |= um
+                }
                 let mask = (1 << remaining) - 1
                 return ((lo & (0xffffffff ^ page_mask)) + (address & mask)) & 0xffffffff
             },
@@ -293,22 +418,54 @@ pub fn translate(mut b: Bus, address: u64, access: Translation) -> u64 fails { F
         let hi = read(b, pte_addr, 4)?
         let lo = if long_fmt { read(b, pte_addr + 4, 4)? } else { hi }
         protected = protected || (hi & 4) != 0
-        match hi & 3 {
-            1 => {
-                if access.writing && protected { fail .ReadOnly(address) }
-                let mask = (1 << remaining) - 1
-                let phys = ((lo & (0xffffffff ^ page_mask)) + (address & mask)) & 0xffffffff
-                if remaining >= 12 && ps >= 12 {
-                    b.tlb_phys[slot] = phys & 0xfffff000
-                    b.tlb_r_tag[slot] = tag
-                    b.tlb_w_tag[slot] = if protected { 0xffffffffffffffff } else { tag }
-                }
-                return phys
-            },
-            2 => { table = lo & 0xfffffff0; long_fmt = false },
-            3 => { table = lo & 0xfffffff0; long_fmt = true },
-            _ => fail .Unmapped(address),
+        if long_fmt && (hi & 0x100) != 0 { sup_only = true }
+        let d = hi & 3
+        if d == 1 {
+            if (access.writing && protected) || (sup_only && !access.supervisor) { fail .ReadOnly(address) }
+            let um: u8 = if access.writing { 0x18 } else { 0x08 }
+            let dirty_now = (hi & 0x10) != 0 || access.writing
+            if !b.overlay && pte_addr + 3 < b.ram.len() && (b.ram[pte_addr + 3] & um) != um {
+                b.ram[pte_addr + 3] |= um
+            }
+            let mask = (1 << remaining) - 1
+            let phys = ((lo & (0xffffffff ^ page_mask)) + (address & mask)) & 0xffffffff
+            if remaining >= 12 && ps >= 12 {
+                b.tlb_phys[slot] = phys & 0xfffff000
+                b.tlb_r_tag[slot] = tag
+                b.tlb_w_tag[slot] = if protected || !dirty_now { 0xffffffffffffffff } else { tag }
+            }
+            return phys
         }
+        if d != 2 && d != 3 { fail .Unmapped(address) }
+        let leaf = n == 3 || ((b.tc >> (12 - (n + 1) * 4)) & 15) == 0
+        if leaf {
+            let ind_long = d == 3
+            let ind_stride: u64 = if ind_long { 8 } else { 4 }
+            let ind_addr = lo & 0xfffffffc
+            if ind_addr < b.pt_lo { b.pt_lo = ind_addr }
+            if ind_addr + ind_stride > b.pt_hi { b.pt_hi = ind_addr + ind_stride }
+            let ihi = read(b, ind_addr, 4)?
+            let ilo = if ind_long { read(b, ind_addr + 4, 4)? } else { ihi }
+            protected = protected || (ihi & 4) != 0
+            if ind_long && (ihi & 0x100) != 0 { sup_only = true }
+            if (ihi & 3) != 1 { fail .Unmapped(address) }
+            if (access.writing && protected) || (sup_only && !access.supervisor) { fail .ReadOnly(address) }
+            let um: u8 = if access.writing { 0x18 } else { 0x08 }
+            let dirty_now = (ihi & 0x10) != 0 || access.writing
+            if !b.overlay && ind_addr + 3 < b.ram.len() && (b.ram[ind_addr + 3] & um) != um {
+                b.ram[ind_addr + 3] |= um
+            }
+            let mask = (1 << remaining) - 1
+            let phys = ((ilo & (0xffffffff ^ page_mask)) + (address & mask)) & 0xffffffff
+            if remaining >= 12 && ps >= 12 {
+                b.tlb_phys[slot] = phys & 0xfffff000
+                b.tlb_r_tag[slot] = tag
+                b.tlb_w_tag[slot] = if protected || !dirty_now { 0xffffffffffffffff } else { tag }
+            }
+            return phys
+        }
+        table = lo & 0xfffffff0
+        long_fmt = d == 3
     }
     fail .Unmapped(address)
 }
@@ -476,6 +633,18 @@ pub fn iici(move rom: Vec<u8>) -> Bus fails { Fault } {
         rbv: new_rbv(6) }
 }
 
+pub fn Model.valid_ram(m: Model, bytes: u64) -> bool {
+    if m == .ClassicII { bytes == 2097152 || bytes == 4194304 || bytes == 6291456 }
+    else { bytes == 4194304 || bytes == 8388608 || bytes == 16777216 }
+}
+
+pub fn set_ram(mut b: Bus, ram_bytes: u64) -> bool {
+    if ram_bytes == 0 { return true }
+    if !b.model.valid_ram(ram_bytes) { return false }
+    if b.ram.len() != ram_bytes { b.ram = Vec.filled(ram_bytes, 0) }
+    true
+}
+
 pub fn classic2(move rom: Vec<u8>) -> Bus fails { Fault } {
     if rom.len() != 524288 { fail .InvalidRom }
     Bus { model: .ClassicII, rom: move rom, video_rom: [],
@@ -489,7 +658,9 @@ priv fn check_transfer(addr: u64, size: u64) fails { Fault } {
 }
 
 priv fn via1_port_a(b: Bus) -> u64 {
-    let inputs: u64 = if b.model == .ClassicII { 0xbb } else { 0xff }
+    let inputs: u64 = if b.model == .ClassicII { 0xbb }
+        else if b.model == .IIci { 0xef } // PA6|PA2|PA1 = standard non-parity IIci (PA4=0)
+        else { 0xff }
     (b.via1_a & b.via1_ddra) | (inputs & (255 ^ b.via1_ddra))
 }
 
@@ -532,6 +703,9 @@ priv fn write_be(mut data: Vec<u8>, i: u64, size: u64, value: u64) {
 
 pub fn read(b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
     check_transfer(addr, size)?
+    if b.model == .ClassicII && addr >= 0x009f0000 && addr + size <= 0x00a00000 {
+        return read_be(b.video_ram, addr & 0xffff, size)
+    }
     if !b.overlay && addr + size <= b.ram.len() {
         return read_be(b.ram, addr, size)
     }
@@ -547,8 +721,11 @@ pub fn read(b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
             return read_be(b.video_ram, addr & 0xffff, size)
         }
     } else if b.model == .IIcx && (addr & 0xff000000) == 0xf9000000 {
-        let off = addr & 0xffffff
-        if off + size <= 0x80000 { return read_be(b.toby.vram, off, size) }
+        let raw_off = addr & 0xffffff
+        if raw_off < 0xffc000 {
+            let off = raw_off & 0xfffff
+            if off + size <= 0x80000 { return read_be(b.toby.vram, off, size) }
+        }
     } else if b.model == .ClassicII && addr >= 0x009f0000 && addr + size <= 0x00a00000 {
         return read_be(b.video_ram, addr & 0xffff, size)
     }
@@ -598,7 +775,8 @@ pub fn read(b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
         } else if b.model == .ClassicII && a >= 0x009f0000 && a < 0x00a00000 {
             b.video_ram[a & 0xffff].to_u64()
         } else if a < 0x40000000 && !b.overlay {
-            if a >= b.ram.len() { 255 } else { b.ram[a].to_u64() }
+            if !has_rbv(b.model) && b.ram.len() == 8388608 { b.ram[a & 0x7fffff].to_u64() }
+            else if a >= b.ram.len() { 255 } else { b.ram[a].to_u64() }
         } else if a < 0x50000000 {
             b.rom[a & (b.rom.len() - 1)].to_u64()
         } else if a >= 0x58000000 && a < 0x60000000 {
@@ -609,7 +787,7 @@ pub fn read(b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
             fail .EmptySlot(a)
         } else if b.model == .IIcx && (a & 0xff000000) == 0xf9000000 {
             toby_read_byte(b.toby, a & 0xffffff, b.cycles)
-        } else if b.model == .IIcx && a >= 0xfa000000 && a < 0xff000000 {
+        } else if b.model == .IIcx && a >= 0x90000000 && a < 0xff000000 {
             fail .EmptySlot(a)
         } else if b.model == .Se30 && (a & 0xff000000) == 0xfe000000 {
             let offset = a & 0xffffff
@@ -618,7 +796,7 @@ pub fn read(b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
             } else if offset >= 0xfe0000 {
                 b.video_rom[offset & 0x1fff].to_u64()
             } else { fail .Unmapped(a) }
-        } else if b.model == .Se30 && a >= 0xf9000000 && a < 0xfe000000 { fail .EmptySlot(a) }
+        } else if b.model == .Se30 && a >= 0x90000000 && a < 0xff000000 { fail .EmptySlot(a) }
         else { fail .Unmapped(a) }
         value = (value << 8) | byte
     }
@@ -668,7 +846,7 @@ priv fn read_io(mut b: Bus, addr: u64) -> u64 fails { Fault } {
         return macplus.scsi_dma_read(mut b.scsi)
     }
     if (io & 0x3e000) == 0x10000 {
-        return macplus.scsi_read(b.scsi, addr)
+        return macplus.scsi_read_reg(mut b.scsi, addr)
     }
     if (io & 0x3e000) == 0x14000 {
         let val = sound_read(mut b.sound, addr, b.cycles)
@@ -688,15 +866,16 @@ priv fn read_io(mut b: Bus, addr: u64) -> u64 fails { Fault } {
 
 pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
     check_transfer(addr, size)?
+    if b.model == .ClassicII && addr >= 0x009f0000 && addr + size <= 0x00a00000 {
+        b.cycles += 3
+        if b.pt_hi != 0 && addr < b.pt_hi && addr + size > b.pt_lo { flush_tlb(mut b) }
+        write_be(mut b.video_ram, addr & 0xffff, size, value)
+        return
+    }
     if !b.overlay && addr + size <= b.ram.len() {
         b.cycles += 3
         if b.pt_hi != 0 && addr < b.pt_hi && addr + size > b.pt_lo { flush_tlb(mut b) }
         write_be(mut b.ram, addr, size, value)
-        return
-    }
-    if b.model == .ClassicII && addr >= 0x009f0000 && addr + size <= 0x00a00000 {
-        b.cycles += 3
-        write_be(mut b.video_ram, addr & 0xffff, size, value)
         return
     }
     if is_io(b, addr) && size > 1 {
@@ -829,10 +1008,13 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
         if addr >= 0x40000000 { fail .Unmapped(addr) }
     } else if b.model == .IIcx {
         if (addr & 0xff000000) == 0xf9000000 {
-            let off = addr & 0xffffff
-            if off + size <= 0x80000 {
-                write_be(mut b.toby.vram, off, size, value)
-                return
+            let raw_off = addr & 0xffffff
+            if raw_off < 0xffc000 {
+                let off = raw_off & 0xfffff
+                if off + size <= 0x80000 {
+                    write_be(mut b.toby.vram, off, size, value)
+                    return
+                }
             }
             for i in 0..size {
                 let byte = (value >> (8 * (size - i - 1))) & 255
@@ -842,12 +1024,12 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
             }
             return
         }
-        if addr >= 0xfa000000 && addr < 0xff000000 { fail .EmptySlot(addr) }
+        if addr >= 0x90000000 && addr < 0xff000000 { fail .EmptySlot(addr) }
         if addr >= 0x40000000 { fail .Unmapped(addr) }
     } else {
         let slot = addr & 0xffff0000
         let vram = (slot == 0xfe000000 || slot == 0xfee00000) && (addr & 0xffff) + size <= 65536
-        if addr >= 0xf9000000 && addr < 0xfe000000 { fail .EmptySlot(addr) }
+        if !vram && addr >= 0x90000000 && addr < 0xff000000 && (addr & 0xff000000) != 0xfe000000 { fail .EmptySlot(addr) }
         if addr >= 0x40000000 && !vram { fail .Unmapped(addr) }
         if vram {
             write_be(mut b.video_ram, addr & 0xffff, size, value)
@@ -858,6 +1040,7 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
     for i in 0..size {
         let a = addr + i
         let byte = ((value >> (8 * (size - i - 1))) & 255).to_u8()
-        if a < b.ram.len() { b.ram[a] = byte }
+        if !has_rbv(b.model) && b.ram.len() == 8388608 && a < 0x40000000 { b.ram[a & 0x7fffff] = byte }
+        else if a < b.ram.len() { b.ram[a] = byte }
     }
 }

@@ -532,4 +532,47 @@ test "NCR 5380 SCSI disk target handles INQUIRY, READ CAPACITY, WRITE(6) and REA
     // Controller reset preserves mounted SCSI disk image.
     scsi_reset_controller(mut b.scsi)
     assert b.scsi.disk.len() == 16 * 512 && b.scsi.disk[0] == 0x45
+    // SCSI diff overlay persists only modified blocks and replays onto base image.
+    let ov = export_scsi_overlay(b.scsi, img)
+    assert ov.len() == 8 + 516
+    let s2 = Scsi {}
+    mount_scsi_disk_with_overlay(mut s2, img, ov)
+    assert s2.disk[2 * 512] == 0x5a && s2.disk[2 * 512 + 1] == 0x5b && img[2 * 512] == 0
+}
+
+test "floppy eject_disk and insert_disk toggle media presence and disk-switched sense" {
+    let d1: Vec<u8> = Vec.filled(819200, 0x11)
+    let d2: Vec<u8> = Vec.filled(819200, 0x22)
+    let drive = Drive { media: [] }
+    mount_disk(mut drive, d1)
+    assert !drive.media.is_empty() && !sense(drive, 1, 0)
+    eject_disk(mut drive)
+    assert drive.media.is_empty() && sense(drive, 1, 0) && sense(drive, 6, 0)
+    insert_disk(mut drive, d2)
+    assert !drive.media.is_empty() && !sense(drive, 1, 0) && sense(drive, 6, 0)
+}
+
+test "configurable compact Mac RAM validates model bounds and allocates 4 MiB on Plus" {
+    assert Model.Plus.valid_ram(1048576) && Model.Plus.valid_ram(2097152) && Model.Plus.valid_ram(4194304)
+    assert !Model.Plus.valid_ram(8388608) && !Model.Mac128K.valid_ram(1048576)
+    let b = machine_with_ram(diagnostic(), .Plus, 4194304)?
+    assert b.ram.len() == 4194304
+}
+
+test "host_key_to_adb maps Control and arrow keys and queue_adb_key accepts extended ADB codes" {
+    assert host_key_to_adb(59) == 54  // Control
+    assert host_key_to_adb(53) == 53  // Escape
+    assert host_key_to_adb(36) == 36  // Return
+    assert host_key_to_adb(51) == 51  // Delete
+    assert host_key_to_adb(123) == 59 // Left
+    assert host_key_to_adb(124) == 60 // Right
+    assert host_key_to_adb(125) == 61 // Down
+    assert host_key_to_adb(126) == 62 // Up
+    let keys: Vec<u8> = []
+    let held: u64 = 0
+    queue_adb_key(mut keys, mut held, 126, true)
+    queue_adb_key(mut keys, mut held, 126, false)
+    queue_adb_key(mut keys, mut held, 59, true)
+    queue_adb_key(mut keys, mut held, 99, true) // unmapped > 63 ignored
+    assert keys.len() == 3 && keys[0] == 62 && keys[1] == 190 && keys[2] == 54
 }

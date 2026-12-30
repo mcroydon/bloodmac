@@ -211,4 +211,117 @@ test "68030 CHK/CHK2/CMP2, CAS2, TRAPcc, TAS, PACK/UNPK, memory shifts and FPU o
     assert c.pc == 0x180 && c.fp[0] > 1.77 && c.fp[0] < 1.78
     step(mut c, mut b)?; step(mut c, mut b)?
     assert c.pc == 0x184
+    // RTR (0x4E77) restores CCR (bits 0..4 only) and pops PC while preserving supervisor SR high byte.
+    write(mut b, 0x190, 2, 0x4e77)?
+    c.pc = 0x190; c.sr = 0x2700; c.a[7] = 0x600
+    write(mut b, 0x600, 2, 0x0015)? // X=1, Z=1, C=1, upper byte 0 (must NOT clear supervisor bit!)
+    write(mut b, 0x602, 4, 0x00000240)?
+    step(mut c, mut b)?
+    assert c.pc == 0x240 && c.sr == 0x2715 && c.a[7] == 0x606
+}
+
+test "68030 MMU updates U/M bits, walks indirect descriptors, enforces supervisor bit, and reports PTEST A-bit/MMUSR" {
+    let b = machine(Vec.filled(262144, 0), Vec.filled(8192, 0))?
+    b.overlay = false
+    // 32-bit addressing: TC = E=1, PS=12 (4 KiB), IS=0, TIA=8, TIB=12, TIC=0, TID=0.
+    // 8 + 12 + 12 = 32 bits!
+    // Level A table (short, 256 entries) at 0x10000; Level B table (long, 4096 entries) at 0x20000.
+    // Map VA 0x00000000..0x00003fff identity via Level B entries 0..3 (long page descriptors).
+    // Map VA 0x00004000 via indirect descriptor at Level B entry 4 pointing to short page desc at 0x18000 -> phys 0x00005000.
+    // Map VA 0x00006000 as supervisor-only (S=bit 8=0x100) + write-protected (WP=bit 2=0x04) -> phys 0x00006000.
+    write(mut b, 0x10000, 4, 0x00020003)? // Level A[0]: long table at 0x20000 (dt=3)
+    for i in 0..4 {
+        let p = i * 0x1000
+        write(mut b, 0x20000 + i * 8, 4, 0x00000001)?     // long page desc, dt=1, U=0, M=0
+        write(mut b, 0x20000 + i * 8 + 4, 4, p)?
+    }
+    // Level B[4] (VA 0x4000): indirect short descriptor (dt=2) pointing to 0x18000
+    write(mut b, 0x20000 + 4 * 8, 4, 0x00000002)?
+    write(mut b, 0x20000 + 4 * 8 + 4, 4, 0x00018000)?
+    write(mut b, 0x18000, 4, 0x00005001)? // short page desc -> phys 0x5000, dt=1, U=0, M=0
+    // Level B[6] (VA 0x6000): supervisor-only (0x100) + write-protected (0x04)
+    write(mut b, 0x20000 + 6 * 8, 4, 0x00000105)?
+    write(mut b, 0x20000 + 6 * 8 + 4, 4, 0x00006000)?
+
+    b.crp = 0x8000000200010000 // limit=0x8000, dt=2 (short table) at 0x10000
+    b.tc = 0x80c08c00          // E=1, PS=12, IS=0, TIA=8, TIB=12
+
+    // Read VA 0x4010 via indirect descriptor: translates to 0x5010, sets U (0x08) but NOT M (0x10).
+    let phys_r = translate(mut b, 0x4010, Translation { supervisor: true })?
+    assert phys_r == 0x5010
+    assert (read(b, 0x18000, 4)? & 0x18) == 0x08
+
+    // Write VA 0x4010: clean-page write must miss TLB write cache and set M (0x10) as well as U (0x08).
+    let phys_w = translate(mut b, 0x4010, Translation { supervisor: true, writing: true })?
+    assert phys_w == 0x5010
+    assert (read(b, 0x18000, 4)? & 0x18) == 0x18
+
+    // Supervisor-only page at 0x6000: user read fails with ReadOnly; supervisor read succeeds; supervisor write fails.
+    let user_r = try translate(mut b, 0x6000, Translation { supervisor: false })
+    assert user_r is .Err(_)
+    assert translate(mut b, 0x6000, Translation { supervisor: true })? == 0x6000
+    let sup_w = try translate(mut b, 0x6000, Translation { supervisor: true, writing: true })
+    assert sup_w is .Err(_)
+
+    // PTESTR #5, (A0), #7, A2 (op=0xF010, ext=0x9F55: level=7, R=1, A=1, reg=A2, fc=5).
+    // Should walk 3 levels (Level A -> Level B indirect -> short desc at 0x18000), set A2=0x18000, MMUSR has M=0x0200 and N=3.
+    let c = Cpu { pc: 0x1000, sr: 0x2700 }
+    c.a[0] = 0x4010
+    c.a[7] = 0x3f00
+    write(mut b, 0x1000, 4, 0xf0109f55)? // PTESTR #5, (A0), #7, A2
+    step(mut c, mut b)?
+    assert c.a[2] == 0x18000 && c.mmusr == 0x0203
+
+    // PTESTR #1 (user), (A0=0x6000), #7, A3 (ext=0x9F71): S (0x2000) | W (0x0800) | N=2, A3=0x20030.
+    c.a[0] = 0x6000
+    write(mut b, 0x1004, 4, 0xf0109f71)?
+    step(mut c, mut b)?
+    assert c.a[3] == 0x20030 && c.mmusr == 0x2802
+}
+
+test "68030 VM page fault pushes Format B frame, restores An, and retries cleanly after PFLUSH and RTE" {
+    let b = machine(Vec.filled(262144, 0), Vec.filled(8192, 0))?
+    b.overlay = false
+    // Identity map 0x0000..0x3fff (code, stack, vectors, handler); leave VA 0x4000 invalid (dt=0).
+    write(mut b, 0x10000, 4, 0x00020002)? // Level A[0]: short table at 0x20000
+    for i in 0..4 { write(mut b, 0x20000 + i * 4, 4, (i * 0x1000) | 1)? }
+    write(mut b, 0x20000 + 4 * 4, 4, 0x00000000)? // VA 0x4000: invalid (swapped out)
+    write(mut b, 0x5000, 4, 0xfeedface)?          // Backing page data at physical 0x5000
+
+    // Vector 2 (Bus Error, addr 8) -> handler at 0x2000.
+    write(mut b, 8, 4, 0x00002000)?
+    // Program at 0x1000: MOVE.L (A0)+, D0 (0x2018), NOP (0x4E71).
+    write(mut b, 0x1000, 2, 0x2018)?
+    write(mut b, 0x1002, 2, 0x4e71)?
+
+    // Fault handler at 0x2000:
+    //   MOVE.L 16(A7), D1          ; 0x222F 0x0010 -> capture Data Cycle Fault Address (0x4000)
+    //   MOVE.L #$00005001, $20010  ; 0x23FC 00005001 00020010 -> map VA 0x4000 -> phys 0x5000
+    //   PFLUSHA                    ; 0xF000 0x2400 -> flush TLB
+    //   RTE                        ; 0x4E73 -> retry MOVE.L (A0)+, D0!
+    write(mut b, 0x2000, 4, 0x222f0010)?
+    write(mut b, 0x2004, 2, 0x23fc)?
+    write(mut b, 0x2006, 4, 0x00005001)?
+    write(mut b, 0x200a, 4, 0x00020010)?
+    write(mut b, 0x200e, 4, 0xf0002400)?
+    write(mut b, 0x2012, 2, 0x4e73)?
+
+    // Map 0x20000 page too so the handler can patch PTE at 0x20010 while MMU is on!
+    write(mut b, 0x20000 + 0x20 * 4, 4, 0x00020001)?
+    b.crp = 0x8000000200010000
+    b.tc = 0x80c08c00
+
+    let c = Cpu { pc: 0x1000, sr: 0x2700 }
+    c.a[0] = 0x4000
+    c.a[7] = 0x3f00
+    // Step 1: MOVE.L (A0)+, D0 faults -> jumps to 0x2000 with Format B frame (92 bytes) and A0 restored to 0x4000!
+    step(mut c, mut b)?
+    assert c.pc == 0x2000 && c.a[0] == 0x4000 && c.a[7] == 0x3f00 - 92
+    assert read(b, c.a[7] + 6, 2)? == 0xb008 && read(b, c.a[7] + 16, 4)? == 0x4000
+    // Step 2..5: handler maps page, flushes TLB, returns via RTE to 0x1000.
+    step(mut c, mut b)?; step(mut c, mut b)?; step(mut c, mut b)?; step(mut c, mut b)?
+    assert c.pc == 0x1000 && c.d[1] == 0x4000 && c.a[7] == 0x3f00
+    // Step 6: retried MOVE.L (A0)+, D0 succeeds, loads 0xFEEDFACE, and advances A0 to 0x4004!
+    step(mut c, mut b)?
+    assert c.pc == 0x1002 && c.d[0] == 0xfeedface && c.a[0] == 0x4004
 }

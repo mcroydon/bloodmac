@@ -5,6 +5,7 @@ namespace mac30
 // plus VIA1 Shift Register (SR) and CB1 shift-complete interrupt.
 pub struct Egret {
     pram: [u8; 256] = [0; 256],
+    ram6805: [u8; 256] = [0; 256],
     seconds: u64 = 0x83da4f80,
     last_sec_cycle: u64 = 0,
     rx: [u8; 32] = [0; 32],
@@ -170,7 +171,20 @@ priv fn egret_execute(mut e: Egret, mut adb: macplus.Adb, mut keys: Vec<u8>, mut
             e.autopoll = e.rx_len >= 3 && e.rx[2] != 0
             if e.autopoll { e.poll_due = now + 170000 } else { e.poll_due = 0 }
         },
-        0x02 => { egret_push_tx(mut e, 0) },
+        0x02 => {
+            if e.rx_len >= 4 {
+                let addr = (e.rx[2].to_u64() << 8) | e.rx[3].to_u64()
+                for i in 0..28 {
+                    let a = (addr + i) & 0xffff
+                    let b: u64 = if a >= 0x0100 && a < 0x0200 { e.pram[a - 0x0100].to_u64() }
+                        else if a < 0x0100 { e.ram6805[a].to_u64() }
+                        else { 0 }
+                    egret_push_tx(mut e, b)
+                }
+            } else {
+                egret_push_tx(mut e, 0)
+            }
+        },
         0x03 => {
             egret_push_tx(mut e, (e.seconds >> 24) & 255)
             egret_push_tx(mut e, (e.seconds >> 16) & 255)
@@ -184,6 +198,16 @@ priv fn egret_execute(mut e: Egret, mut adb: macplus.Adb, mut keys: Vec<u8>, mut
                 let n = if len > 28 { 28 } else { len }
                 for i in 0..n {
                     egret_push_tx(mut e, e.pram[(start + i) & 255].to_u64())
+                }
+            }
+        },
+        0x08 => {
+            if e.rx_len >= 5 {
+                let addr = (e.rx[2].to_u64() << 8) | e.rx[3].to_u64()
+                for i in 4..e.rx_len {
+                    let a = (addr + (i - 4)) & 0xffff
+                    if a >= 0x0100 && a < 0x0200 { e.pram[a - 0x0100] = e.rx[i] }
+                    else if a < 0x0100 { e.ram6805[a] = e.rx[i] }
                 }
             }
         },

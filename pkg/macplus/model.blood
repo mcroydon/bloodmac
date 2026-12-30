@@ -23,6 +23,14 @@ pub fn Model.ram_size(model: Model) -> u64 {
     }
 }
 
+pub fn Model.valid_ram(model: Model, bytes: u64) -> bool {
+    match model {
+        .Mac128K => bytes == 131072,
+        .Mac512K | .Mac512Ke => bytes == 524288,
+        .Plus | .SE | .SeFdhd | .Classic => bytes == 1048576 || bytes == 2097152 || bytes == 4194304,
+    }
+}
+
 pub fn Model.has_scsi(model: Model) -> bool {
     model == .Plus || model.is_se()
 }

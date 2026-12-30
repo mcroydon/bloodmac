@@ -35,7 +35,13 @@ The `pkg/mac30` 68030 core boots unmodified ROMs for four desktop and compact
 
 Both Macintosh Plus and Macintosh SE/30 also boot directly to Finder from an
 emulated NCR 5380 SCSI-1 hard disk (`--scsi`, no floppy inserted; verified by
-`tools/scsi-test.sh`).
+`tools/scsi-test.sh`). All seven System 7-capable models (**Plus `--ram 4m`**,
+**SE**, **Classic**, **SE/30**, **IIcx**, **IIci**, and **Classic II**) boot
+**System 7.0.1** from SCSI to Finder, including 1/2/4/8bpp color depths on IIci
+(RBV) and IIcx (Toby), 16 MiB 32-bit addressing on IIci, writable SCSI diff
+overlays (`--scsi-overlay`), Disk Copy 4.2 (`.image`) unwrapping, runtime floppy
+swapping (`--swap-floppy`), and persistent PRAM across restarts (`tools/sys7-test.sh`,
+`BLOODMAC_MODEL=classic2-s7 sh tools/ui-test.sh`).
 68030 timing is approximate and the separate 68000 SingleStepTests suite covers
 only `pkg/macplus`. There are no ROM patches or Toolbox trap replacements.
 
@@ -62,10 +68,15 @@ sh scripts/build.sh
 ./target/bloodmac classic2-play "/path/to/Macintosh Classic II.rom"
 ```
 
-Optional device flags before any subcommand: `--pram PATH` (persistent 256-byte
-PRAM), `--floppy-overlay PATH` (non-destructive writable GCR/MFM sector diff
-overlay), `--scsi PATH` (SCSI ID 0 hard disk image), and `--serial-loopback`
-(Z8530 SCC local serial loopback).
+Optional device flags before any subcommand: `--ram 1m|2m|4m|6m|8m|16m`
+(configurable RAM: 1/2/4m on Plus/SE/Classic, 2/4/6m on Classic II, 4/8/16m on
+SE/30/IIcx/IIci), `--pram PATH` (persistent 256-byte PRAM), `--floppy-overlay PATH`
+(non-destructive writable GCR/MFM sector diff overlay), `--swap-floppy PATH`
+(repeatable runtime floppy swap via F12, Cmd+Opt+E, or guest eject),
+`--scsi PATH` (SCSI ID 0 hard disk image up to 256 MiB), `--scsi-overlay PATH`
+(non-destructive writable SCSI 512-byte diff overlay), and `--serial-loopback`
+(Z8530 SCC local serial loopback). Raw and Disk Copy 4.2 (`.image`) floppy
+images are accepted transparently.
 
 Use Blood 0.0.25 on Apple Silicon with macOS 15+ and Clang 16+.
 `blood pkg fetch` installs the locked dependencies before the frozen build.
@@ -121,7 +132,9 @@ sh tools/iicx-test.sh /path/to/SE30.rom /path/to/Toby-Video.rom "/path/to/System
 sh tools/iici-test.sh "/path/to/Macintosh IIci.rom" "/path/to/System 6.0.8 HD 1440K.img" "/path/to/System Tools.img"
 sh tools/classic2-test.sh "/path/to/Macintosh Classic II.rom" "/path/to/System 6.0.8 HD 1440K.img"
 sh tools/scsi-test.sh /path/to/plus-v3.rom /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System Tools.img"
+sh tools/sys7-test.sh "/path/to/MacOS 7.0.1 Compilation HD1.img"
 BLOODMAC_MODEL=se sh tools/ui-test.sh /path/to/Macintosh-SE.rom "/path/to/System Tools.img"
+BLOODMAC_MODEL=classic2-s7 sh tools/ui-test.sh "/path/to/Macintosh Classic II.rom" "/path/to/MacOS 7.0.1 Compilation HD1.img"
 ```
 
 The default command traces 64 instructions of the built-in diagnostic.
@@ -256,3 +269,4 @@ Keep ROMs and disks outside the source tree. Reference images for local checks:
 | Macintosh IIci ROM (512 KiB) | `0419966cfd7445680c0dd6ca78e8b1f4bc212e75caf56f4a5f523afa576ad3f2` |
 | Macintosh Classic II ROM (512 KiB) | `5e27acb45173a87e9dfd2c2a411f7cf521ff3cc8bfab083963cf4757d6ca289c` |
 | [System 1.1 System Disk (raw 400K)](https://archive.org/details/mac-os-system-1.1-finder-1.1g-macintosh-system-disk-apr-1984-3.5-400k) | `b0a35cfb484dd91c70e5a5a16e382f1d1ec41b87b5f8ebeaddd8da643c8ce5ef` |
+| [System 7.0.1 Compilation HD1 (SCSI hard disk)](https://archive.org/details/mac_MacOS_7.0.1_compilation) | `90ba6ea48dfb3d4f26f4f4ff939c667a1e2f33b37485840b4a04edf89e062139` |

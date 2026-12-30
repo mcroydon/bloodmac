@@ -60,7 +60,12 @@ pub fn instruction_word(c: Cpu, b: Bus, pc: u64, size: u64) -> u64 fails { Fault
 
 priv fn load(c: Cpu, mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
     let translated = if (b.tc & 0x80000000) == 0 { addr }
-        else { translate(mut b, addr, Translation { supervisor: (c.sr & 0x2000) != 0 })? }
+        else {
+            try { translate(mut b, addr, Translation { supervisor: (c.sr & 0x2000) != 0 })? } catch {
+                Fault.Unmapped(_) | Fault.ReadOnly(_) => fail .AccessError { address: addr, size, reading: true, data: 0 },
+                _ => ?,
+            }
+        }
     try { read_data(mut b, translated, size)? } catch {
         Fault.EmptySlot(_) => fail .AccessError { address: addr, size, reading: true, data: 0 },
         _ => ?,
@@ -69,7 +74,12 @@ priv fn load(c: Cpu, mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
 
 priv fn store(c: Cpu, mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
     let translated = if (b.tc & 0x80000000) == 0 { addr }
-        else { translate(mut b, addr, Translation { supervisor: (c.sr & 0x2000) != 0, writing: true })? }
+        else {
+            try { translate(mut b, addr, Translation { supervisor: (c.sr & 0x2000) != 0, writing: true })? } catch {
+                Fault.Unmapped(_) | Fault.ReadOnly(_) => fail .AccessError { address: addr, size, reading: false, data: value },
+                _ => ?,
+            }
+        }
     try { write(mut b, translated, size, value)? } catch {
         Fault.EmptySlot(_) => fail .AccessError { address: addr, size, reading: false, data: value },
         _ => ?,
@@ -275,17 +285,9 @@ priv fn pmove(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
             else if fc_bits == 0 { c.sfc & 7 }
             else { c.dfc & 7 }
         let sup = (fc & 4) != 0
-        if level == 0 {
-            c.mmusr = if tt_matches(b.tt0, addr, Translation { supervisor: sup, writing: !reading }) ||
-                tt_matches(b.tt1, addr, Translation { supervisor: sup, writing: !reading }) { 0x0040 } else { 0 }
-        } else {
-            let res = try physical(b, addr, Translation { supervisor: sup, writing: !reading })
-            c.mmusr = match res {
-                .Ok(_) => 1,
-                .Err(.ReadOnly(_)) => 0x0801,
-                .Err(_) => 0x0400,
-            }
-        }
+        let res = ptest(b, addr, Translation { supervisor: sup, writing: !reading }, level)
+        c.mmusr = res.mmusr
+        if (ext & 0x0100) != 0 { c.a[(ext >> 5) & 7] = res.desc_addr }
         return
     }
     if (ext & 0xf9ff) == 0x0800 || (ext & 0xf9ff) == 0x0c00 {
@@ -437,13 +439,16 @@ priv fn access_error(mut c: Cpu, mut b: Bus, pc: u64, address: u64, size: u64, r
     store(c, mut b, offset(sp, 10), 2, status)?
     store(c, mut b, offset(sp, 16), 4, address)?
     store(c, mut b, offset(sp, 24), 4, data)?
+    store(c, mut b, offset(sp, 36), 4, pc)?
     c.pc = load(c, mut b, offset(c.vbr, 8), 4)?
 }
 
 pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
     let pc = c.pc
+    let saved_a = c.a
     try { execute(mut c, mut b)? } catch {
         Fault.AccessError { address, size, reading, data } => {
+            c.a = saved_a
             access_error(mut c, mut b, pc, address, size, reading, data)?
         },
         _ => ?,
@@ -647,6 +652,11 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 let displacement = if op == 0x4e74 { signed(fetch(mut c, mut b, 2)?, 2) } else { 0 }
                 c.pc = load(c, mut b, c.a[7], 4)?
                 c.a[7] = offset(c.a[7], 4 + displacement)
+            } else if op == 0x4e77 {
+                let ccr = load(c, mut b, c.a[7], 2)? & 31
+                c.pc = load(c, mut b, offset(c.a[7], 2), 4)?
+                c.a[7] = offset(c.a[7], 6)
+                c.sr = (c.sr & 0xff00) | ccr
             } else if (op & 0xffc0) == 0x4ec0 || (op & 0xffc0) == 0x4e80 {
                 let target = address(mut c, mut b, ea, op)?
                 if (op & 64) == 0 { push(mut c, mut b, c.pc)? }

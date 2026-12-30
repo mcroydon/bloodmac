@@ -18,6 +18,7 @@ pub struct Scsi {
     phase: u64 = 0,
     target_bsy: bool = false,
     target_req: bool = false,
+    dma_req_drop: bool = false,
     dma_dir: u64 = 0, // 0=none, 1=send(out), 2=recv(in)
     cdb: [u8; 12] = [0; 12],
     cdb_len: u64 = 0,
@@ -40,6 +41,37 @@ pub fn mount_scsi_disk(mut s: Scsi, data: [u8]) {
     scsi_reset_bus(mut s)
 }
 
+pub fn mount_scsi_disk_with_overlay(mut s: Scsi, data: [u8], overlay: [u8]) {
+    mount_scsi_disk(mut s, data)
+    apply_overlay(mut s.disk, overlay)
+}
+
+pub fn export_scsi_overlay(s: Scsi, base: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if s.disk.len() != base.len() || (base.len() & 511) != 0 { return out }
+    out.push(66); out.push(77); out.push(79); out.push(86) // "BMOV"
+    let n = base.len()
+    out.push(((n >> 24) & 255).to_u8())
+    out.push(((n >> 16) & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+    out.push((n & 255).to_u8())
+    let sectors = n / 512
+    for sec in 0..sectors {
+        let off = sec * 512
+        let changed = for i in 0..512 {
+            if s.disk[off + i] != base[off + i] { break true }
+        } else { false }
+        if changed {
+            out.push(((sec >> 24) & 255).to_u8())
+            out.push(((sec >> 16) & 255).to_u8())
+            out.push(((sec >> 8) & 255).to_u8())
+            out.push((sec & 255).to_u8())
+            for i in 0..512 { out.push(s.disk[off + i]) }
+        }
+    }
+    out
+}
+
 pub fn scsi_reset_controller(mut s: Scsi) {
     s.data = 0
     s.initiator = 0
@@ -53,6 +85,7 @@ priv fn scsi_reset_bus(mut s: Scsi) {
     s.phase = 0
     s.target_bsy = false
     s.target_req = false
+    s.dma_req_drop = false
     s.dma_dir = 0
     s.cdb_len = 0
     s.cdb_pos = 0
@@ -313,12 +346,14 @@ pub fn scsi_dma_read(mut s: Scsi) -> u64 {
     if !s.target_bsy || !s.target_req { return 0 }
     let b = scsi_current_byte(s)
     scsi_advance_target_byte(mut s)
+    s.dma_req_drop = s.phase == 2 && s.target_req
     b
 }
 
 pub fn scsi_dma_write(mut s: Scsi, byte: u64) {
     if !s.target_bsy || !s.target_req { return }
     scsi_advance_host_byte(mut s, (byte & 255).to_u8())
+    s.dma_req_drop = s.phase == 1 && s.target_req
 }
 
 pub fn scsi_write(mut s: Scsi, addr: u64, byte: u64) {
@@ -382,6 +417,13 @@ pub fn scsi_write(mut s: Scsi, addr: u64, byte: u64) {
     }
 }
 
+pub fn scsi_read_reg(mut s: Scsi, addr: u64) -> u64 {
+    let val = scsi_read(s, addr)
+    let reg = (addr >> 4) & 7
+    if reg == 4 || reg == 5 { s.dma_req_drop = false }
+    val
+}
+
 pub fn scsi_read(s: Scsi, addr: u64) -> u64 {
     let arb = (s.mode & 1) != 0
     let phase_bits = if s.target_bsy && s.phase != 0 { scsi_phase_bits(s.phase) } else { 0 }
@@ -402,7 +444,7 @@ pub fn scsi_read(s: Scsi, addr: u64) -> u64 {
         3 => s.target,
         4 => {
             let bsy: u64 = if s.target_bsy || (s.initiator & 8) != 0 || arb { 0x40 } else { 0 }
-            let req: u64 = if s.target_bsy && s.target_req { 0x20 } else { 0 }
+            let req: u64 = if s.target_bsy && s.target_req && !s.dma_req_drop { 0x20 } else { 0 }
             (s.initiator & 128) | bsy | req | (phase_bits << 2) | ((s.initiator & 4) >> 1)
         },
         5 => {

@@ -34,7 +34,11 @@ pub fn new_toby(move rom: Vec<u8>) -> Toby {
     t
 }
 
-pub fn toby_read_byte(t: Toby, offset: u64, cycles: u64) -> u64 {
+pub fn toby_read_byte(t: Toby, raw_offset: u64, cycles: u64) -> u64 {
+    if raw_offset >= 0xffc000 && (raw_offset & 3) == 0 && t.rom.len() == 4096 {
+        return (t.rom[0xfff - ((raw_offset >> 2) & 0xfff)] ^ 255).to_u64()
+    }
+    let offset = raw_offset & 0xfffff
     if offset < 0x80000 { return t.vram[offset].to_u64() }
     if offset >= 0x80000 && offset < 0x90000 {
         return (t.regs[(offset >> 2) & 15] ^ 255).to_u64()
@@ -44,14 +48,13 @@ pub fn toby_read_byte(t: Toby, offset: u64, cycles: u64) -> u64 {
         if (offset & 3) == 3 && (cycles % 260480) < 20000 { return 1 }
         return 0
     }
-    if offset >= 0xffc000 && (offset & 3) == 0 && t.rom.len() == 4096 {
-        return (t.rom[0xfff - ((offset >> 2) & 0xfff)] ^ 255).to_u64()
-    }
     0
 }
 
-pub fn toby_write_byte(mut t: Toby, offset: u64, value: u64) -> bool {
+pub fn toby_write_byte(mut t: Toby, raw_offset: u64, value: u64) -> bool {
     let byte = value & 255
+    if raw_offset >= 0xffc000 { return false }
+    let offset = raw_offset & 0xfffff
     if offset < 0x80000 {
         t.vram[offset] = byte.to_u8()
         return false

@@ -188,6 +188,9 @@ priv trait WindowGuest {
     fn keymap(g: Self, index: u64) -> u8;
     fn set_audio_capture(mut g: Self, on: bool);
     fn drain_audio(mut g: Self, mut out: Vec<u8>);
+    fn drive_empty(g: Self) -> bool;
+    fn eject_floppy(mut g: Self);
+    fn insert_floppy(mut g: Self, data: [u8]);
 }
 
 priv struct CompactGuest {
@@ -224,6 +227,9 @@ impl WindowGuest for CompactGuest {
         for s in g.bus.audio.view_of() { out.push(s) }
         g.bus.audio.clear()
     }
+    fn drive_empty(g: CompactGuest) -> bool { g.bus.drive.media.is_empty() }
+    fn eject_floppy(mut g: CompactGuest) { macplus.eject_disk(mut g.bus.drive) }
+    fn insert_floppy(mut g: CompactGuest, data: [u8]) { macplus.insert_disk(mut g.bus.drive, data) }
 }
 
 priv struct Se30Guest {
@@ -282,13 +288,19 @@ impl WindowGuest for Se30Guest {
         for s in g.bus.sound.audio.view_of() { out.push(s) }
         g.bus.sound.audio.clear()
     }
+    fn drive_empty(g: Se30Guest) -> bool { g.bus.drive.media.is_empty() }
+    fn eject_floppy(mut g: Se30Guest) { macplus.eject_disk(mut g.bus.drive) }
+    fn insert_floppy(mut g: Se30Guest, data: [u8]) { macplus.insert_disk(mut g.bus.drive, data) }
 }
 
 pub struct RunOpts {
+    ram_bytes: u64 = 0,
     pram_path: str = "",
     overlay_path: str = "",
     scsi_path: str = "",
+    scsi_overlay_path: str = "",
     serial_loopback: bool = false,
+    swap_disks: Vec<str> = [],
 }
 
 priv fn read_optional(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } {
@@ -298,12 +310,25 @@ priv fn read_optional(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs }
 }
 
 pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
-    let b = macplus.machine(move image, model)?
+    if opts.ram_bytes != 0 && !model.valid_ram(opts.ram_bytes) {
+        std.sys.Stdio.eprintln("RAM size is not valid for selected compact Mac model (use 1m, 2m or 4m on Plus/SE/Classic)")
+        return 2
+    }
+    let b = macplus.machine_with_ram(move image, model, opts.ram_bytes)?
     let pram_in = read_optional(opts.pram_path, 4096)
     if !pram_in.is_empty() { macplus.load_pram(mut b.rtc, pram_in) }
+    let scsi_base: Vec<u8> = []
     if !opts.scsi_path.is_empty() {
-        let scsi_img = read_optional(opts.scsi_path, 67108864)
-        if !scsi_img.is_empty() { macplus.mount_scsi_disk(mut b.scsi, scsi_img) }
+        let scsi_img = read_optional(opts.scsi_path, MAX_SCSI_BYTES)
+        if !scsi_img.is_empty() {
+            if !opts.scsi_overlay_path.is_empty() {
+                let ov = read_optional(opts.scsi_overlay_path, MAX_SCSI_OVERLAY_BYTES)
+                macplus.mount_scsi_disk_with_overlay(mut b.scsi, scsi_img, ov)
+                scsi_base = move scsi_img
+            } else {
+                macplus.mount_scsi_disk(mut b.scsi, scsi_img)
+            }
+        }
     }
     b.scc.loopback = opts.serial_loopback
     if !opts.overlay_path.is_empty() {
@@ -325,10 +350,14 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
     }
     let hd = b.drive.high_density
     let guest = CompactGuest { bus: move b, cpu: move c }
-    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, 512, 342)?
+    let swaps = load_swap_disks(opts.swap_disks, model.has_superdrive(), model.disk_size())
+    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, 512, 342, swaps)?
     if !opts.pram_path.is_empty() { std.sys.Fs.write(opts.pram_path, macplus.save_pram(guest.bus.rtc))? }
     if !opts.overlay_path.is_empty() && guest.bus.drive.dirty {
         std.sys.Fs.write(opts.overlay_path, macplus.export_overlay(guest.bus.drive, disk))?
+    }
+    if !opts.scsi_overlay_path.is_empty() && !scsi_base.is_empty() && guest.bus.scsi.dirty {
+        std.sys.Fs.write(opts.scsi_overlay_path, macplus.export_scsi_overlay(guest.bus.scsi, scsi_base))?
     }
     rc
 }
@@ -340,14 +369,27 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
         .ClassicII => mac30.classic2(move image)?,
         .Se30 => mac30.machine(move image, move video)?,
     }
+    if !mac30.set_ram(mut b, opts.ram_bytes) {
+        std.sys.Stdio.eprintln("RAM size is not valid for selected 68030 model (use 2m, 4m or 6m on Classic II; 4m, 8m or 16m on SE/30, IIcx, IIci)")
+        return 2
+    }
     let pram_in = read_optional(opts.pram_path, 4096)
     if !pram_in.is_empty() {
         if model == .ClassicII { mac30.egret_load_pram(mut b.egret, pram_in) }
         else { macplus.load_pram(mut b.rtc, pram_in) }
     }
+    let scsi_base: Vec<u8> = []
     if !opts.scsi_path.is_empty() {
-        let scsi_img = read_optional(opts.scsi_path, 67108864)
-        if !scsi_img.is_empty() { macplus.mount_scsi_disk(mut b.scsi, scsi_img) }
+        let scsi_img = read_optional(opts.scsi_path, MAX_SCSI_BYTES)
+        if !scsi_img.is_empty() {
+            if !opts.scsi_overlay_path.is_empty() {
+                let ov = read_optional(opts.scsi_overlay_path, MAX_SCSI_OVERLAY_BYTES)
+                macplus.mount_scsi_disk_with_overlay(mut b.scsi, scsi_img, ov)
+                scsi_base = move scsi_img
+            } else {
+                macplus.mount_scsi_disk(mut b.scsi, scsi_img)
+            }
+        }
     }
     b.scc.loopback = opts.serial_loopback
     if !disk.is_empty() {
@@ -369,7 +411,8 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
         .Se30 => "Bloodmac — Macintosh SE/30",
     }
     let guest = Se30Guest { bus: move b, cpu: move c }
-    let rc = play_window(mut guest, title, check, hd, false, true, gw, gh)?
+    let swaps = load_swap_disks(opts.swap_disks, true, 819200)
+    let rc = play_window(mut guest, title, check, hd, false, true, gw, gh, swaps)?
     if !opts.pram_path.is_empty() {
         let data = if model == .ClassicII { mac30.egret_save_pram(guest.bus.egret) } else { macplus.save_pram(guest.bus.rtc) }
         std.sys.Fs.write(opts.pram_path, data)?
@@ -377,10 +420,30 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
     if !opts.overlay_path.is_empty() && !disk.is_empty() && guest.bus.drive.dirty {
         std.sys.Fs.write(opts.overlay_path, macplus.export_overlay(guest.bus.drive, disk))?
     }
+    if !opts.scsi_overlay_path.is_empty() && !scsi_base.is_empty() && guest.bus.scsi.dirty {
+        std.sys.Fs.write(opts.scsi_overlay_path, macplus.export_scsi_overlay(guest.bus.scsi, scsi_base))?
+    }
     rc
 }
 
-priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+priv fn load_swap_disks(paths: [str], superdrive: bool, base_size: u64) -> Vec<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<Vec<u8>> = []
+    for path in paths {
+        let loaded: Option<Vec<u8>> = try read_floppy(path)
+        if loaded is .Some(raw) {
+            if raw.len() == base_size || (superdrive && raw.len() == 1474560) {
+                out.push(move raw)
+            } else {
+                std.sys.Stdio.eprintln("ignoring --swap-floppy $path: incompatible disk size")
+            }
+        } else {
+            std.sys.Stdio.eprintln("ignoring --swap-floppy $path: failed to read or unwrap floppy image")
+        }
+    }
+    out
+}
+
+priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64, swaps: [Vec<u8>]) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let init_scale: f32 = if guest_w > 512 { 1.5 } else { 2.0 }
     let init_w = guest_w.to_f32() * init_scale
     let init_h = guest_h.to_f32() * init_scale
@@ -401,6 +464,9 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
     let early_check = !check.is_empty() && early
     let deadline = std.perf.now_ns()
     let turbo = true
+    let swap_idx: u64 = 0
+    let empty_frames: u64 = 0
+    let had_disk = !guest.drive_empty()
     loop {
         let now = std.perf.now_ns()
         let wait = if now < deadline { (deadline - now + 999999) / 1000000 } else { 0 }
@@ -431,12 +497,20 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                 guest.release_mouse()
                 p.active = false
                 p.pressed = false
-                for code in 0..59 { guest.key(mut held, code, false) }
+                for code in 0..64 { guest.key(mut held, code, false) }
             }
             if e.kind == 14 || e.kind == 7 || e.kind == 8 || e.kind == 18 {
+                if e.kind == 7 && !swaps.is_empty() && (e.b == 111 || (e.b == 14 && (e.mods & 5) == 5)) {
+                    guest.insert_floppy(swaps[swap_idx])
+                    swap_idx = (swap_idx + 1) % swaps.len()
+                    had_disk = true
+                    empty_frames = 0
+                    continue
+                }
                 guest.key(mut held, 55, (e.mods & 1) != 0)
                 guest.key(mut held, 56, (e.mods & 2) != 0)
                 guest.key(mut held, 58, (e.mods & 4) != 0)
+                guest.key(mut held, 59, (e.mods & 8) != 0)
                 if e.kind == 8 && e.b > 0 {
                     guest.key(mut held, macplus.text_key(e.b.to_u64()), true)
                 } else if e.kind != 14 && e.b >= 0 {
@@ -508,6 +582,21 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
             }
         }
         frame += 1
+        if check.is_empty() && !swaps.is_empty() {
+            if guest.drive_empty() {
+                if had_disk {
+                    empty_frames += 1
+                    if empty_frames >= 60 {
+                        guest.insert_floppy(swaps[swap_idx])
+                        swap_idx = (swap_idx + 1) % swaps.len()
+                        empty_frames = 0
+                    }
+                }
+            } else {
+                had_disk = true
+                empty_frames = 0
+            }
+        }
         guest.tick_frame(mut p, frame)?
         if turbo && frame % 16 != 0 { continue }
         guest.pixels(mut rgba)

@@ -263,8 +263,14 @@ pub fn set_ipl(mut b: Bus, level: u64) {
 }
 
 pub fn machine(move image: Vec<u8>, model: Model) -> Bus fails { Fault } {
+    machine_with_ram(move image, model, model.ram_size())?
+}
+
+pub fn machine_with_ram(move image: Vec<u8>, model: Model, ram_bytes: u64) -> Bus fails { Fault } {
     if image.len() != model.rom_size() { fail .InvalidRom }
-    Bus { model, ram: Vec.filled(model.ram_size(), 0), rom: move image, rtc: new_rtc(),
+    let bytes = if ram_bytes == 0 { model.ram_size() } else { ram_bytes }
+    if !model.valid_ram(bytes) { fail .InvalidRom }
+    Bus { model, ram: Vec.filled(bytes, 0), rom: move image, rtc: new_rtc(),
         drive: Drive { media: [], sides: model.disk_size() / 409600,
             pwm_spindle: model == .Mac128K || model == .Mac512K, superdrive: model.has_superdrive() },
         trace: [], audio: [] }
@@ -442,7 +448,7 @@ pub fn read_byte(mut b: Bus, address: u64, fc: u64) -> u64 fails { Fault } {
     } else { addr >= 0xc00000 && addr < 0xe00000 }) {
         iwm_access(mut b, addr, false, 0)
     } else if !b.rom.is_empty() && b.model.has_scsi() && !odd && (addr & 0xf80000) == 0x580000 {
-        let v = if !b.scsi.disk.is_empty() && (addr & 0x200) != 0 { scsi_dma_read(mut b.scsi) } else { scsi_read(b.scsi, addr) }
+        let v = if !b.scsi.disk.is_empty() && (addr & 0x200) != 0 { scsi_dma_read(mut b.scsi) } else { scsi_read_reg(mut b.scsi, addr) }
         v << 8
     } else if !b.rom.is_empty() && b.model.has_scsi() && odd && (addr & 0xf80000) == 0x580000 {
         // The NCR 5380 drives the upper lane only; odd reads float.
@@ -505,7 +511,7 @@ pub fn write_byte(mut b: Bus, address: u64, value: u64, fc: u64) fails { Fault }
     } else if !b.rom.is_empty() && b.model.has_scsi() &&
         addr >= 0x580000 && addr < 0x600000 && (addr & 1) == 0 {
         // NCR /IOR is selected by the even address even on a CPU write.
-        let _ = if !b.scsi.disk.is_empty() && (addr & 0x200) != 0 { scsi_dma_read(mut b.scsi) } else { scsi_read(b.scsi, addr) }
+        let _ = if !b.scsi.disk.is_empty() && (addr & 0x200) != 0 { scsi_dma_read(mut b.scsi) } else { scsi_read_reg(mut b.scsi, addr) }
     } else if !b.rom.is_empty() && b.model.has_scsi() && (addr & 0xf80001) == 0x580001 {
         if !b.scsi.disk.is_empty() && (addr & 0x200) != 0 { scsi_dma_write(mut b.scsi, byte) }
         else { scsi_write(mut b.scsi, addr, byte) }

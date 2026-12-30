@@ -61,21 +61,25 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   with Pseudo-DMA and verify Macintosh Plus and SE/30 Finder boot directly from
   SCSI with no floppy inserted (`tools/scsi-test.sh`).
 
-## 0.1.3 — System 7 (next)
+## 0.1.3 — System 7
 
-- [ ] Configurable RAM sizes (`--ram 1m|2m|4m|8m|16m`) so Plus, Classic, SE/30,
-  IIcx, IIci, and Classic II meet System 7 memory and 32-bit addressing setups.
-- [ ] Boot System 7.0.1 / 7.1 Disk Tools floppy to Finder on **Macintosh Classic II**
-  (completing full Finder + Egret input verification), **SE/30**, **IIcx**, and
-  **IIci** (including 1/2/4/8bpp color depth switching in the Monitors Control Panel).
-- [ ] Add writable SCSI overlays (`--scsi-overlay`), Disk Copy 4.2 (`.image`)
-  unwrapping, and runtime floppy swapping so System 7 can be installed onto and
-  booted persistently from a SCSI hard disk.
-- [ ] Validate System 7 32-bit addressing and 68030 Virtual Memory (Format A/B
-  bus-error page-fault frames, `PMOVE`, `PTEST`, `PFLUSH`, `PLOAD`) on IIci and
-  Classic II.
-- [ ] Verify System 7 Sound Manager alert/chime playback, persistent PRAM across
-  restarts, and add pinned System 7 headless & native UI regressions.
+- [x] Configurable RAM sizes (`--ram 1m|2m|4m|6m|8m|16m`) so Plus, SE, Classic,
+  SE/30, IIcx, IIci, and Classic II meet System 7 memory and 32-bit addressing setups.
+- [x] Boot System 7.0.1 to Finder on **Macintosh Plus (4m)**, **SE**, **Classic**,
+  **SE/30 (4m/8m/16m)**, **IIcx (Toby 1/8bpp)**, **IIci (RBV 1/2/4/8bpp)**, and
+  **Macintosh Classic II (2m/4m/6m)**, including full Classic II Finder + Egret
+  mouse/keyboard native UI verification (`BLOODMAC_MODEL=classic2-s7 sh tools/ui-test.sh`).
+- [x] Add writable SCSI diff overlays (`--scsi-overlay`, up to 256 MiB images),
+  Disk Copy 4.2 (`.image`) unwrapping with checksum verification, and runtime
+  floppy swapping (`--swap-floppy`, F12 / Cmd+Opt+E / guest-eject auto-swap).
+- [x] Validate System 7 32-bit addressing (IIci `--ram 16m`, PRAM `$8A`) and
+  68030 Virtual Memory primitives (Format B bus-error retry frames with `An`
+  rollback, `PTEST` `A` bit & full `MMUSR` bits, `U`/`M` PTE updates, indirect
+  descriptors, supervisor-only `S` bit, `PMOVE`/`PFLUSH`/`PLOAD`).
+- [x] Verify System 7 Sound Manager / startup chime capture, non-parity IIci
+  VIA1 board ID (`0xEF`) eliminating warm-boot parity alerts, persistent PRAM
+  across restarts (RTC & Egret 68HC05), ADB Control/arrow keys, and pinned
+  System 7 headless & native UI regressions (`tools/sys7-test.sh`).
 
 ## Future milestones
 

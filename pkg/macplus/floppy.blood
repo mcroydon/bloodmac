@@ -263,6 +263,22 @@ pub fn disk_write_gcr(mut d: Drive, side: u64, byte: u64) {
     }
 }
 
+pub fn eject_disk(mut d: Drive) {
+    if !d.media.is_empty() { d.switched = true }
+    d.media.clear()
+    d.raw.clear()
+    d.write_buf.clear()
+    d.writable = false
+    d.dirty = false
+    d.motor = false
+}
+
+pub fn insert_disk(mut d: Drive, data: [u8]) {
+    if !d.media.is_empty() { eject_disk(mut d) }
+    d.switched = true
+    mount_disk(mut d, data)
+}
+
 pub fn mount_disk(mut d: Drive, data: [u8]) {
     d.high_density = data.len() == 1474560
     if !d.high_density {

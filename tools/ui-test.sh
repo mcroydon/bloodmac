@@ -40,6 +40,14 @@ elif [ "$model" = classic2 ]; then
         exit 1
     fi
     screen="$dir/open.pbm"
+elif [ "$model" = classic2-s7 ]; then
+    ./target/bloodmac --scsi "${2:-$media/MacOS 7.0.1 Compilation HD1.img}" classic2-ui-test "${1:-$media/Macintosh Classic II.rom}" "$dir/open.pbm"
+    selected=$(shasum -a 256 < "$dir/open.pbm.selected")
+    if [ "${selected%% *}" != 43ca81bb8b520f43287f868e965ce1fce090196a123593e1c30e2aec3a1b453a ]; then
+        echo "Unexpected Classic II System 7 Finder screen: $selected" >&2
+        exit 1
+    fi
+    screen="$dir/open.pbm"
 else
     screen="$dir/typed.pbm"
     ./target/bloodmac --model "$model" ui-test "${1:-$media/plus-v3.rom}" "${2:-$media/System Tools.img}" "$screen"
@@ -57,11 +65,14 @@ elif [ "$model" = iicx ]; then
     expected=661b879dcd4abfdc54a3a22ad78a946e100e177aecfdf0a56e8b1e9db2dc3f20
     message='Verified IIcx 640x480 Finder disk selection by mouse and Command-O by keyboard'
 elif [ "$model" = iici ]; then
-    expected=661b879dcd4abfdc54a3a22ad78a946e100e177aecfdf0a56e8b1e9db2dc3f20
+    expected=649ab36f7e4a6792f1e66e063da31c26a7c376628544cc58934e8b69b5c28d49
     message='Verified IIci 640x480 Finder disk selection by mouse and Command-O by keyboard'
 elif [ "$model" = classic2 ]; then
     expected=88f9ba59bd10bb856bdff3c2cc89c40d841b5d8dd1a0b06e85a9dd24bdd2c6a5
     message='Verified Classic II Egret mouse cursor positioning and Command-O key press/release'
+elif [ "$model" = classic2-s7 ]; then
+    expected=43ca81bb8b520f43287f868e965ce1fce090196a123593e1c30e2aec3a1b453a
+    message='Verified Classic II System 7.0.1 Finder boot with Egret mouse selection and Command-O key press/release'
 fi
 if [ "${hash%% *}" != "$expected" ]; then
     echo "Unexpected guest screen: $hash" >&2

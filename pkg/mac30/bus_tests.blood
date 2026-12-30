@@ -282,3 +282,15 @@ test "Egret PRAM save and load round-trip preserves 256 bytes" {
     egret_load_pram(mut e2, saved)
     assert e2.pram[0x08] == 0x11 && e2.pram[0x77] == 0xee
 }
+
+test "configurable 68030 RAM validates model bounds and mirrors SE/30 8 MiB banks" {
+    let b = machine(Vec.filled(262144, 0), Vec.filled(8192, 0))?
+    b.overlay = false
+    assert set_ram(mut b, 8388608) && b.ram.len() == 8388608
+    write(mut b, 0x100, 4, 0x12345678)?
+    assert read(b, 0x800100, 4)? == 0x12345678
+    assert set_ram(mut b, 16777216) && b.ram.len() == 16777216
+    assert !set_ram(mut b, 2097152)
+    let c2 = classic2(Vec.filled(524288, 0))?
+    assert set_ram(mut c2, 2097152) && set_ram(mut c2, 6291456) && !set_ram(mut c2, 16777216)
+}

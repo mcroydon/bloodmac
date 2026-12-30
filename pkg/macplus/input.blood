@@ -50,16 +50,29 @@ pub fn text_key(ch: u64) -> u64 {
     255
 }
 
+pub fn host_key_to_adb(code: u64) -> u64 {
+    match code {
+        59 => 54,  // Control -> ADB Control (0x36)
+        123 => 59, // Left Arrow -> ADB Left (0x3B)
+        124 => 60, // Right Arrow -> ADB Right (0x3C)
+        125 => 61, // Down Arrow -> ADB Down (0x3D)
+        126 => 62, // Up Arrow -> ADB Up (0x3E)
+        _ => code,
+    }
+}
+
 pub fn key_change(mut b: Bus, mut held: u64, code: u64, down: bool) {
-    queue_key(mut b.keys, mut held, code, down, b.model.is_se())
+    let mapped = if b.model.is_se() { host_key_to_adb(code) } else { code }
+    queue_key(mut b.keys, mut held, mapped, down, b.model.is_se())
 }
 
 pub fn queue_adb_key(mut keys: Vec<u8>, mut held: u64, code: u64, down: bool) {
-    queue_key(mut keys, mut held, code, down, true)
+    queue_key(mut keys, mut held, host_key_to_adb(code), down, true)
 }
 
 priv fn queue_key(mut keys: Vec<u8>, mut held: u64, code: u64, down: bool, adb: bool) {
-    if code > 58 || keys.len() >= 256 { return }
+    let limit: u64 = if adb { 63 } else { 58 }
+    if code > limit || keys.len() >= 256 { return }
     let mask: u64 = 1 << code
     if ((held & mask) != 0) == down { return }
     held ^= mask

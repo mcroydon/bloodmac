@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.3
+
+- Add full **System 7.0.1** boot support across **Macintosh Plus (`--ram 4m`)**,
+  **SE**, **Classic**, **SE/30**, **IIcx**, **IIci**, and **Classic II**,
+  verified by `tools/sys7-test.sh` and `BLOODMAC_MODEL=classic2-s7 sh tools/ui-test.sh`.
+- Add configurable RAM (`--ram 1m|2m|4m|6m|8m|16m`) with model validation and
+  SE/30 / IIcx 8 MiB bank mirroring.
+- Add Disk Copy 4.2 (`.image`) header and checksum unwrapping, runtime floppy
+  eject/insert and swapping (`--swap-floppy`, F12 / Cmd+Opt+E / guest-eject
+  auto-swap), and writable SCSI 512-byte diff overlays (`--scsi-overlay`) with
+  a 256 MiB SCSI image cap.
+- Upgrade 68030 CPU/MMU for System 7, 32-bit addressing, and Virtual Memory:
+  `RTR` (`0x4e77`), `U`/`M` PTE bit updates, indirect descriptors, supervisor-only
+  `S` enforcement, `PTEST` `A`-bit descriptor loading with full `MMUSR` bits,
+  and Format B bus-error retry frames with `An` rollback.
+- Fix System 7 device compatibility: NCR 5380 Pseudo-DMA `/REQ` handshake pulse,
+  SE/30 & IIcx NuBus `EmptySlot` probing across `0x90000000..0xFEFFFFFF`, Toby
+  20-bit slot VRAM mirroring for 32-Bit QuickDraw (1/8bpp color Finder), Egret
+  68HC05 PRAM read/write (`0x02`/`0x08`) for Classic II SCSI boot & persistence,
+  and standard non-parity IIci VIA1 Port A ID (`0xEF`) eliminating warm-boot
+  parity alerts with `--pram`.
+- Add extended ADB mappings for Control and arrow keys (`pkg/macplus/input.blood`)
+  and verify 1/2/4/8bpp color depths on IIci (RBV) and IIcx (Toby) plus 16 MiB
+  32-bit addressing on IIci.
+
 ## 0.1.2
 
 - Add **Macintosh Classic** (`--model classic`) with 512 KiB ROM, 800K GCR and

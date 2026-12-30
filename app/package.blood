@@ -1,6 +1,6 @@
 Package {
     name: "bloodmac"
-    version: "0.1.2"
+    version: "0.1.3"
     entry: "bloodmac.main"
     ffi: .Some { value: Ffi {
         symbols: ["bloodmac_cursor", "bloodmac_audio_push8", "bloodmac_audio_close"]
