@@ -695,3 +695,75 @@ test "Quadra 700/650/800 hardware: IDs, DAFB 1/8/16/24bpp + monitor sense, SONIC
     assert c8_2.pc == 0x40800010 && b8_2.tc040 == 0x8000 && b8_2.srp040 == 0x00100000
     assert read_data(mut b8_2, 0x5000e004, 4)? == 0x12345678 && read(b8_2, 0xf9000000, 2)? == 0x7c00
 }
+
+test "Quadra SONIC DP83932C DMA: LCAM, RRRA, multi-fragment TXP, RX ring + VIA2 Slot 9 IRQ" {
+    let b = quadra800(Vec.filled(1048576, 0))?
+    b.overlay = false
+    // Configure 32-bit mode (DCR.DW = 0x0020), RCR = BRD (0x1000), IMR = LCD|PKTRX|TXDN (0x1600).
+    write(mut b, 0x5000a000, 4, 0x0080)? // CR: RST
+    write(mut b, 0x5000a004, 4, 0x0020)? // DCR: DW=1 (32-bit stride=4)
+    write(mut b, 0x5000a008, 4, 0x1000)? // RCR: BRD
+    write(mut b, 0x5000a010, 4, 0x1600)? // IMR: LCD | PKTRX | TXDN
+    // 1. Load CAM entry 0 with MAC 02:11:22:33:44:55 from RAM 0x00010000 via LCAM.
+    write(mut b, 0x00010000, 4, 0x0000)? // cep = 0
+    write(mut b, 0x00010004, 4, 0x1102)? // cap0 = byte1<<8 | byte0
+    write(mut b, 0x00010008, 4, 0x3322)? // cap1
+    write(mut b, 0x0001000c, 4, 0x5544)? // cap2
+    write(mut b, 0x00010010, 4, 0x0001)? // CE = bit 0
+    write(mut b, 0x5000a050, 4, 0x0001)? // URRA = 0x0001
+    write(mut b, 0x5000a098, 4, 0x0000)? // CDP = 0x0000
+    write(mut b, 0x5000a09c, 4, 0x0001)? // CDC = 1
+    write(mut b, 0x5000a000, 4, 0x0200)? // CR: LCAM
+    assert (read_data(mut b, 0x5000a014, 4)? & 0x1000) != 0 // ISR_LCD
+    assert b.sonic.cam[0] == 0x02 && b.sonic.cam[5] == 0x55 && b.sonic.regs[37] == 1
+    write(mut b, 0x5000a014, 4, 0x1000)? // Ack ISR_LCD
+    // 2. Set up RRA at 0x00011000 (1 buffer at 0x00020000, 2048 words = 4096 bytes) and RX desc at 0x00012000.
+    write(mut b, 0x00011000, 4, 0x0000)? // buff_ptr0
+    write(mut b, 0x00011004, 4, 0x0002)? // buff_ptr1 -> 0x00020000
+    write(mut b, 0x00011008, 4, 0x0800)? // buff_wc0 = 2048 words
+    write(mut b, 0x0001100c, 4, 0x0000)? // buff_wc1
+    write(mut b, 0x5000a054, 4, 0x1000)? // RSA
+    write(mut b, 0x5000a058, 4, 0x1020)? // REA
+    write(mut b, 0x5000a05c, 4, 0x1000)? // RRP
+    write(mut b, 0x5000a060, 4, 0x1010)? // RWP
+    write(mut b, 0x5000a000, 4, 0x0100)? // CR: RRRA
+    // Two chained RX descriptors at 0x00012000 and 0x00012040 (first has EOL=1 initially to test EOL clearing).
+    write(mut b, 0x00012014, 4, 0x2041)? // link -> 0x2040 | EOL
+    write(mut b, 0x00012018, 4, 0xffff)? // in_use = SONIC-owned
+    write(mut b, 0x00012054, 4, 0x2001)? // link -> 0x2000 | EOL
+    write(mut b, 0x00012058, 4, 0xffff)? // in_use = SONIC-owned
+    write(mut b, 0x5000a034, 4, 0x0001)? // URDA = 0x0001
+    write(mut b, 0x5000a038, 4, 0x2000)? // CRDA = 0x2000
+    write(mut b, 0x5000a000, 4, 0x0008)? // CR: RXEN
+    // 3. Multi-fragment TX descriptor at 0x00013000 (2 frags: 14B header at 0x00030000 + 46B payload at 0x00030100).
+    for i in 0..6 { b.ram[0x30000 + i] = 0xff }
+    b.ram[0x30006] = 0x02; b.ram[0x30007] = 0x11; b.ram[0x30008] = 0x22
+    b.ram[0x30009] = 0x33; b.ram[0x3000a] = 0x44; b.ram[0x3000b] = 0x55
+    b.ram[0x3000c] = 0x08; b.ram[0x3000d] = 0x06
+    for i in 0..46 { b.ram[0x30100 + i] = (i + 1).to_u8() }
+    write(mut b, 0x00013000, 4, 0)?      // status
+    write(mut b, 0x00013004, 4, 0)?      // config
+    write(mut b, 0x00013008, 4, 60)?     // pkt_size
+    write(mut b, 0x0001300c, 4, 2)?      // frag_count = 2
+    write(mut b, 0x00013010, 4, 0x0000)?; write(mut b, 0x00013014, 4, 0x0003)?; write(mut b, 0x00013018, 4, 14)?
+    write(mut b, 0x0001301c, 4, 0x0100)?; write(mut b, 0x00013020, 4, 0x0003)?; write(mut b, 0x00013024, 4, 46)?
+    write(mut b, 0x00013028, 4, 0x0001)? // EOL
+    write(mut b, 0x5000a018, 4, 0x0001)? // UTDA = 0x0001
+    write(mut b, 0x5000a01c, 4, 0x3000)? // CTDA = 0x3000
+    write(mut b, 0x5000a000, 4, 0x0002)? // CR: TXP
+    assert read(b, 0x00013000, 4)? == 0x0001 // PTX status written back
+    let tx = sonic_take_tx(mut b.sonic)
+    assert tx.len() == 1 && tx[0].len() == 60 && tx[0][12] == 0x08 && tx[0][13] == 0x06 && tx[0][14] == 1 && tx[0][59] == 46
+    write(mut b, 0x5000a014, 4, 0x0200)? // Ack ISR_TXDN
+    // 4. Push external RX packet matching CAM entry 0 -> delivered to RBA 0x00020000, RX desc updated, VIA2 Slot 9 IRQ!
+    let rx_pkt: Vec<u8> = Vec.filled(60, 0xaa)
+    rx_pkt[0] = 0x02; rx_pkt[1] = 0x11; rx_pkt[2] = 0x22; rx_pkt[3] = 0x33; rx_pkt[4] = 0x44; rx_pkt[5] = 0x55
+    rx_pkt[12] = 0x08; rx_pkt[13] = 0x00; rx_pkt[14] = 0x45
+    assert sonic_push_rx(mut b.sonic, rx_pkt.view_of())
+    // Enable VIA2 Slot 9 IRQ (VIA2 PA0 active-low -> VIA2 CA1 -> Level 2).
+    write(mut b, 0x50f03c00, 1, 0x82)? // VIA2 IER |= CA1
+    assert interrupt_level(mut b) == 2
+    assert (read_data(mut b, 0x5000a014, 4)? & 0x0400) != 0 // ISR_PKTRX
+    assert read(b, 0x00012004, 4)? == 64 && read(b, 0x00012018, 4)? == 0 // len=60+4 FCS, in_use=0
+    assert b.ram[0x20000] == 0x02 && b.ram[0x2000e] == 0x45
+}

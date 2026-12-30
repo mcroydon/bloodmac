@@ -1,6 +1,6 @@
 Package {
     name: "bloodmac"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "bloodmac.main"
     ffi: .Some { value: Ffi {
         symbols: [
@@ -20,6 +20,25 @@ Package {
             "bloodmac_eth_rx_byte",
             "bloodmac_paste_begin",
             "bloodmac_paste_byte",
+            "bloodmac_share_path_reset",
+            "bloodmac_share_path_byte",
+            "bloodmac_share_scan",
+            "bloodmac_share_name_len",
+            "bloodmac_share_name_byte",
+            "bloodmac_share_load_rsrc",
+            "bloodmac_share_rsrc_byte",
+            "bloodmac_nat_dns_ip",
+            "bloodmac_nat_buf_reset",
+            "bloodmac_nat_buf_push",
+            "bloodmac_nat_rx_byte",
+            "bloodmac_nat_udp_send",
+            "bloodmac_nat_udp_recv",
+            "bloodmac_nat_udp_close",
+            "bloodmac_nat_tcp_open",
+            "bloodmac_nat_tcp_poll",
+            "bloodmac_nat_tcp_send",
+            "bloodmac_nat_tcp_recv",
+            "bloodmac_nat_tcp_close",
             "bloodmac_hostio_close",
         ]
         macos: Link {

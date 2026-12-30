@@ -1,6 +1,6 @@
 namespace bloodmac
 
-priv const VERSION: str = "0.2.0"
+priv const VERSION: str = "0.2.1"
 priv const MAX_ROM_BYTES: u64 = 1048576
 priv const MAX_VIDEO_ROM_BYTES: u64 = 131072
 priv const MAX_FLOPPY_BYTES: u64 = 2097152
@@ -113,7 +113,7 @@ priv fn parse_ram_size(spec: str) -> u64 {
     else { 0 }
 }
 
-priv fn boot(move image: Vec<u8>, model: macplus.Model, limit: u64, prefix: str, disk: [u8], opts: RunOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, macplus.Fault } {
+priv fn boot(move image: Vec<u8>, model: macplus.Model, limit: u64, prefix: str, disk: [u8], opts: RunOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs, HostIo } fails { std.sys.IoError, macplus.Fault } {
     if opts.ram_bytes != 0 && !model.valid_ram(opts.ram_bytes) {
         std.sys.Stdio.eprintln("RAM size is not valid for selected compact Mac model (use 1m, 2m or 4m on Plus/SE/Classic)")
         return 2
@@ -136,6 +136,7 @@ priv fn boot(move image: Vec<u8>, model: macplus.Model, limit: u64, prefix: str,
         }
     }
     mount_extra_scsi(mut b.scsi, opts.scsi_mounts.view_of())
+    mount_share_dir(mut b.scsi, opts.share_dir)
     b.scc.loopback = opts.serial_loopback
     if !disk.is_empty() {
         if !opts.overlay_path.is_empty() {
@@ -200,7 +201,7 @@ priv fn benchmark() needs { std.sys.Stdio } fails { std.sys.IoError, macplus.Fau
     std.sys.Stdio.write_out("10000000 instructions, $cycles cycles, $elapsed ns, $mhz MHz (synthetic CPU/bus only), PC=${hex(c.pc,8)} RAM=${hex(macplus.word_at(b.ram,0),4)}\n")?
 }
 
-priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, capture: str, disk: str, opts: RunOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, capture: str, disk: str, opts: RunOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs, HostIo } fails { std.sys.IoError } {
     let image = read_bounded(rom, MAX_ROM_BYTES)?
     let video_image: Vec<u8> = if !video.is_empty() { read_bounded(video, MAX_VIDEO_ROM_BYTES)? } else { [] }
     try {
@@ -255,8 +256,9 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
             }
         }
         mount_extra_scsi(mut b.scsi, opts.scsi_mounts.view_of())
+        mount_share_dir(mut b.scsi, opts.share_dir)
         b.scc.loopback = opts.serial_loopback
-        if (opts.ethernet || opts.eth_local_port != 0) && (model == .MacII || model == .IIci || model == .IIsi || model == .IIcx || model == .IIx || model == .IIfx) {
+        if (opts.ethernet || opts.eth_nat || opts.eth_local_port != 0) && (model == .MacII || model == .IIci || model == .IIsi || model == .IIcx || model == .IIx || model == .IIfx) {
             mac30.enable_ethernet(mut b.eth)
         }
         let disk_data: Vec<u8> = []
@@ -410,6 +412,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     return 2
                 }
                 args = args.slice(2, args.len())
+            } else if args[0] == "--share-dir" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --share-dir DIR"); return 2 }
+                opts.share_dir = args[1].clone()
+                args = args.slice(2, args.len())
             } else if args[0] == "--swap-floppy" {
                 if args.len() < 2 { std.sys.Stdio.eprintln("expected --swap-floppy PATH"); return 2 }
                 if opts.swap_disks.len() < 16 { opts.swap_disks.push(args[1].clone()) }
@@ -452,6 +458,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             } else if args[0] == "--ethernet" {
                 opts.ethernet = true
                 args = args.slice(1, args.len())
+            } else if args[0] == "--eth-nat" {
+                opts.ethernet = true
+                opts.eth_nat = true
+                args = args.slice(1, args.len())
             } else if args[0] == "--eth-udp" {
                 if args.len() < 2 { std.sys.Stdio.eprintln("expected --eth-udp LOCAL_PORT:REMOTE_PORT"); return 2 }
                 if parse_port_pair(args[1]) is .Some((lp, rp)) {
@@ -471,7 +481,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             } else if args.len() == 1 && args[0] == "--version" {
                 std.sys.Stdio.write_out("bloodmac $VERSION\n")?
             } else if args.len() == 1 && args[0] == "--help" {
-                std.sys.Stdio.write_out("bloodmac $VERSION\nusage: bloodmac [--model plus|512ke|128k|512k|se|se-fdhd|classic|pb100] [--ram 1m|2m|4m|6m|8m|10m|16m|36m] [--monitor 12|13|16|21] [--video-rom PATH] [--state PATH|--save-state PATH|--load-state PATH] [--pram PATH] [--floppy-overlay PATH] [--swap-floppy PATH] [--scsi PATH] [--scsi-overlay PATH] [--scsi-id N:PATH] [--scsi-cd PATH] [--scsi-cd-id N:PATH] [--serial-loopback|--serial-pty|--serial-tcp PORT] [--ethernet] [--eth-udp LOCAL:REMOTE] [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH | ui-test ROM IMAGE OUTPUT]\n")?
+                std.sys.Stdio.write_out("bloodmac $VERSION\nusage: bloodmac [--model plus|512ke|128k|512k|se|se-fdhd|classic|pb100] [--ram 1m|2m|4m|6m|8m|10m|16m|36m|64m|128m] [--monitor 12|13|16|21] [--video-rom PATH] [--state PATH|--save-state PATH|--load-state PATH] [--pram PATH] [--floppy-overlay PATH] [--swap-floppy PATH] [--scsi PATH] [--scsi-overlay PATH] [--scsi-id N:PATH] [--scsi-cd PATH] [--scsi-cd-id N:PATH] [--share-dir DIR] [--serial-loopback|--serial-pty|--serial-tcp PORT] [--ethernet] [--eth-nat] [--eth-udp LOCAL:REMOTE] [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH | ui-test ROM IMAGE OUTPUT]\n")?
                 std.sys.Stdio.write_out("       bloodmac se30-probe ROM VIDEO_ROM STEPS [PBM [DISK]]\n")?
                 std.sys.Stdio.write_out("       bloodmac se30-play ROM VIDEO_ROM [DISK]\n")?
                 std.sys.Stdio.write_out("       bloodmac mac2-probe ROM VIDEO_ROM STEPS [PPM [DISK]]\n")?

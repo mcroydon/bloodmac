@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.1
+
+- Add **host folder → Mac desktop sharing (`--share-dir DIR`)**: clean-room
+  `caps: []` HFS (Mac OS Standard) volume synthesizer (`pkg/macplus/hfs.blood`)
+  with MacBinary II/III (`.bin`) CRC-16 unpacking, AppleDouble (`._`) parsing,
+  and macOS native resource fork (`..namedfork/rsrc`) support via bounded host
+  scanning (`app/hostio.m`), plus `.BloodSCSI` `dNeedTime` / `accRun` (`diskEvt`)
+  auto-mounting so `"Bloodmac Share"` appears directly on System 6, System
+  7.5.3, and Mac OS 8.1 Finder desktops.
+- Add **interactive UX upgrades** (`app/window.blood`): dynamic runtime display
+  resizing when the guest switches monitor resolution, Pause/Resume (`F6` /
+  `Cmd+Shift+P`), Turbo speed toggle (`F7` / `Cmd+Shift+T`), and instant
+  `.ppm`/`.pbm` screenshot capture (`F8` / `Cmd+Shift+S`).
+- Complete **Quadra SONIC DP83932C DMA** (`pkg/mac30/quadra.blood`,
+  `pkg/mac30/bus.blood`): full `LCAM` CAM loading, multi-fragment `TXP`
+  descriptor-ring gathering, `RRRA`/`RXEN` RX descriptor-ring delivery with EOL
+  re-check, loopback, VIA2 Slot 9 Level 2 IRQ, and save/load serialization,
+  wired into `--eth-udp` and `--eth-nat`.
+- Add **zero-setup user-mode Ethernet NAT bridge (`--eth-nat`)** (`app/net.blood`
+  + bounded non-blocking POSIX shims in `app/hostio.m`): ARP, BOOTP/DHCP
+  (`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`), ICMP Echo ping
+  responder, UDP/DNS proxy (forwarding to host `/etc/resolv.conf` or `1.1.1.1`),
+  and TCP NAT proxy (blocking host loopback/link-local SSRF, `SO_NOSIGPIPE`)
+  for both NuBus DP8390 and Quadra SONIC Ethernet with no root or tun/tap.
+
 ## 0.2.0
 
 - Add clean-room **Motorola 68040 CPU / MMU / FPU core** (`pkg/mac30`):

@@ -155,16 +155,26 @@ clean-room MIT 68000 SCSI boot driver), `--scsi-overlay PATH`
 (non-destructive writable SCSI 512-byte diff overlay), `--scsi-id N:PATH`
 (attach additional SCSI hard disks on IDs 0–6), `--scsi-cd PATH` /
 `--scsi-cd-id N:PATH` (AppleCD SC / Sony CDU-8003A SCSI CD-ROM target, default
-ID 3), `--serial-loopback` / `--serial-pty` / `--serial-tcp PORT` (Z8530 SCC
-Modem port loopback, macOS PTY, or `127.0.0.1` TCP bridge; Level 4 SCC
-interrupts and SDLC LocalTalk handshaking allow unmodified System 7.1–7.5.5
-disks to boot with AppleTalk active), and `--ethernet` /
-`--eth-udp LOCAL:REMOTE` (NuBus Slot A DP8390 Ethernet card on Mac II/IIx/IIcx/IIci/IIsi
-with optional `127.0.0.1` UDP packet bridge). In the interactive window, press
-`F5` / `F9` to quick-save / quick-restore snapshots, `Cmd+Shift+R` for a hard
-reset (preserving PRAM and mounted disks), `F11` or `Cmd+Shift+V` to paste host
-clipboard ASCII text into the guest, or drag and drop a raw or Disk Copy 4.2
-(`.image`) floppy file onto the window to insert it immediately.
+ID 3), `--share-dir DIR` (synthesize a read-only HFS `"Bloodmac Share"` SCSI
+volume in memory from a host folder, unpacking MacBinary II/III `.bin`,
+AppleDouble `._`, and macOS native resource forks so host files auto-mount
+directly onto the Classic Mac desktop), `--serial-loopback` / `--serial-pty` /
+`--serial-tcp PORT` (Z8530 SCC Modem port loopback, macOS PTY, or `127.0.0.1`
+TCP bridge; Level 4 SCC interrupts and SDLC LocalTalk handshaking allow
+unmodified System 7.1–7.5.5 disks to boot with AppleTalk active), `--ethernet`
+/ `--eth-udp LOCAL:REMOTE` (NuBus Slot A DP8390 Ethernet on Mac
+II/IIx/IIcx/IIci/IIsi/IIfx and onboard DP83932C SONIC DMA on Quadra
+700/650/800 with optional `127.0.0.1` UDP packet bridge), and `--eth-nat`
+(zero-setup user-mode Ethernet NAT router: ARP, BOOTP/DHCP assigning
+`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`, ICMP ping, UDP/DNS proxy,
+and TCP NAT proxy — no root or tun/tap required). In the interactive window,
+press `F5` / `F9` to quick-save / quick-restore snapshots, `F6` / `Cmd+Shift+P`
+to pause or resume emulation, `F7` / `Cmd+Shift+T` to toggle turbo vs real-time
+speed, `F8` / `Cmd+Shift+S` to save an instant `.ppm`/`.pbm` screenshot,
+`Cmd+Shift+R` for a hard reset (preserving PRAM and mounted disks), `F11` or
+`Cmd+Shift+V` to paste host clipboard ASCII text into the guest, or drag and
+drop a raw or Disk Copy 4.2 (`.image`) floppy file onto the window to insert it
+immediately; guest resolution changes dynamically resize the display buffer.
 
 Use Blood 0.0.26 on Apple Silicon with macOS 15+ and Clang 16+.
 `blood pkg fetch` installs the locked dependencies before the frozen build.

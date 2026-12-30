@@ -1,0 +1,569 @@
+namespace bloodmac
+
+// Clean-room user-mode Ethernet NAT bridge (--eth-nat):
+// - Subnet: 10.0.2.0/24, Guest: 10.0.2.15, Gateway: 10.0.2.2, DNS: 10.0.2.3
+// - Gateway MAC: 52:54:00:12:35:02
+// - Protocols: ARP, BOOTP/DHCP, ICMP Echo, UDP/DNS proxy, TCP NAT proxy.
+
+priv const NAT_GW_IP: u64 = 0x0a000202
+priv const NAT_DNS_IP: u64 = 0x0a000203
+priv const NAT_GUEST_IP: u64 = 0x0a00020f
+priv const NAT_MAX_TCP: u64 = 16
+priv const NAT_MAX_UDP: u64 = 16
+
+@derive(Copy)
+priv struct TcpFlow {
+    state: u64 = 0, // 0=Closed, 1=Connecting, 2=Established
+    guest_ip: u64 = 0,
+    guest_port: u64 = 0,
+    remote_ip: u64 = 0,
+    remote_port: u64 = 0,
+    guest_seq: u64 = 0,
+    host_seq: u64 = 0,
+    last_tick: u64 = 0,
+}
+
+@derive(Copy)
+priv struct UdpFlow {
+    active: bool = false,
+    guest_ip: u64 = 0,
+    guest_port: u64 = 0,
+    dst_ip: u64 = 0,
+    dst_port: u64 = 0,
+    last_tick: u64 = 0,
+}
+
+pub struct NatRouter {
+    enabled: bool = false,
+    guest_mac: [u8; 6] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+    gw_mac: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x35, 0x02],
+    dns_upstream: u64 = 0x01010101,
+    ip_id: u64 = 1,
+    seq_seed: u64 = 0x424d1000,
+    tick: u64 = 0,
+    tcp: Vec<TcpFlow> = [],
+    udp: Vec<UdpFlow> = [],
+}
+
+pub fn new_nat_router(enabled: bool) -> NatRouter {
+    NatRouter {
+        enabled,
+        tcp: Vec.filled(NAT_MAX_TCP, TcpFlow {}),
+        udp: Vec.filled(NAT_MAX_UDP, UdpFlow {}),
+    }
+}
+
+pub fn nat_init_host(mut r: NatRouter) needs { HostIo } {
+    if !r.enabled { return }
+    let dns = HostIo.nat_dns_ip()
+    if dns != 0 { r.dns_upstream = dns }
+}
+
+priv fn rd16(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 8) | b[off + 1].to_u64()
+}
+
+priv fn rd32(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 24) | (b[off + 1].to_u64() << 16) |
+        (b[off + 2].to_u64() << 8) | b[off + 3].to_u64()
+}
+
+priv fn wr16(mut b: Vec<u8>, off: u64, v: u64) {
+    b[off] = ((v >> 8) & 255).to_u8()
+    b[off + 1] = (v & 255).to_u8()
+}
+
+priv fn wr32(mut b: Vec<u8>, off: u64, v: u64) {
+    b[off] = ((v >> 24) & 255).to_u8()
+    b[off + 1] = ((v >> 16) & 255).to_u8()
+    b[off + 2] = ((v >> 8) & 255).to_u8()
+    b[off + 3] = (v & 255).to_u8()
+}
+
+priv fn csum_add(init: u64, b: [u8], off: u64, len: u64) -> u64 {
+    let sum = init
+    let i: u64 = 0
+    while i + 1 < len {
+        sum += (b[off + i].to_u64() << 8) | b[off + i + 1].to_u64()
+        i += 2
+    }
+    if i < len {
+        sum += b[off + i].to_u64() << 8
+    }
+    sum
+}
+
+priv fn csum_finish(raw: u64) -> u64 {
+    let sum = raw
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16)
+    }
+    (sum ^ 0xffff) & 0xffff
+}
+
+priv fn pseudo_sum(src_ip: u64, dst_ip: u64, proto: u64, l4_len: u64) -> u64 {
+    ((src_ip >> 16) & 0xffff) + (src_ip & 0xffff) +
+        ((dst_ip >> 16) & 0xffff) + (dst_ip & 0xffff) + proto + l4_len
+}
+
+priv fn pad_eth(move frame: Vec<u8>) -> Vec<u8> {
+    if frame.len() < 60 { frame.resize_u8(60, 0) }
+    move frame
+}
+
+priv fn build_ipv4_frame(mut r: NatRouter, dst_mac: [u8; 6], src_ip: u64, dst_ip: u64, proto: u64, l4_len: u64) -> Vec<u8> {
+    let total_ip = 20 + l4_len
+    let pkt: Vec<u8> = Vec.filled(14 + total_ip, 0)
+    for i in 0..6 {
+        pkt[i] = dst_mac[i]
+        pkt[6 + i] = r.gw_mac[i]
+    }
+    pkt[12] = 0x08; pkt[13] = 0x00 // IPv4
+    pkt[14] = 0x45                 // v4, IHL=5
+    wr16(mut pkt, 16, total_ip)
+    let id = r.ip_id
+    r.ip_id = (r.ip_id + 1) & 0xffff
+    wr16(mut pkt, 18, id)
+    pkt[22] = 64                   // TTL
+    pkt[23] = (proto & 255).to_u8()
+    wr32(mut pkt, 26, src_ip)
+    wr32(mut pkt, 30, dst_ip)
+    let hdr_csum = csum_finish(csum_add(0, pkt.view_of(), 14, 20))
+    wr16(mut pkt, 24, hdr_csum)
+    move pkt
+}
+
+priv fn build_udp_frame(mut r: NatRouter, dst_mac: [u8; 6], src_ip: u64, src_port: u64, dst_ip: u64, dst_port: u64, payload: [u8]) -> Vec<u8> {
+    let udp_len = 8 + payload.len()
+    let pkt = build_ipv4_frame(mut r, dst_mac, src_ip, dst_ip, 17, udp_len)
+    wr16(mut pkt, 34, src_port)
+    wr16(mut pkt, 36, dst_port)
+    wr16(mut pkt, 38, udp_len)
+    for i in 0..payload.len() { pkt[42 + i] = payload[i] }
+    let c = csum_finish(csum_add(pseudo_sum(src_ip, dst_ip, 17, udp_len), pkt.view_of(), 34, udp_len))
+    wr16(mut pkt, 40, if c == 0 { 0xffff } else { c })
+    pad_eth(move pkt)
+}
+
+priv fn build_tcp_frame(mut r: NatRouter, dst_mac: [u8; 6], src_ip: u64, src_port: u64, dst_ip: u64, dst_port: u64, seq: u64, ack: u64, flags: u64, with_mss: bool, payload: [u8]) -> Vec<u8> {
+    let hdr_len: u64 = if with_mss { 24 } else { 20 }
+    let tcp_len = hdr_len + payload.len()
+    let pkt = build_ipv4_frame(mut r, dst_mac, src_ip, dst_ip, 6, tcp_len)
+    wr16(mut pkt, 34, src_port)
+    wr16(mut pkt, 36, dst_port)
+    wr32(mut pkt, 38, seq & 0xffffffff)
+    wr32(mut pkt, 42, ack & 0xffffffff)
+    pkt[46] = ((hdr_len >> 2) << 4).to_u8()
+    pkt[47] = (flags & 63).to_u8()
+    wr16(mut pkt, 48, 16384) // Receive window 16 KiB
+    if with_mss {
+        pkt[54] = 2; pkt[55] = 4; pkt[56] = 0x05; pkt[57] = 0xb4 // MSS = 1460
+    }
+    for i in 0..payload.len() { pkt[34 + hdr_len + i] = payload[i] }
+    let c = csum_finish(csum_add(pseudo_sum(src_ip, dst_ip, 6, tcp_len), pkt.view_of(), 34, tcp_len))
+    wr16(mut pkt, 50, c)
+    pad_eth(move pkt)
+}
+
+priv fn handle_arp(mut r: NatRouter, frame: [u8]) -> Option<Vec<u8>> {
+    if frame.len() < 42 { return .None }
+    if rd16(frame, 14) != 1 || rd16(frame, 16) != 0x0800 { return .None }
+    if frame[18] != 6 || frame[19] != 4 || rd16(frame, 20) != 1 { return .None }
+    let spa = rd32(frame, 28)
+    let tpa = rd32(frame, 38)
+    // Only answer ARP for gateway (10.0.2.2) or DNS (10.0.2.3), never for guest IP (allows DAD probes).
+    if tpa != NAT_GW_IP && tpa != NAT_DNS_IP { return .None }
+    for i in 0..6 { r.guest_mac[i] = frame[22 + i] }
+    let rep: Vec<u8> = Vec.filled(60, 0)
+    for i in 0..6 {
+        rep[i] = frame[22 + i]
+        rep[6 + i] = r.gw_mac[i]
+        rep[22 + i] = r.gw_mac[i]
+        rep[32 + i] = frame[22 + i]
+    }
+    rep[12] = 0x08; rep[13] = 0x06
+    wr16(mut rep, 14, 1); wr16(mut rep, 16, 0x0800)
+    rep[18] = 6; rep[19] = 4
+    wr16(mut rep, 20, 2) // ARP Reply
+    wr32(mut rep, 28, tpa)
+    wr32(mut rep, 38, spa)
+    .Some(move rep)
+}
+
+priv fn handle_icmp(mut r: NatRouter, frame: [u8], ihl: u64, ip_len: u64, src_ip: u64, dst_ip: u64) -> Option<Vec<u8>> {
+    let off = 14 + ihl
+    if ip_len < ihl + 8 || 14 + ip_len > frame.len() { return .None }
+    if frame[off] != 8 || frame[off + 1] != 0 { return .None } // Echo Request only
+    if dst_ip != NAT_GW_IP && dst_ip != NAT_DNS_IP { return .None }
+    let icmp_len = ip_len - ihl
+    let dst_mac: [u8; 6] = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]]
+    let pkt = build_ipv4_frame(mut r, dst_mac, dst_ip, src_ip, 1, icmp_len)
+    for i in 0..icmp_len { pkt[34 + i] = frame[off + i] }
+    pkt[34] = 0 // Echo Reply
+    pkt[36] = 0; pkt[37] = 0
+    let c = csum_finish(csum_add(0, pkt.view_of(), 34, icmp_len))
+    wr16(mut pkt, 36, c)
+    .Some(pad_eth(move pkt))
+}
+
+priv fn handle_dhcp(mut r: NatRouter, payload: [u8], src_mac: [u8; 6]) -> Option<Vec<u8>> {
+    if payload.len() < 236 || payload[0] != 1 { return .None } // BOOTREQUEST
+    let dhcp_type: u64 = 0 // 0 = classic BOOTP (no DHCP option 53)
+    if payload.len() >= 240 && payload[236] == 99 && payload[237] == 130 && payload[238] == 83 && payload[239] == 99 {
+        let pos: u64 = 240
+        while pos < payload.len() {
+            let opt = payload[pos].to_u64()
+            if opt == 255 { break }
+            if opt == 0 { pos += 1; continue }
+            if pos + 1 >= payload.len() { break }
+            let olen = payload[pos + 1].to_u64()
+            if opt == 53 && olen >= 1 && pos + 2 < payload.len() {
+                dhcp_type = payload[pos + 2].to_u64()
+            }
+            pos += 2 + olen
+        }
+    }
+    if dhcp_type != 0 && dhcp_type != 1 && dhcp_type != 3 && dhcp_type != 8 { return .None }
+    let rep_type: u64 = if dhcp_type == 1 { 2 } else if dhcp_type == 3 || dhcp_type == 8 { 5 } else { 0 }
+    let out: Vec<u8> = Vec.filled(300, 0)
+    out[0] = 2 // BOOTREPLY
+    out[1] = 1 // Ethernet
+    out[2] = 6 // MAC len
+    for i in 4..8 { out[i] = payload[i] }     // xid
+    for i in 10..12 { out[i] = payload[i] }   // flags
+    let ciaddr = rd32(payload, 12)
+    if dhcp_type == 8 { wr32(mut out, 12, ciaddr) }
+    else { wr32(mut out, 16, NAT_GUEST_IP) }  // yiaddr = 10.0.2.15
+    wr32(mut out, 20, NAT_GW_IP)              // siaddr = 10.0.2.2
+    for i in 28..34 { out[i] = payload[i] }   // chaddr
+    // Magic cookie
+    out[236] = 99; out[237] = 130; out[238] = 83; out[239] = 99
+    let o: u64 = 240
+    if rep_type != 0 {
+        out[o] = 53; out[o + 1] = 1; out[o + 2] = rep_type.to_u8(); o += 3
+        out[o] = 54; out[o + 1] = 4; out[o + 2] = 10; out[o + 3] = 0; out[o + 4] = 2; out[o + 5] = 2; o += 6
+        out[o] = 51; out[o + 1] = 4; out[o + 2] = 0; out[o + 3] = 1; out[o + 4] = 81; out[o + 5] = 128; o += 6
+    }
+    // Subnet mask 255.255.255.0
+    out[o] = 1; out[o + 1] = 4; out[o + 2] = 255; out[o + 3] = 255; out[o + 4] = 255; out[o + 5] = 0; o += 6
+    // Router 10.0.2.2
+    out[o] = 3; out[o + 1] = 4; out[o + 2] = 10; out[o + 3] = 0; out[o + 4] = 2; out[o + 5] = 2; o += 6
+    // DNS 10.0.2.3
+    out[o] = 6; out[o + 1] = 4; out[o + 2] = 10; out[o + 3] = 0; out[o + 4] = 2; out[o + 5] = 3; o += 6
+    out[o] = 255
+    let bcast_flag = (rd16(payload, 10) & 0x8000) != 0
+    let dst_mac: [u8; 6] = if bcast_flag || ciaddr == 0 { [0xff, 0xff, 0xff, 0xff, 0xff, 0xff] } else { src_mac }
+    let dst_ip: u64 = if bcast_flag || ciaddr == 0 { 0xffffffff } else { ciaddr }
+    .Some(build_udp_frame(mut r, dst_mac, NAT_GW_IP, 67, dst_ip, 68, out.view_of()))
+}
+
+// Pure local handler (ARP, ICMP Echo, BOOTP/DHCP) usable directly in unit tests without HostIo.
+pub fn nat_handle_local(mut r: NatRouter, frame: [u8]) -> Option<Vec<u8>> {
+    if !r.enabled || frame.len() < 14 { return .None }
+    let etype = rd16(frame, 12)
+    if etype == 0x0806 { return handle_arp(mut r, frame) }
+    if etype != 0x0800 || frame.len() < 34 { return .None }
+    let ihl = (frame[14].to_u64() & 15) * 4
+    if (frame[14] >> 4) != 4 || ihl < 20 { return .None }
+    let ip_len = rd16(frame, 16)
+    if ip_len < ihl || 14 + ip_len > frame.len() { return .None }
+    let proto = frame[23].to_u64()
+    let src_ip = rd32(frame, 26)
+    let dst_ip = rd32(frame, 30)
+    let src_mac: [u8; 6] = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]]
+    if (src_mac[0] & 1) == 0 { r.guest_mac = src_mac }
+    if proto == 1 { return handle_icmp(mut r, frame, ihl, ip_len, src_ip, dst_ip) }
+    if proto == 17 && ip_len >= ihl + 8 {
+        let off = 14 + ihl
+        let sport = rd16(frame, off)
+        let dport = rd16(frame, off + 2)
+        let ulen = rd16(frame, off + 4)
+        if sport == 68 && dport == 67 && ulen >= 8 && off + ulen <= 14 + ip_len {
+            let pay: Vec<u8> = Vec.with_capacity<u8>(ulen - 8)
+            for i in 0..(ulen - 8) { pay.push(frame[off + 8 + i]) }
+            return handle_dhcp(mut r, pay.view_of(), src_mac)
+        }
+    }
+    .None
+}
+
+priv fn find_or_alloc_udp(mut r: NatRouter, guest_ip: u64, guest_port: u64, dst_ip: u64, dst_port: u64) -> u64 needs { HostIo } {
+    for i in 0..NAT_MAX_UDP {
+        let u = r.udp[i]
+        if u.active && u.guest_port == guest_port && u.dst_ip == dst_ip && u.dst_port == dst_port {
+            r.udp[i].last_tick = r.tick
+            return i
+        }
+    }
+    let victim: u64 = 0
+    let oldest: u64 = 0xffffffffffffffff
+    for i in 0..NAT_MAX_UDP {
+        if !r.udp[i].active {
+            victim = i
+            break
+        }
+        if r.udp[i].last_tick < oldest {
+            oldest = r.udp[i].last_tick
+            victim = i
+        }
+    }
+    if r.udp[victim].active { HostIo.nat_udp_close(victim) }
+    r.udp[victim] = UdpFlow { active: true, guest_ip, guest_port, dst_ip, dst_port, last_tick: r.tick }
+    victim
+}
+
+priv fn find_tcp(r: NatRouter, guest_port: u64, remote_ip: u64, remote_port: u64) -> u64 {
+    for i in 0..NAT_MAX_TCP {
+        let t = r.tcp[i]
+        if t.state != 0 && t.guest_port == guest_port && t.remote_ip == remote_ip && t.remote_port == remote_port {
+            return i
+        }
+    }
+    NAT_MAX_TCP
+}
+
+priv fn alloc_tcp(mut r: NatRouter) -> u64 needs { HostIo } {
+    for i in 0..NAT_MAX_TCP {
+        if r.tcp[i].state == 0 { return i }
+    }
+    let victim: u64 = 0
+    let oldest: u64 = 0xffffffffffffffff
+    for i in 0..NAT_MAX_TCP {
+        if r.tcp[i].last_tick < oldest {
+            oldest = r.tcp[i].last_tick
+            victim = i
+        }
+    }
+    HostIo.nat_tcp_close(victim)
+    r.tcp[victim] = TcpFlow {}
+    victim
+}
+
+pub fn nat_tx_frame(mut r: NatRouter, frame: [u8]) -> Vec<Vec<u8>> needs { HostIo } {
+    let replies: Vec<Vec<u8>> = []
+    if !r.enabled || frame.len() < 14 { return move replies }
+    if nat_handle_local(mut r, frame) is .Some(rep) {
+        replies.push(move rep)
+        return move replies
+    }
+    if rd16(frame, 12) != 0x0800 || frame.len() < 34 { return move replies }
+    let ihl = (frame[14].to_u64() & 15) * 4
+    if (frame[14] >> 4) != 4 || ihl < 20 { return move replies }
+    let ip_len = rd16(frame, 16)
+    if ip_len < ihl || 14 + ip_len > frame.len() { return move replies }
+    let proto = frame[23].to_u64()
+    let src_ip = rd32(frame, 26)
+    let dst_ip = rd32(frame, 30)
+    let off = 14 + ihl
+    if proto == 17 && ip_len >= ihl + 8 {
+        let sport = rd16(frame, off)
+        let dport = rd16(frame, off + 2)
+        let ulen = rd16(frame, off + 4)
+        if ulen < 8 || off + ulen > 14 + ip_len || dport == 0 { return move replies }
+        if dst_ip == 0xffffffff || (dst_ip & 0xff) == 0xff { return move replies }
+        let slot = find_or_alloc_udp(mut r, src_ip, sport, dst_ip, dport)
+        let real_ip = if dst_ip == NAT_DNS_IP && dport == 53 { r.dns_upstream } else { dst_ip }
+        HostIo.nat_buf_reset()
+        for i in 0..(ulen - 8) { HostIo.nat_buf_push(frame[off + 8 + i].to_u64()) }
+        let _ = HostIo.nat_udp_send(slot, real_ip, dport)
+    } else if proto == 6 && ip_len >= ihl + 20 {
+        let sport = rd16(frame, off)
+        let dport = rd16(frame, off + 2)
+        let seq = rd32(frame, off + 4)
+        let doff = (frame[off + 12].to_u64() >> 4) * 4
+        let flags = frame[off + 13].to_u64()
+        if doff < 20 || off + doff > 14 + ip_len { return move replies }
+        let pay_off = off + doff
+        let pay_len = (14 + ip_len) - pay_off
+        let is_syn = (flags & 0x02) != 0
+        let is_ack = (flags & 0x10) != 0
+        let is_fin = (flags & 0x01) != 0
+        let is_rst = (flags & 0x04) != 0
+        let idx = find_tcp(r, sport, dst_ip, dport)
+        if is_rst {
+            if idx < NAT_MAX_TCP {
+                HostIo.nat_tcp_close(idx)
+                r.tcp[idx] = TcpFlow {}
+            }
+            return move replies
+        }
+        if is_syn && !is_ack {
+            if idx < NAT_MAX_TCP {
+                let f = r.tcp[idx]
+                if f.state == 2 {
+                    let empty: Vec<u8> = []
+                    replies.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, (f.host_seq - 1) & 0xffffffff, f.guest_seq, 0x12, true, empty.view_of()))
+                }
+                return move replies
+            }
+            let slot = alloc_tcp(mut r)
+            let ok = HostIo.nat_tcp_open(slot, dst_ip, dport)
+            if ok == 0 {
+                let empty: Vec<u8> = []
+                replies.push(build_tcp_frame(mut r, r.guest_mac, dst_ip, dport, src_ip, sport, 0, (seq + 1) & 0xffffffff, 0x14, false, empty.view_of()))
+                return move replies
+            }
+            r.seq_seed = (r.seq_seed + 0x10001) & 0xffffffff
+            r.tcp[slot] = TcpFlow {
+                state: 1,
+                guest_ip: src_ip,
+                guest_port: sport,
+                remote_ip: dst_ip,
+                remote_port: dport,
+                guest_seq: (seq + 1) & 0xffffffff,
+                host_seq: r.seq_seed,
+                last_tick: r.tick,
+            }
+            return move replies
+        }
+        if idx >= NAT_MAX_TCP {
+            let empty: Vec<u8> = []
+            replies.push(build_tcp_frame(mut r, r.guest_mac, dst_ip, dport, src_ip, sport, 0, (seq + pay_len + (if is_fin { 1 } else { 0 })) & 0xffffffff, 0x14, false, empty.view_of()))
+            return move replies
+        }
+        let f = r.tcp[idx]
+        r.tcp[idx].last_tick = r.tick
+        if f.state == 2 {
+            if pay_len > 0 && seq == f.guest_seq {
+                HostIo.nat_buf_reset()
+                for i in 0..pay_len { HostIo.nat_buf_push(frame[pay_off + i].to_u64()) }
+                let sent = HostIo.nat_tcp_send(idx)
+                if sent > 0 {
+                    r.tcp[idx].guest_seq = (f.guest_seq + sent) & 0xffffffff
+                }
+                let empty: Vec<u8> = []
+                replies.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, r.tcp[idx].host_seq, r.tcp[idx].guest_seq, 0x10, false, empty.view_of()))
+            }
+            if is_fin {
+                r.tcp[idx].guest_seq = (r.tcp[idx].guest_seq + 1) & 0xffffffff
+                let hseq = r.tcp[idx].host_seq
+                let gseq = r.tcp[idx].guest_seq
+                let empty: Vec<u8> = []
+                replies.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, hseq, gseq, 0x11, false, empty.view_of()))
+                HostIo.nat_tcp_close(idx)
+                r.tcp[idx] = TcpFlow {}
+            }
+        }
+    }
+    move replies
+}
+
+pub fn nat_poll_rx(mut r: NatRouter) -> Vec<Vec<u8>> needs { HostIo } {
+    let out: Vec<Vec<u8>> = []
+    if !r.enabled { return move out }
+    r.tick += 1
+    // Poll UDP sockets for incoming replies
+    for i in 0..NAT_MAX_UDP {
+        let u = r.udp[i]
+        if !u.active { continue }
+        if r.tick > u.last_tick + 3600 {
+            HostIo.nat_udp_close(i)
+            r.udp[i] = UdpFlow {}
+            continue
+        }
+        let n = HostIo.nat_udp_recv(i)
+        if n > 0 && n <= 1472 {
+            let pay: Vec<u8> = Vec.with_capacity<u8>(n)
+            for j in 0..n { pay.push(HostIo.nat_rx_byte(j).to_u8()) }
+            r.udp[i].last_tick = r.tick
+            out.push(build_udp_frame(mut r, r.guest_mac, u.dst_ip, u.dst_port, u.guest_ip, u.guest_port, pay.view_of()))
+        }
+    }
+    // Poll TCP sockets for connect completion and incoming data
+    for i in 0..NAT_MAX_TCP {
+        let f = r.tcp[i]
+        if f.state == 0 { continue }
+        if f.state == 1 {
+            let st = HostIo.nat_tcp_poll(i)
+            if st == 1 {
+                let empty: Vec<u8> = []
+                out.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, f.host_seq, f.guest_seq, 0x12, true, empty.view_of()))
+                r.tcp[i].host_seq = (f.host_seq + 1) & 0xffffffff
+                r.tcp[i].state = 2
+                r.tcp[i].last_tick = r.tick
+            } else if st == 2 || r.tick > f.last_tick + 1800 {
+                let empty: Vec<u8> = []
+                out.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, 0, f.guest_seq, 0x14, false, empty.view_of()))
+                HostIo.nat_tcp_close(i)
+                r.tcp[i] = TcpFlow {}
+            }
+        } else if f.state == 2 {
+            for _ in 0..4 {
+                let n = HostIo.nat_tcp_recv(i)
+                if n == 0 { break }
+                if n == 0xffff {
+                    let empty: Vec<u8> = []
+                    out.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, r.tcp[i].host_seq, r.tcp[i].guest_seq, 0x11, false, empty.view_of()))
+                    HostIo.nat_tcp_close(i)
+                    r.tcp[i] = TcpFlow {}
+                    break
+                }
+                if n <= 1400 {
+                    let pay: Vec<u8> = Vec.with_capacity<u8>(n)
+                    for j in 0..n { pay.push(HostIo.nat_rx_byte(j).to_u8()) }
+                    let hseq = r.tcp[i].host_seq
+                    let gseq = r.tcp[i].guest_seq
+                    out.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, hseq, gseq, 0x18, false, pay.view_of()))
+                    r.tcp[i].host_seq = (hseq + n) & 0xffffffff
+                    r.tcp[i].last_tick = r.tick
+                }
+            }
+        }
+    }
+    move out
+}
+
+test "NatRouter answers ARP, DHCP DISCOVER/REQUEST, and ICMP Echo with valid checksums" {
+    let r = new_nat_router(true)
+    let guest_mac: [u8; 6] = [0x08, 0x00, 0x07, 0x42, 0x6c, 0x08]
+    // 1. ARP request for gateway 10.0.2.2 -> answered with 52:54:00:12:35:02; ARP for 10.0.2.15 ignored!
+    let arp: Vec<u8> = Vec.filled(60, 0)
+    for i in 0..6 { arp[i] = 0xff; arp[6 + i] = guest_mac[i]; arp[22 + i] = guest_mac[i] }
+    arp[12] = 0x08; arp[13] = 0x06
+    wr16(mut arp, 14, 1); wr16(mut arp, 16, 0x0800); arp[18] = 6; arp[19] = 4; wr16(mut arp, 20, 1)
+    wr32(mut arp, 28, NAT_GUEST_IP); wr32(mut arp, 38, NAT_GW_IP)
+    let arp_rep = nat_handle_local(mut r, arp.view_of())
+    assert arp_rep is .Some(_)
+    if arp_rep is .Some(rep) {
+        assert rep.len() == 60 && rd16(rep.view_of(), 20) == 2
+        assert rep[22] == 0x52 && rep[27] == 0x02 && rd32(rep.view_of(), 28) == NAT_GW_IP
+    }
+    wr32(mut arp, 38, NAT_GUEST_IP)
+    assert nat_handle_local(mut r, arp.view_of()) is .None
+    // 2. DHCP DISCOVER -> OFFER assigning 10.0.2.15, gateway 10.0.2.2, DNS 10.0.2.3.
+    let dhcp_pay: Vec<u8> = Vec.filled(260, 0)
+    dhcp_pay[0] = 1; dhcp_pay[1] = 1; dhcp_pay[2] = 6
+    wr32(mut dhcp_pay, 4, 0x12345678)
+    for i in 0..6 { dhcp_pay[28 + i] = guest_mac[i] }
+    dhcp_pay[236] = 99; dhcp_pay[237] = 130; dhcp_pay[238] = 83; dhcp_pay[239] = 99
+    dhcp_pay[240] = 53; dhcp_pay[241] = 1; dhcp_pay[242] = 1; dhcp_pay[243] = 255
+    let disc = build_udp_frame(mut r, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 0, 68, 0xffffffff, 67, dhcp_pay.view_of())
+    for i in 0..6 { disc[6 + i] = guest_mac[i] }
+    let offer = nat_handle_local(mut r, disc.view_of())
+    assert offer is .Some(_)
+    if offer is .Some(of) {
+        assert rd16(of.view_of(), 34) == 67 && rd16(of.view_of(), 36) == 68
+        assert of[42] == 2 && rd32(of.view_of(), 42 + 4) == 0x12345678
+        assert rd32(of.view_of(), 42 + 16) == NAT_GUEST_IP
+        assert of[42 + 240] == 53 && of[42 + 242] == 2 // DHCPOFFER
+        assert csum_finish(csum_add(0, of.view_of(), 14, 20)) == 0
+    }
+    // 3. ICMP Echo Request to 10.0.2.2 -> Echo Reply with valid IPv4 & ICMP checksums!
+    let ping = build_ipv4_frame(mut r, r.gw_mac, NAT_GUEST_IP, NAT_GW_IP, 1, 16)
+    for i in 0..6 { ping[6 + i] = guest_mac[i] }
+    ping[34] = 8; ping[35] = 0; wr16(mut ping, 38, 0xabcd); wr16(mut ping, 40, 1)
+    ping[42] = 0x42; ping[43] = 0x4d
+    let pong = nat_handle_local(mut r, ping.view_of())
+    assert pong is .Some(_)
+    if pong is .Some(pg) {
+        assert pg[34] == 0 && rd16(pg.view_of(), 38) == 0xabcd && pg[42] == 0x42
+        assert csum_finish(csum_add(0, pg.view_of(), 14, 20)) == 0
+        assert csum_finish(csum_add(0, pg.view_of(), 34, 16)) == 0
+    }
+    // 4. TCP SYN-ACK builder produces valid IPv4 and TCP pseudo-header checksums + MSS option.
+    let empty: Vec<u8> = []
+    let synack = build_tcp_frame(mut r, guest_mac, 0x5db8d822, 80, NAT_GUEST_IP, 49152, 1000, 2001, 0x12, true, empty.view_of())
+    assert csum_finish(csum_add(0, synack.view_of(), 14, 20)) == 0
+    assert csum_finish(csum_add(pseudo_sum(0x5db8d822, NAT_GUEST_IP, 6, 24), synack.view_of(), 34, 24)) == 0
+    assert synack[54] == 2 && synack[55] == 4 && rd16(synack.view_of(), 56) == 1460
+}

@@ -821,6 +821,11 @@ pub struct Sonic {
     present: bool = false,
     mac: [u8; 6] = [0x08, 0x00, 0x07, 0x42, 0x6c, 0x01],
     regs: [u16; 64] = [0; 64],
+    cam: [u8; 96] = [0; 96], // 16 x 6-byte CAM address entries
+    rx_rba_seq: u64 = 0,
+    rx_pkt_seq: u64 = 0,
+    tx_queue: Vec<Vec<u8>> = [],
+    rx_queue: Vec<Vec<u8>> = [],
     irq: bool = false,
 }
 
@@ -868,7 +873,250 @@ pub fn sonic_read(s: Sonic, off: u64, size: u64) -> u64 {
     else { 0 }
 }
 
-pub fn sonic_write(mut s: Sonic, off: u64, size: u64, raw_val: u64) {
+priv fn sonic_stride(s: Sonic) -> u64 {
+    if (s.regs[1].to_u64() & 0x0020) != 0 { 4 } else { 2 }
+}
+
+priv fn sonic_ram_r16(ram: [u8], addr: u64, stride: u64) -> u64 {
+    let off = if stride == 4 { addr + 2 } else { addr }
+    if off + 2 > ram.len() { return 0 }
+    (ram[off].to_u64() << 8) | ram[off + 1].to_u64()
+}
+
+priv fn sonic_ram_w16(mut ram: Vec<u8>, addr: u64, stride: u64, val: u64) {
+    if stride == 4 {
+        if addr + 4 > ram.len() { return }
+        ram[addr] = 0; ram[addr + 1] = 0
+        ram[addr + 2] = ((val >> 8) & 255).to_u8()
+        ram[addr + 3] = (val & 255).to_u8()
+    } else {
+        if addr + 2 > ram.len() { return }
+        ram[addr] = ((val >> 8) & 255).to_u8()
+        ram[addr + 1] = (val & 255).to_u8()
+    }
+}
+
+priv fn sonic_update_irq(mut s: Sonic) {
+    s.irq = (s.regs[4].to_u64() & s.regs[5].to_u64()) != 0
+}
+
+priv fn sonic_load_rra(mut s: Sonic, ram: [u8]) -> bool {
+    let rrp = s.regs[23].to_u64()
+    let rwp = s.regs[24].to_u64()
+    if rrp == rwp { return false }
+    let stride = sonic_stride(s)
+    let base = (s.regs[20].to_u64() << 16) | rrp
+    s.regs[15] = sonic_ram_r16(ram, base, stride).to_u16()               // CRBA0
+    s.regs[16] = sonic_ram_r16(ram, base + stride, stride).to_u16()      // CRBA1
+    s.regs[17] = sonic_ram_r16(ram, base + stride * 2, stride).to_u16()  // RBWC0
+    s.regs[18] = sonic_ram_r16(ram, base + stride * 3, stride).to_u16()  // RBWC1
+    let next = (rrp + stride * 4) & 0xffff
+    let rea = s.regs[22].to_u64()
+    let rsa = s.regs[21].to_u64()
+    s.regs[23] = (if next == rea { rsa } else { next }).to_u16()
+    s.rx_rba_seq = (s.rx_rba_seq + 1) & 0xff
+    s.rx_pkt_seq = 0
+    true
+}
+
+priv fn sonic_load_cam(mut s: Sonic, ram: [u8]) {
+    let stride = sonic_stride(s)
+    let count = s.regs[39].to_u64() & 31
+    let n = if count > 16 { 16 } else { count }
+    let addr = (s.regs[20].to_u64() << 16) | s.regs[38].to_u64()
+    for _ in 0..n {
+        let cep = sonic_ram_r16(ram, addr, stride) & 15
+        let cap0 = sonic_ram_r16(ram, addr + stride, stride)
+        let cap1 = sonic_ram_r16(ram, addr + stride * 2, stride)
+        let cap2 = sonic_ram_r16(ram, addr + stride * 3, stride)
+        let off = cep * 6
+        s.cam[off] = (cap0 & 255).to_u8()
+        s.cam[off + 1] = ((cap0 >> 8) & 255).to_u8()
+        s.cam[off + 2] = (cap1 & 255).to_u8()
+        s.cam[off + 3] = ((cap1 >> 8) & 255).to_u8()
+        s.cam[off + 4] = (cap2 & 255).to_u8()
+        s.cam[off + 5] = ((cap2 >> 8) & 255).to_u8()
+        addr += stride * 4
+    }
+    let ce = sonic_ram_r16(ram, addr, stride)
+    s.regs[37] = ce.to_u16()
+    s.regs[38] = (addr & 0xffff).to_u16()
+    s.regs[39] = 0
+    s.regs[5] = (s.regs[5].to_u64() | 0x1000).to_u16() // ISR_LCD
+    sonic_update_irq(mut s)
+}
+
+priv fn sonic_do_tx(mut s: Sonic, mut ram: Vec<u8>) {
+    let stride = sonic_stride(s)
+    let utda = s.regs[6].to_u64() << 16
+    let ctda = s.regs[7].to_u64() & 0xfffe
+    let loop_mode = (s.regs[3].to_u64() & 0x1800) != 0
+    for _ in 0..32 {
+        let desc = utda | ctda
+        if desc + stride * 5 > ram.len() { break }
+        let tcfg = sonic_ram_r16(ram.view_of(), desc + stride, stride)
+        let pkt_sz = sonic_ram_r16(ram.view_of(), desc + stride * 2, stride)
+        let frags = sonic_ram_r16(ram.view_of(), desc + stride * 3, stride)
+        let nfrags = if frags > 16 { 16 } else { frags }
+        let cap_sz = if pkt_sz > 1518 { 1518 } else { pkt_sz }
+        let frame: Vec<u8> = Vec.with_capacity<u8>(cap_sz)
+        for fi in 0..nfrags {
+            let fbase = desc + stride * (4 + fi * 3)
+            let plo = sonic_ram_r16(ram.view_of(), fbase, stride)
+            let phi = sonic_ram_r16(ram.view_of(), fbase + stride, stride)
+            let fsz = sonic_ram_r16(ram.view_of(), fbase + stride * 2, stride)
+            let faddr = (phi << 16) | plo
+            for j in 0..fsz {
+                if frame.len() >= 1518 || faddr + j >= ram.len() { break }
+                frame.push(ram[faddr + j])
+            }
+        }
+        // Write TX status = PTX (0x0001) back to descriptor field 0
+        sonic_ram_w16(mut ram, desc, stride, 0x0001)
+        if (tcfg & 0x0400) != 0 {
+            s.regs[5] = (s.regs[5].to_u64() | 0x0800).to_u16() // ISR_PINT
+        }
+        if frame.len() >= 14 {
+            if loop_mode {
+                if s.rx_queue.len() < 64 { s.rx_queue.push(move frame) }
+            } else {
+                if s.tx_queue.len() < 64 { s.tx_queue.push(move frame) }
+            }
+        }
+        let link = sonic_ram_r16(ram.view_of(), desc + stride * (4 + nfrags * 3), stride)
+        s.regs[7] = (link & 0xfffe).to_u16()
+        if (link & 1) != 0 || (link & 0xfffe) == 0 { break }
+        ctda = link & 0xfffe
+    }
+    s.regs[3] = ((s.regs[3].to_u64() & 0xfc00) | 0x0021).to_u16() // NCRS | PTX
+    s.regs[5] = (s.regs[5].to_u64() | 0x0200).to_u16()           // ISR_TXDN
+    s.regs[0] = (s.regs[0].to_u64() & 0xfffd).to_u16()           // clear TXP
+    sonic_update_irq(mut s)
+}
+
+priv fn sonic_accept_rx(s: Sonic, frame: [u8]) -> (bool, bool, bool) {
+    if frame.len() < 14 { return (false, false, false) }
+    let rcr = s.regs[2].to_u64()
+    let is_bcast = frame[0] == 255 && frame[1] == 255 && frame[2] == 255 &&
+        frame[3] == 255 && frame[4] == 255 && frame[5] == 255
+    let is_mcast = !is_bcast && (frame[0] & 1) != 0
+    if (rcr & 0x2000) != 0 { return (true, is_bcast, is_mcast) } // PRO (promiscuous)
+    if is_bcast && (rcr & 0x1000) != 0 { return (true, true, false) } // BRD
+    if is_mcast && (rcr & 0x0800) != 0 { return (true, false, true) } // AMC
+    let ce = s.regs[37].to_u64()
+    for i in 0..16 {
+        if (ce & (1 << i)) != 0 {
+            let off = i * 6
+            let m = for j in 0..6 {
+                if frame[j] != s.cam[off + j] { break false }
+            } else { true }
+            if m { return (true, is_bcast, is_mcast) }
+        }
+    }
+    // Also accept direct match on our own PROM MAC if CAM was not explicitly populated
+    let own = for j in 0..6 {
+        if frame[j] != s.mac[j] { break false }
+    } else { true }
+    (own, is_bcast, is_mcast)
+}
+
+pub fn sonic_deliver_rx(mut s: Sonic, mut ram: Vec<u8>) -> bool {
+    if !s.present || (s.regs[0].to_u64() & 0x0008) == 0 || s.rx_queue.is_empty() { return false }
+    let stride = sonic_stride(s)
+    let delivered = false
+    while !s.rx_queue.is_empty() {
+        let frame = s.rx_queue[0].clone()
+        // Pop front without leaving a silent try discard
+        let rest: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(s.rx_queue.len() - 1)
+        for i in 1..s.rx_queue.len() { rest.push(s.rx_queue[i].clone()) }
+        s.rx_queue = move rest
+        let (ok, is_bcast, is_mcast) = sonic_accept_rx(s, frame.view_of())
+        if !ok { continue }
+        let wire_len = frame.len() + 4 // include 4-byte FCS length expected by Apple SONIC drivers
+        let rbwc = (s.regs[18].to_u64() << 16) | s.regs[17].to_u64()
+        if rbwc * 2 < wire_len {
+            if !sonic_load_rra(mut s, ram.view_of()) {
+                s.regs[5] = (s.regs[5].to_u64() | 0x0020).to_u16() // ISR_RBE
+                sonic_update_irq(mut s)
+                break
+            }
+            rbwc = (s.regs[18].to_u64() << 16) | s.regs[17].to_u64()
+            if rbwc * 2 < wire_len { break }
+        }
+        let crda = (s.regs[13].to_u64() << 16) | (s.regs[14].to_u64() & 0xfffe)
+        if crda + stride * 7 > ram.len() { break }
+        let in_use = sonic_ram_r16(ram.view_of(), crda + stride * 6, stride)
+        if in_use == 0 {
+            // Re-read link in case the driver cleared EOL after the previous packet.
+            let prev_link = sonic_ram_r16(ram.view_of(), crda + stride * 5, stride)
+            if (prev_link & 1) == 0 && (prev_link & 0xfffe) != 0 {
+                s.regs[14] = (prev_link & 0xfffe).to_u16()
+                crda = (s.regs[13].to_u64() << 16) | (prev_link & 0xfffe)
+                if crda + stride * 7 > ram.len() { break }
+                in_use = sonic_ram_r16(ram.view_of(), crda + stride * 6, stride)
+            }
+        }
+        if in_use == 0 {
+            s.regs[5] = (s.regs[5].to_u64() | 0x0010).to_u16() // ISR_RDE
+            sonic_update_irq(mut s)
+            break
+        }
+        let buf_addr = (s.regs[16].to_u64() << 16) | s.regs[15].to_u64()
+        if buf_addr + wire_len > ram.len() { break }
+        for i in 0..frame.len() { ram[buf_addr + i] = frame[i] }
+        for i in 0..4 { ram[buf_addr + frame.len() + i] = 0 }
+        let aligned = (wire_len + 3) & (0xffffffffffffffff ^ 3)
+        let next_buf = (buf_addr + aligned) & 0xffffffff
+        let words_used = aligned >> 1
+        let rem_words = if rbwc > words_used { rbwc - words_used } else { 0 }
+        let eobc = s.regs[19].to_u64()
+        let lpkt = rem_words <= eobc
+        let rx_stat: u64 = 0x0001 | (if is_bcast { 0x0040 } else { 0 }) |
+            (if is_mcast { 0x0080 } else { 0 }) | (if lpkt { 0x0800 } else { 0 })
+        sonic_ram_w16(mut ram, crda, stride, rx_stat)
+        sonic_ram_w16(mut ram, crda + stride, stride, wire_len)
+        sonic_ram_w16(mut ram, crda + stride * 2, stride, buf_addr & 0xffff)
+        sonic_ram_w16(mut ram, crda + stride * 3, stride, (buf_addr >> 16) & 0xffff)
+        sonic_ram_w16(mut ram, crda + stride * 4, stride, ((s.rx_rba_seq & 0xff) << 8) | (s.rx_pkt_seq & 0xff))
+        sonic_ram_w16(mut ram, crda + stride * 6, stride, 0) // clear in_use -> hand to driver
+        s.rx_pkt_seq = (s.rx_pkt_seq + 1) & 0xff
+        let link = sonic_ram_r16(ram.view_of(), crda + stride * 5, stride)
+        if (link & 1) == 0 && (link & 0xfffe) != 0 {
+            s.regs[14] = (link & 0xfffe).to_u16()
+        }
+        if lpkt {
+            s.regs[17] = 0; s.regs[18] = 0
+            let _ = sonic_load_rra(mut s, ram.view_of())
+        } else {
+            s.regs[15] = (next_buf & 0xffff).to_u16()
+            s.regs[16] = ((next_buf >> 16) & 0xffff).to_u16()
+            s.regs[17] = (rem_words & 0xffff).to_u16()
+            s.regs[18] = ((rem_words >> 16) & 0xffff).to_u16()
+        }
+        s.regs[2] = ((s.regs[2].to_u64() & 0xff00) | (rx_stat & 0xff)).to_u16()
+        s.regs[5] = (s.regs[5].to_u64() | 0x0400).to_u16() // ISR_PKTRX
+        sonic_update_irq(mut s)
+        delivered = true
+    }
+    delivered
+}
+
+pub fn sonic_take_tx(mut s: Sonic) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for p in s.tx_queue.view_of() { out.push(p.clone()) }
+    s.tx_queue.clear()
+    out
+}
+
+pub fn sonic_push_rx(mut s: Sonic, frame: [u8]) -> bool {
+    if !s.present || frame.len() < 14 || frame.len() > 1518 || s.rx_queue.len() >= 64 { return false }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(frame.len())
+    for b in frame { copy.push(b) }
+    s.rx_queue.push(move copy)
+    true
+}
+
+pub fn sonic_write(mut s: Sonic, off: u64, size: u64, raw_val: u64, mut ram: Vec<u8>) {
     let reg = (off >> 2) & 63
     let val: u64 = if size == 4 { raw_val & 0xffff }
         else if size == 2 { raw_val & 0xffff }
@@ -881,18 +1129,24 @@ pub fn sonic_write(mut s: Sonic, off: u64, size: u64, raw_val: u64) {
                 s.regs[0] = 0x0094
                 s.regs[4] = 0
                 s.regs[5] = 0
+                s.rx_rba_seq = 0
+                s.rx_pkt_seq = 0
                 s.irq = false
                 return
             }
             let cr = s.regs[0].to_u64() & 0xff7f
-            if (val & 0x0008) != 0 { cr = (cr | 0x0008) & 0xffef } // RXEN
-            if (val & 0x0010) != 0 { cr = (cr | 0x0010) & 0xfff7 } // RXDIS
-            if (val & 0x0020) != 0 { cr = (cr | 0x0020) & 0xffdf } // STP
-            if (val & 0x0040) != 0 { cr = (cr | 0x0040) & 0xffdf } // ST
-            if (val & 0x0200) != 0 { s.regs[5] = (s.regs[5].to_u64() | 0x1000).to_u16() } // LCAM -> ISR_LCD
-            if (val & 0x0002) != 0 { s.regs[5] = (s.regs[5].to_u64() | 0x0200).to_u16() } // TXP -> ISR_TXDN
+            if (val & 0x0008) != 0 { cr = (cr | 0x0008) & 0xfffb } // RXEN (clears RXDIS bit 2)
+            if (val & 0x0004) != 0 { cr = (cr | 0x0004) & 0xfff7 } // RXDIS
+            if (val & 0x0010) != 0 { cr = (cr | 0x0010) & 0xffdf } // STP
+            if (val & 0x0020) != 0 { cr = (cr | 0x0020) & 0xffef } // ST
             s.regs[0] = (cr & 0x03bf).to_u16()
-            s.irq = (s.regs[4].to_u64() & s.regs[5].to_u64()) != 0
+            if (val & 0x0200) != 0 { sonic_load_cam(mut s, ram.view_of()) }
+            if (val & 0x0100) != 0 { let _ = sonic_load_rra(mut s, ram.view_of()) }
+            if (val & 0x0002) != 0 { sonic_do_tx(mut s, mut ram) }
+            if (s.regs[0].to_u64() & 0x0008) != 0 && !s.rx_queue.is_empty() {
+                let _ = sonic_deliver_rx(mut s, mut ram)
+            }
+            sonic_update_irq(mut s)
         },
         4 => {
             s.regs[4] = (val & 0x7fff).to_u16()
@@ -986,6 +1240,8 @@ pub fn save_sonic_state(mut w: macplus.StateWriter, s: Sonic) {
     macplus.sw_bool(mut w, s.present)
     for i in 0..6 { macplus.sw_u8(mut w, s.mac[i]) }
     for i in 0..64 { macplus.sw_u32(mut w, s.regs[i].to_u64()) }
+    for i in 0..96 { macplus.sw_u8(mut w, s.cam[i]) }
+    macplus.sw_u64(mut w, s.rx_rba_seq); macplus.sw_u64(mut w, s.rx_pkt_seq)
     macplus.sw_bool(mut w, s.irq)
 }
 
@@ -993,5 +1249,8 @@ pub fn load_sonic_state(mut r: macplus.StateReader, data: [u8], mut s: Sonic) {
     s.present = macplus.sr_bool(mut r, data)
     for i in 0..6 { s.mac[i] = macplus.sr_u8(mut r, data) }
     for i in 0..64 { s.regs[i] = (macplus.sr_u32(mut r, data) & 0xffff).to_u16() }
+    for i in 0..96 { s.cam[i] = macplus.sr_u8(mut r, data) }
+    s.rx_rba_seq = macplus.sr_u64(mut r, data); s.rx_pkt_seq = macplus.sr_u64(mut r, data)
     s.irq = macplus.sr_bool(mut r, data)
+    s.tx_queue.clear(); s.rx_queue.clear()
 }

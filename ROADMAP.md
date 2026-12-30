@@ -208,7 +208,29 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   8.1** Finder (8bpp, 16bpp Thousands of Colors, and 16" `832×624`;
   `tools/q800-test.sh`).
 
+## 0.2.1 — File sharing, UX controls, Quadra SONIC DMA & built-in NAT (Tracks 5 & 6)
+
+- [x] Add clean-room `caps: []` HFS volume synthesizer (`pkg/macplus/hfs.blood`)
+  and `--share-dir DIR`: mounts any host folder as `"Bloodmac Share"` on the
+  Classic Mac desktop (System 6, System 7.5.3, Mac OS 8.1) with MacBinary II/III
+  `.bin`, AppleDouble `._`, and macOS resource fork support via `.BloodSCSI`
+  `accRun` (`diskEvt`) auto-mounting.
+- [x] Add interactive UX upgrades (`app/window.blood`): dynamic runtime display
+  resizing when the guest switches resolution, Pause/Resume (`F6` /
+  `Cmd+Shift+P`), Turbo speed toggle (`F7` / `Cmd+Shift+T`), and instant
+  screenshot capture (`F8` / `Cmd+Shift+S`).
+- [x] Add full **Quadra SONIC DP83932C DMA** (`pkg/mac30/quadra.blood`): `LCAM`
+  CAM loading, multi-fragment `TXP` descriptor gathering, `RRRA`/`RXEN` RX
+  descriptor-ring delivery with EOL re-check, and VIA2 Slot 9 Level 2 IRQ.
+- [x] Add **built-in user-mode Ethernet NAT bridge** (`--eth-nat`, `app/net.blood`
+  + bounded non-blocking POSIX shims in `app/hostio.m`): ARP, BOOTP/DHCP
+  (`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`), ICMP Echo responder,
+  UDP/DNS proxy, and TCP NAT proxy working out-of-the-box for both NuBus DP8390
+  and Quadra SONIC Ethernet with no root or tun/tap.
+
 ## Future milestones
 
 - [ ] **Remaining Track 4**: external 68020/68030/68040 SingleStepTests corpus
   and physical hardware-trace timing calibration.
+- [ ] **Track 7**: Quadra 900/950, PowerBook 520c/540c, and `0.3.0` PowerPC 601
+  / NuBus Power Mac (6100/7100/8100).

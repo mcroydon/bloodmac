@@ -23,6 +23,25 @@ pub extern service HostIo {
     fn eth_rx_byte(index: u64) -> u64 = "bloodmac_eth_rx_byte";
     fn paste_begin() -> u64 = "bloodmac_paste_begin";
     fn paste_byte(index: u64) -> u64 = "bloodmac_paste_byte";
+    fn share_path_reset() = "bloodmac_share_path_reset";
+    fn share_path_byte(byte: u64) = "bloodmac_share_path_byte";
+    fn share_scan() -> u64 = "bloodmac_share_scan";
+    fn share_name_len(index: u64) -> u64 = "bloodmac_share_name_len";
+    fn share_name_byte(index: u64, pos: u64) -> u64 = "bloodmac_share_name_byte";
+    fn share_load_rsrc(index: u64) -> u64 = "bloodmac_share_load_rsrc";
+    fn share_rsrc_byte(pos: u64) -> u64 = "bloodmac_share_rsrc_byte";
+    fn nat_dns_ip() -> u64 = "bloodmac_nat_dns_ip";
+    fn nat_buf_reset() = "bloodmac_nat_buf_reset";
+    fn nat_buf_push(byte: u64) = "bloodmac_nat_buf_push";
+    fn nat_rx_byte(index: u64) -> u64 = "bloodmac_nat_rx_byte";
+    fn nat_udp_send(slot: u64, dst_ip: u64, dst_port: u64) -> u64 = "bloodmac_nat_udp_send";
+    fn nat_udp_recv(slot: u64) -> u64 = "bloodmac_nat_udp_recv";
+    fn nat_udp_close(slot: u64) = "bloodmac_nat_udp_close";
+    fn nat_tcp_open(slot: u64, dst_ip: u64, dst_port: u64) -> u64 = "bloodmac_nat_tcp_open";
+    fn nat_tcp_poll(slot: u64) -> u64 = "bloodmac_nat_tcp_poll";
+    fn nat_tcp_send(slot: u64) -> u64 = "bloodmac_nat_tcp_send";
+    fn nat_tcp_recv(slot: u64) -> u64 = "bloodmac_nat_tcp_recv";
+    fn nat_tcp_close(slot: u64) = "bloodmac_nat_tcp_close";
     fn close() = "bloodmac_hostio_close";
 }
 
@@ -217,6 +236,7 @@ priv trait WindowGuest {
     fn load_snapshot(mut g: Self, data: [u8]) -> bool;
     fn hard_reset(mut g: Self) fails { macplus.Fault, mac30.Fault };
     fn current_frame(g: Self) -> u64;
+    fn display_size(g: Self) -> (u64, u64);
 }
 
 priv struct CompactGuest {
@@ -273,6 +293,9 @@ impl WindowGuest for CompactGuest {
     fn current_frame(g: CompactGuest) -> u64 {
         let frame_cycles: u64 = if g.bus.model == .PowerBook100 { 260480 } else { 130240 }
         g.bus.cycles / frame_cycles
+    }
+    fn display_size(g: CompactGuest) -> (u64, u64) {
+        if g.bus.model == .PowerBook100 { (640, 400) } else { (512, 342) }
     }
 }
 
@@ -339,10 +362,17 @@ impl WindowGuest for Se30Guest {
     fn take_serial_tx(mut g: Se30Guest) -> Vec<u8> { macplus.scc_take_tx(mut g.bus.scc, true) }
     fn push_serial_rx(mut g: Se30Guest, byte: u8) { macplus.scc_push_rx(mut g.bus.scc, true, byte) }
     fn take_eth_tx(mut g: Se30Guest) -> Vec<Vec<u8>> {
-        if g.bus.eth.enabled { mac30.eth_take_tx(mut g.bus.eth) } else { [] }
+        if g.bus.sonic.present { mac30.sonic_take_tx(mut g.bus.sonic) }
+        else if g.bus.eth.enabled { mac30.eth_take_tx(mut g.bus.eth) }
+        else { [] }
     }
     fn push_eth_rx(mut g: Se30Guest, frame: [u8]) {
-        if g.bus.eth.enabled && mac30.eth_push_rx(mut g.bus.eth, frame) {
+        if g.bus.sonic.present {
+            if mac30.sonic_push_rx(mut g.bus.sonic, frame) {
+                let _ = mac30.sonic_deliver_rx(mut g.bus.sonic, mut g.bus.ram)
+                g.bus.next_irq_cycle = 0
+            }
+        } else if g.bus.eth.enabled && mac30.eth_push_rx(mut g.bus.eth, frame) {
             g.bus.next_irq_cycle = 0
         }
     }
@@ -352,6 +382,7 @@ impl WindowGuest for Se30Guest {
         mac30.hard_reset(mut g.cpu, mut g.bus)?
     }
     fn current_frame(g: Se30Guest) -> u64 { g.bus.cycles / 260480 }
+    fn display_size(g: Se30Guest) -> (u64, u64) { (mac30.display_width(g.bus), mac30.display_height(g.bus)) }
 }
 
 pub struct ScsiMount {
@@ -369,10 +400,12 @@ pub struct RunOpts {
     scsi_path: str = "",
     scsi_overlay_path: str = "",
     scsi_mounts: Vec<ScsiMount> = [],
+    share_dir: str = "",
     serial_loopback: bool = false,
     serial_pty: bool = false,
     serial_tcp_port: u64 = 0,
     ethernet: bool = false,
+    eth_nat: bool = false,
     eth_local_port: u64 = 0,
     eth_remote_port: u64 = 0,
     swap_disks: Vec<str> = [],
@@ -422,6 +455,54 @@ pub fn mount_extra_scsi(mut scsi: macplus.Scsi, mounts: [ScsiMount]) needs { std
     }
 }
 
+pub fn mount_share_dir(mut scsi: macplus.Scsi, dir: str) needs { HostIo, std.sys.Fs, std.sys.Stdio } {
+    if dir.is_empty() { return }
+    HostIo.share_path_reset()
+    for i in 0..dir.len() { HostIo.share_path_byte(dir.byte(i).to_u64()) }
+    let count = HostIo.share_scan()
+    let files: Vec<macplus.HfsFile> = []
+    let total_bytes: u64 = 0
+    let max_total: u64 = 33554432 // 32 MiB cap for in-memory HFS share volume
+    let max_file: u64 = 8388608   // 8 MiB per file cap
+    for idx in 0..count {
+        let nlen = HostIo.share_name_len(idx)
+        if nlen == 0 { continue }
+        let nbytes: Vec<u8> = Vec.with_capacity<u8>(nlen)
+        for j in 0..nlen { nbytes.push(HostIo.share_name_byte(idx, j).to_u8()) }
+        let name = std.text.from_utf8_slice(nbytes.view_of()) ?? ""
+        if name.is_empty() { continue }
+        let full = "$dir/$name"
+        let data = read_optional(full, max_file)
+        if total_bytes + data.len() > max_total {
+            std.sys.Stdio.eprintln("share-dir: skipping $name (32 MiB in-memory share limit reached)")
+            continue
+        }
+        let ad = read_optional("$dir/._$name", 4194304)
+        let rsrc: Vec<u8> = []
+        if ad.is_empty() {
+            let rlen = HostIo.share_load_rsrc(idx)
+            if rlen > 0 && total_bytes + data.len() + rlen <= max_total {
+                rsrc = Vec.with_capacity<u8>(rlen)
+                for j in 0..rlen { rsrc.push(HostIo.share_rsrc_byte(j).to_u8()) }
+            }
+        }
+        total_bytes += data.len() + rsrc.len()
+        files.push(macplus.hfs_make_file(name, move data, ad.view_of(), rsrc.view_of()))
+    }
+    let vol = macplus.build_hfs_volume("Bloodmac Share", files.view_of())
+    let ids: [u64; 6] = [4, 5, 2, 1, 6, 0]
+    let chosen: u64 = 7
+    for id in ids {
+        if !macplus.scsi_target_mounted(scsi, id) { chosen = id; break }
+    }
+    if chosen < 7 {
+        macplus.mount_scsi_disk_at(mut scsi, chosen, vol.view_of())
+        std.sys.Stdio.eprintln("mounted --share-dir $dir as 'Bloodmac Share' on SCSI ID $chosen (${files.len()} files)")
+    } else {
+        std.sys.Stdio.eprintln("warning: no free SCSI ID available for --share-dir $dir")
+    }
+}
+
 priv fn read_optional(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } {
     if path.is_empty() { return [] }
     let r = try std.sys.Fs.read_regular_bounded(path, max_bytes)
@@ -453,6 +534,7 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
         }
     }
     mount_extra_scsi(mut b.scsi, opts.scsi_mounts.view_of())
+    mount_share_dir(mut b.scsi, opts.share_dir)
     b.scc.loopback = opts.serial_loopback
     if !opts.overlay_path.is_empty() {
         let ov = read_optional(opts.overlay_path, 2097152)
@@ -492,7 +574,7 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
     let gh: u64 = if model == .PowerBook100 { 400 } else { 342 }
     let guest = CompactGuest { bus: move b, cpu: move c }
     let swaps = load_swap_disks(opts.swap_disks, model.has_superdrive(), model.disk_size())
-    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, gw, gh, swaps, serial_live, false, model.has_superdrive(), model.disk_size(), state_path)?
+    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, gw, gh, swaps, serial_live, false, false, model.has_superdrive(), model.disk_size(), state_path)?
     if !opts.state_save_path.is_empty() {
         std.sys.Fs.write(opts.state_save_path, guest.save_snapshot())?
     }
@@ -563,8 +645,9 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
         }
     }
     mount_extra_scsi(mut b.scsi, opts.scsi_mounts.view_of())
+    mount_share_dir(mut b.scsi, opts.share_dir)
     b.scc.loopback = opts.serial_loopback
-    if (opts.ethernet || opts.eth_local_port != 0) && (model == .MacII || model == .IIci || model == .IIsi || model == .IIcx || model == .IIx || model == .IIfx) {
+    if (opts.ethernet || opts.eth_nat || opts.eth_local_port != 0) && (model == .MacII || model == .IIci || model == .IIsi || model == .IIcx || model == .IIx || model == .IIfx) {
         mac30.enable_ethernet(mut b.eth)
     }
     if !disk.is_empty() {
@@ -611,11 +694,16 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
         .Se30 => "Bloodmac — Macintosh SE/30",
     }
     let has_cd = for m in opts.scsi_mounts.view_of() { if m.cdrom { break true } } else { false }
-    let (serial_live, eth_live) = if check.is_empty() { open_host_io(opts, b.eth.enabled) } else { (false, false) }
-    let title = format_window_title(base_title, b.ram.len(), b.scsi.has_targets, has_cd, b.eth.enabled, serial_live)
+    let has_eth = b.eth.enabled || b.sonic.present
+    let (serial_live, eth_live) = if check.is_empty() { open_host_io(opts, has_eth) } else { (false, false) }
+    let nat_live = check.is_empty() && has_eth && opts.eth_nat && !eth_live
+    if nat_live {
+        std.sys.Stdio.eprintln("bloodmac ethernet NAT: guest 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3")
+    }
+    let title = format_window_title(base_title, b.ram.len(), b.scsi.has_targets, has_cd, has_eth, serial_live)
     let guest = Se30Guest { bus: move b, cpu: move c }
     let swaps = load_swap_disks(opts.swap_disks, model != .MacII, 819200)
-    let rc = play_window(mut guest, title, check, hd, false, true, gw, gh, swaps, serial_live, eth_live, model != .MacII, 819200, state_path)?
+    let rc = play_window(mut guest, title, check, hd, false, true, gw, gh, swaps, serial_live, eth_live, nat_live, model != .MacII, 819200, state_path)?
     if !opts.state_save_path.is_empty() {
         std.sys.Fs.write(opts.state_save_path, guest.save_snapshot())?
     }
@@ -649,7 +737,7 @@ priv fn load_swap_disks(paths: [str], superdrive: bool, base_size: u64) -> Vec<V
     out
 }
 
-priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64, swaps: [Vec<u8>], serial_live: bool, eth_live: bool, superdrive: bool, base_disk_size: u64, state_path: str) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64, swaps: [Vec<u8>], serial_live: bool, eth_live: bool, nat_live: bool, superdrive: bool, base_disk_size: u64, state_path: str) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let init_scale: f32 = if guest_w > 512 { 1.5 } else { 2.0 }
     let init_w = guest_w.to_f32() * init_scale
     let init_h = guest_h.to_f32() * init_scale
@@ -671,6 +759,9 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
     let early_check = !check.is_empty() && early
     let deadline = std.perf.now_ns()
     let turbo = frame < 4400
+    let paused = false
+    let win_w = init_w
+    let win_h = init_h + TITLE_HEIGHT
     if !turbo && check.is_empty() { guest.set_audio_capture(true) }
     let swap_idx: u64 = 0
     let empty_frames: u64 = 0
@@ -680,6 +771,8 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
     let paste_phase: u64 = 0
     let paste_code: u64 = 255
     let paste_shift = false
+    let nat = new_nat_router(nat_live)
+    if nat_live { nat_init_host(mut nat) }
     loop {
         let now = std.perf.now_ns()
         let wait = if now < deadline { (deadline - now + 999999) / 1000000 } else { 0 }
@@ -688,17 +781,17 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
             let e = events[i]
             if e.kind == 10 { return 0 }
             if e.kind == 2 && e.a > 0 && e.b > 0 {
-                let w = e.a.to_f32() / 16.0
-                let h = e.b.to_f32() / 16.0
-                scene = ui.Scene.open<u64>(32, w, h)
-                let available = h - TITLE_HEIGHT
+                win_w = e.a.to_f32() / 16.0
+                win_h = e.b.to_f32() / 16.0
+                scene = ui.Scene.open<u64>(32, win_w, win_h)
+                let available = win_h - TITLE_HEIGHT
                 if available <= 0.0 { continue }
-                let gw = guest_w.to_f32()
-                let gh = guest_h.to_f32()
-                let scale = if w / gw < available / gh { w / gw } else { available / gh }
+                let gw = d.guest_w.to_f32()
+                let gh = d.guest_h.to_f32()
+                let scale = if win_w / gw < available / gh { win_w / gw } else { available / gh }
                 d.w = scale * gw
                 d.h = scale * gh
-                d.left = (w - d.w) / 2.0
+                d.left = (win_w - d.w) / 2.0
                 d.top = TITLE_HEIGHT + (available - d.h) / 2.0
             }
             if !check.is_empty() { continue }
@@ -758,10 +851,37 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                     frame = 0
                     p.buttons.clear(); p.active = false; p.pressed = false
                     for code in 0..64 { guest.key(mut held, code, false) }
+                    paused = false
                     turbo = true
                     guest.set_audio_capture(false)
                     deadline = std.perf.now_ns()
                     std.sys.Stdio.eprintln("hard reset Macintosh")
+                    continue
+                }
+                // F6 (97) or Cmd+Shift+P (35 with mods 3): pause / resume emulation.
+                if e.kind == 7 && (e.b == 97 || (e.b == 35 && (e.mods & 3) == 3)) {
+                    paused = !paused
+                    guest.set_audio_capture(!paused && !turbo)
+                    deadline = std.perf.now_ns()
+                    std.sys.Stdio.eprintln(if paused { "paused Macintosh" } else { "resumed Macintosh" })
+                    continue
+                }
+                // F7 (98) or Cmd+Shift+T (17 with mods 3): toggle turbo (uncapped) vs real-time speed.
+                if e.kind == 7 && (e.b == 98 || (e.b == 17 && (e.mods & 3) == 3)) {
+                    turbo = !turbo
+                    guest.set_audio_capture(!paused && !turbo)
+                    deadline = std.perf.now_ns()
+                    std.sys.Stdio.eprintln(if turbo { "turbo speed ON" } else { "real-time speed ON" })
+                    continue
+                }
+                // F8 (100) or Cmd+Shift+S (1 with mods 3): save instant screenshot.
+                if e.kind == 7 && (e.b == 100 || (e.b == 1 && (e.mods & 3) == 3)) {
+                    let cap = guest.capture()
+                    let ext = if cap.len() >= 2 && cap[0] == 80 && cap[1] == 54 { "ppm" } else { "pbm" }
+                    let shot_path = "bloodmac-shot-${frame}.${ext}"
+                    let w = try std.sys.Fs.write(shot_path, cap)
+                    if w is .Ok(_) { std.sys.Stdio.eprintln("saved screenshot to $shot_path") }
+                    else { std.sys.Stdio.eprintln("warning: failed to save screenshot to $shot_path") }
                     continue
                 }
                 guest.key(mut held, 55, (e.mods & 1) != 0)
@@ -777,6 +897,10 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
         }
         if std.perf.now_ns() < deadline && !turbo { continue }
         if !sh.is_open() { return 0 }
+        if paused && check.is_empty() {
+            deadline = std.perf.now_ns() + 16000000
+            continue
+        }
         if check.is_empty() {
             CursorHost.update(d.left, d.top, d.w, d.h)
             let drop_len = CursorHost.drop_poll()
@@ -923,10 +1047,35 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                 guest.push_eth_rx(frame)
             }
         }
+        if check.is_empty() && nat_live {
+            let pkts = guest.take_eth_tx()
+            for pkt in pkts.view_of() {
+                let reps = nat_tx_frame(mut nat, pkt.view_of())
+                for rep in reps.view_of() { guest.push_eth_rx(rep.view_of()) }
+            }
+            let incoming = nat_poll_rx(mut nat)
+            for rep in incoming.view_of() { guest.push_eth_rx(rep.view_of()) }
+        }
         guest.tick_frame(mut p, frame)?
         if turbo && frame % 16 != 0 { continue }
+        let (nw, nh) = guest.display_size()
+        if nw > 0 && nh > 0 && (nw != d.guest_w || nh != d.guest_h) {
+            d.guest_w = nw
+            d.guest_h = nh
+            rgba = Vec.filled(nw * nh * 4, 255)
+            let available = win_h - TITLE_HEIGHT
+            if available > 0.0 {
+                let gw = d.guest_w.to_f32()
+                let gh = d.guest_h.to_f32()
+                let scale = if win_w / gw < available / gh { win_w / gw } else { available / gh }
+                d.w = scale * gw
+                d.h = scale * gh
+                d.left = (win_w - d.w) / 2.0
+                d.top = TITLE_HEIGHT + (available - d.h) / 2.0
+            }
+        }
         guest.pixels(mut rgba)
-        d.image = sh.replace_image(d.image, rgba, guest_w, guest_h)
+        d.image = sh.replace_image(d.image, rgba, d.guest_w, d.guest_h)
         if d.image.is_none() { std.sys.Stdio.eprintln("Display upload failed"); return 2 }
         scene.invalidate()
         let kind = scene.step_host_with(d, mut sh, draw_display)

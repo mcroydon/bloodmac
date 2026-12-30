@@ -897,6 +897,7 @@ pub fn interrupt_level(mut b: Bus) -> u64 {
     }
     video_sync(mut b)
     if has_040(b.model) {
+        if !b.sonic.rx_queue.is_empty() { let _ = sonic_deliver_rx(mut b.sonic, mut b.ram) }
         if b.esp.irq { b.via2_timers.flags |= 0x08 }
         else { b.via2_timers.flags &= 0xf7 }
         if b.esp.drq { b.via2_timers.flags |= 0x01 }
@@ -1723,7 +1724,7 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
             let io = addr & 0x3ffff
             if io >= 0x0a000 && io < 0x0c000 {
                 b.cycles += 3
-                sonic_write(mut b.sonic, io - 0x0a000, size, value)
+                sonic_write(mut b.sonic, io - 0x0a000, size, value, mut b.ram)
                 b.next_irq_cycle = 0
                 return
             }

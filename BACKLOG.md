@@ -1,6 +1,6 @@
 # Bloodmac backlog
 
-Bloodmac `0.2.0` covers **25 classic 68k Macs** across 1984–1993 (128K through
+Bloodmac `0.2.1` covers **25 classic 68k Macs** across 1984–1993 (128K through
 Color Classic II, PowerBook 100/140/170, Macintosh IIfx, and **Quadra 700 / 650 /
 800**; System 1.0 through **Mac OS 8.1**, up to 128 MiB RAM and 24-bit Millions
 of Colors; see [ROADMAP.md](ROADMAP.md)). Upcoming work is organized by track:
@@ -32,9 +32,42 @@ of Colors; see [ROADMAP.md](ROADMAP.md)). Upcoming work is organized by track:
   64-bit `MULS.L`/`DIVU.L`/`DIVSL.L`, `MOVEC`/stack banking, and 68882 FPU
   (fixing `FMOVEM.X -(An)` register order, `PMOVEFD TT0/TT1`, and `PMOVE TC`
   ATC prefetch).
-- [ ] **Full 68020/68030 SingleStepTests & hardware timing calibration** — run an
-  external 68020/68030 instruction vector corpus against `pkg/mac30` and
-  calibrate cycle timing against physical hardware traces.
+- [ ] **Full 68020/68030/68040 SingleStepTests & 68040 speedups** — run an
+  external 68020/68030/68040 instruction vector corpus against `pkg/mac30`,
+  verify 68040 FPU/FPSP edge cases, profile Mac OS 8.1 hot paths, and calibrate
+  cycle timing against physical hardware traces.
+
+## Track 5 (complete) — Daily-driver Usability & File Sharing
+
+- [x] **Host folder → Mac disk (`--share-dir PATH`)** — clean-room `caps: []`
+  HFS (Mac OS Standard) volume synthesizer (`pkg/macplus/hfs.blood`) with
+  MacBinary II/III `.bin`, AppleDouble `._`, and macOS native resource fork
+  (`..namedfork/rsrc`) support + `.BloodSCSI` `dNeedTime`/`accRun` auto-mount
+  so `"Bloodmac Share"` appears directly on System 6, System 7.5.3, and Mac OS
+  8.1 desktops without disk-image tools.
+- [x] **Interactive UX upgrades** — dynamic runtime display resizing when the
+  guest changes resolution/monitor mode, pause/resume (`F6` / `Cmd+Shift+P`),
+  turbo-speed toggle (`F7` / `Cmd+Shift+T`), and instant screenshot capture
+  (`F8` / `Cmd+Shift+S`).
+
+## Track 6 (complete) — Live Quadra SONIC Networking & Built-in NAT Bridge
+
+- [x] **Quadra SONIC DP83932C DMA** — full CAM loading (`LCAM`), multi-fragment
+  TX descriptor-ring gathering (`TXP`), RX descriptor-ring/RRA delivery with
+  EOL re-check (`RXEN`/`RRRA`), and VIA2 Slot 9 Level 2 IRQ wired into
+  `--eth-udp` and `--eth-nat` alongside NuBus DP8390 Ethernet.
+- [x] **User-mode Ethernet NAT bridge (`--eth-nat`)** — zero-setup user-mode
+  ARP, BOOTP/DHCP (`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`), ICMP
+  Echo ping responder, UDP/DNS proxy, and non-blocking TCP NAT router
+  (`app/net.blood` + bounded POSIX shims in `app/hostio.m`, blocking host
+  loopback/link-local SSRF; no root or tun/tap).
+
+## Track 7 — Next Hardware Frontier
+
+- [ ] **Iconic 68k completions** — Macintosh Quadra 900/950 (dual 65C02 IOPs +
+  DAFB + dual ESP SCSI) and PowerBook 520c/540c (68LC040 color laptop).
+- [ ] **0.3.0 PowerPC 601 & NuBus Power Mac** — PowerPC 601 CPU/MMU/FPU core
+  and Power Mac 6100/7100/8100 (Mac OS 8.6–9.1).
 
 ## Track 2 (complete — `0.2.0`) — 68040 Quadra family (Mac OS 7.5.3 – 8.1)
 

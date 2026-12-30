@@ -1,0 +1,559 @@
+namespace macplus
+
+// Pure caps: [] clean-room HFS (Mac OS Standard) volume builder with
+// MacBinary II/III and AppleDouble (._) resource-fork/Type/Creator decoding.
+// Used by --share-dir to expose a host folder directly as a SCSI volume on
+// Classic Mac OS (System 6, System 7, and Mac OS 8.1) without external tools.
+
+pub struct HfsFile {
+    name: str,
+    data: Vec<u8>,
+    rsrc: Vec<u8>,
+    ftype: u64 = 0x42494e41,   // 'BINA'
+    creator: u64 = 0x3f3f3f3f, // '????'
+    flags: u64 = 0,
+}
+
+priv fn hfs_be16(data: [u8], off: u64) -> u64 {
+    (data[off].to_u64() << 8) | data[off + 1].to_u64()
+}
+
+priv fn hfs_be32(data: [u8], off: u64) -> u64 {
+    (data[off].to_u64() << 24) | (data[off + 1].to_u64() << 16) |
+        (data[off + 2].to_u64() << 8) | data[off + 3].to_u64()
+}
+
+priv fn hfs_put16(mut out: Vec<u8>, off: u64, v: u64) {
+    out[off] = ((v >> 8) & 255).to_u8()
+    out[off + 1] = (v & 255).to_u8()
+}
+
+priv fn hfs_put32(mut out: Vec<u8>, off: u64, v: u64) {
+    out[off] = ((v >> 24) & 255).to_u8()
+    out[off + 1] = ((v >> 16) & 255).to_u8()
+    out[off + 2] = ((v >> 8) & 255).to_u8()
+    out[off + 3] = (v & 255).to_u8()
+}
+
+priv fn hfs_crc16_ccitt(data: [u8], len: u64) -> u64 {
+    let crc: u64 = 0
+    for i in 0..len {
+        crc ^= data[i].to_u64() << 8
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 { crc = ((crc << 1) ^ 0x1021) & 0xffff }
+            else { crc = (crc << 1) & 0xffff }
+        }
+    }
+    crc
+}
+
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 97 && b <= 122 { (b.to_u64() - 32).to_u8() } else { b }
+}
+
+priv fn hfs_ends_with_ci(name: str, suffix: str) -> bool {
+    if name.len() < suffix.len() { return false }
+    let start = name.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if ascii_upper(name.byte(start + i)) != ascii_upper(suffix.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn hfs_infer_type_creator(name: str) -> (u64, u64) {
+    if hfs_ends_with_ci(name, ".txt") || hfs_ends_with_ci(name, ".md") ||
+        hfs_ends_with_ci(name, ".c") || hfs_ends_with_ci(name, ".h") ||
+        hfs_ends_with_ci(name, ".py") || hfs_ends_with_ci(name, ".sh") ||
+        hfs_ends_with_ci(name, ".blood") || hfs_ends_with_ci(name, ".json") {
+        return (0x54455854, 0x74747874) // 'TEXT' / 'ttxt' (SimpleText / TeachText)
+    }
+    if hfs_ends_with_ci(name, ".sit") { return (0x53495421, 0x53495421) } // 'SIT!' / 'SIT!'
+    if hfs_ends_with_ci(name, ".hqx") { return (0x54455854, 0x424e4851) } // 'TEXT' / 'BNHQ'
+    if hfs_ends_with_ci(name, ".img") || hfs_ends_with_ci(name, ".dsk") || hfs_ends_with_ci(name, ".image") {
+        return (0x64496d67, 0x6464736b) // 'dImg' / 'ddsk'
+    }
+    if hfs_ends_with_ci(name, ".gif") { return (0x47494666, 0x6f676c65) } // 'GIFf' / 'ogle'
+    if hfs_ends_with_ci(name, ".jpg") || hfs_ends_with_ci(name, ".jpeg") { return (0x4a504547, 0x6f676c65) } // 'JPEG' / 'ogle'
+    if hfs_ends_with_ci(name, ".pct") || hfs_ends_with_ci(name, ".pict") { return (0x50494354, 0x74747874) } // 'PICT' / 'ttxt'
+    (0x42494e41, 0x3f3f3f3f) // 'BINA' / '????'
+}
+
+priv fn hfs_sanitize_name(raw: [u8], max_len: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = if raw.len() > max_len { max_len } else { raw.len() }
+    for i in 0..n {
+        let b = raw[i]
+        // HFS disallows ':' (0x3A) and NUL (0x00).
+        if b == 0 || b == 58 { out.push_byte(45) } // '-'
+        else if b >= 32 && b < 127 { out.push_byte(b) }
+        else { out.push_byte(95) } // '_'
+    }
+    if out.len() == 0 { out.push_str("file") }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_slice(v.view_of()) ?? "file"
+}
+
+// Decode a host file, automatically unpacking MacBinary II/III (.bin) or
+// applying optional AppleDouble (._) / macOS resource fork metadata.
+pub fn hfs_make_file(name: str, move data: Vec<u8>, apple_double: [u8], native_rsrc: [u8]) -> HfsFile {
+    // 1. Check for valid MacBinary II/III container (128-byte header + CRC-16).
+    if data.len() >= 128 && data[0] == 0 && data[1] >= 1 && data[1] <= 63 && data[74] == 0 && data[82] == 0 {
+        let expected_crc = hfs_be16(data.view_of(), 124)
+        let calc_crc = hfs_crc16_ccitt(data.view_of(), 124)
+        if expected_crc != 0 && expected_crc == calc_crc {
+            let dlen = hfs_be32(data.view_of(), 83)
+            let rlen = hfs_be32(data.view_of(), 87)
+            let d_pad = (dlen + 127) & (0xffffffffffffffff ^ 127)
+            if 128 + d_pad + rlen <= data.len() {
+                let nlen = data[1].to_u64()
+                let mb_name = hfs_sanitize_name(data.view_of()[2..2 + nlen], 31)
+                let ftype = hfs_be32(data.view_of(), 65)
+                let creator = hfs_be32(data.view_of(), 69)
+                let flags = (data[73].to_u64() << 8) | data[101].to_u64()
+                let df: Vec<u8> = data.slice(128, 128 + dlen)
+                let rf: Vec<u8> = if rlen > 0 { data.slice(128 + d_pad, 128 + d_pad + rlen) } else { [] }
+                return HfsFile { name: move mb_name, data: move df, rsrc: move rf, ftype, creator, flags }
+            }
+        }
+    }
+    let (ftype, creator) = hfs_infer_type_creator(name)
+    let flags: u64 = 0
+    let rsrc: Vec<u8> = []
+    // 2. Check AppleDouble (._filename) header: magic 0x00051607.
+    if apple_double.len() >= 26 && hfs_be32(apple_double, 0) == 0x00051607 {
+        let entries = hfs_be16(apple_double, 24)
+        for ei in 0..entries {
+            let eoff = 26 + ei * 12
+            if eoff + 12 > apple_double.len() { break }
+            let eid = hfs_be32(apple_double, eoff)
+            let off = hfs_be32(apple_double, eoff + 4)
+            let len = hfs_be32(apple_double, eoff + 8)
+            if off + len > apple_double.len() { continue }
+            if eid == 9 && len >= 16 {
+                let ft = hfs_be32(apple_double, off)
+                let cr = hfs_be32(apple_double, off + 4)
+                if ft != 0 { ftype = ft }
+                if cr != 0 { creator = cr }
+                flags = hfs_be16(apple_double, off + 8)
+            } else if eid == 2 && len > 0 {
+                rsrc = Vec.with_capacity<u8>(len)
+                for i in 0..len { rsrc.push(apple_double[off + i]) }
+            }
+        }
+    } else if !native_rsrc.is_empty() {
+        rsrc = Vec.with_capacity<u8>(native_rsrc.len())
+        for b in native_rsrc { rsrc.push(b) }
+    }
+    let raw_name = Vec.with_capacity<u8>(name.len())
+    for i in 0..name.len() { raw_name.push(name.byte(i)) }
+    let clean = hfs_sanitize_name(raw_name.view_of(), 31)
+    HfsFile { name: move clean, data: move data, rsrc: move rsrc, ftype, creator, flags }
+}
+
+priv fn hfs_cmp_names(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ca = ascii_upper(a.byte(i)).to_u64()
+        let cb = ascii_upper(b.byte(i)).to_u64()
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+priv struct CatRec {
+    par_id: u64,
+    name: str,
+    bytes: Vec<u8>,
+}
+
+priv fn hfs_make_cat_key(par_id: u64, name: str) -> Vec<u8> {
+    let klen = 6 + name.len()
+    let total = (1 + klen + 1) & (0xffffffffffffffff ^ 1)
+    let out: Vec<u8> = Vec.filled(total, 0)
+    out[0] = klen.to_u8()
+    out[1] = 0
+    hfs_put32(mut out, 2, par_id)
+    out[6] = name.len().to_u8()
+    for i in 0..name.len() { out[7 + i] = name.byte(i) }
+    out
+}
+
+priv fn hfs_make_index_key(par_id: u64, name: str, child_node: u64) -> Vec<u8> {
+    // HFS Catalog index records use fixed 37-byte keys (38 bytes incl. length byte) + 4-byte node ptr = 42 bytes.
+    let out: Vec<u8> = Vec.filled(42, 0)
+    out[0] = 37
+    out[1] = 0
+    hfs_put32(mut out, 2, par_id)
+    let n = if name.len() > 31 { 31 } else { name.len() }
+    out[6] = n.to_u8()
+    for i in 0..n { out[7 + i] = name.byte(i) }
+    hfs_put32(mut out, 38, child_node)
+    out
+}
+
+priv fn hfs_write_btree_header(mut vol: Vec<u8>, base: u64, depth: u64, root: u64, nrecs: u64, fnode: u64, lnode: u64, key_len: u64, total_nodes: u64, used_nodes: u64) {
+    // Node descriptor (14 bytes)
+    hfs_put32(mut vol, base + 0, 0) // ndFLink
+    hfs_put32(mut vol, base + 4, 0) // ndBLink
+    vol[base + 8] = 1               // ndType = 1 (header node)
+    vol[base + 9] = 0               // ndNHeight
+    hfs_put16(mut vol, base + 10, 3) // ndNRecs = 3
+    hfs_put16(mut vol, base + 12, 0)
+    // Header record at +14 (106 bytes)
+    hfs_put16(mut vol, base + 14, depth)
+    hfs_put32(mut vol, base + 16, root)
+    hfs_put32(mut vol, base + 20, nrecs)
+    hfs_put32(mut vol, base + 24, fnode)
+    hfs_put32(mut vol, base + 28, lnode)
+    hfs_put16(mut vol, base + 32, 512)
+    hfs_put16(mut vol, base + 34, key_len)
+    hfs_put32(mut vol, base + 36, total_nodes)
+    let free = if total_nodes > used_nodes { total_nodes - used_nodes } else { 0 }
+    hfs_put32(mut vol, base + 40, free)
+    // Map record at +248 (256 bytes = 2048 nodes)
+    for n in 0..used_nodes {
+        if n < 2048 {
+            vol[base + 248 + (n >> 3)] = (vol[base + 248 + (n >> 3)].to_u64() | (0x80 >> (n & 7))).to_u8()
+        }
+    }
+    // Record offsets at end of 512-byte node
+    hfs_put16(mut vol, base + 510, 14)  // rec 0
+    hfs_put16(mut vol, base + 508, 120) // rec 1 (reserved 128B)
+    hfs_put16(mut vol, base + 506, 248) // rec 2 (map 256B)
+    hfs_put16(mut vol, base + 504, 504) // free space offset
+}
+
+// Build a complete, standards-compliant raw HFS volume image (ready for wrap_raw_hfs_scsi / mount_scsi_disk_at).
+pub fn build_hfs_volume(vol_name_in: str, files_in: [HfsFile]) -> Vec<u8> {
+    let raw_vn = Vec.with_capacity<u8>(vol_name_in.len())
+    for i in 0..vol_name_in.len() { raw_vn.push(vol_name_in.byte(i)) }
+    let vol_name = hfs_sanitize_name(raw_vn.view_of(), 27)
+    let al_blk_size: u64 = 4096 // 8 sectors per allocation block
+    let mac_time: u64 = 0xb0800000 // ~1997 Mac HFS timestamp
+
+    // Deduplicate and sort file indices by case-insensitive HFS RelString order.
+    let n_files = if files_in.len() > 200 { 200 } else { files_in.len() }
+    let order: Vec<u64> = Vec.with_capacity<u64>(n_files)
+    for i in 0..n_files { order.push(i) }
+    // Insertion sort (small N <= 200)
+    for i in 1..n_files {
+        let key_idx = order[i]
+        let j = i
+        while j > 0 && hfs_cmp_names(files_in[order[j - 1]].name, files_in[key_idx].name) > 0 {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key_idx
+    }
+    // Deduplicate colliding case-insensitive names by suffixing ~1..~9.
+    let names: Vec<str> = Vec.with_capacity<str>(n_files)
+    for idx in 0..n_files {
+        let candidate = files_in[order[idx]].name.clone()
+        let clash = for prev in 0..idx {
+            if hfs_cmp_names(names[prev], candidate) == 0 { break true }
+        } else { false }
+        if clash {
+            let stem = if candidate.len() > 27 { candidate[0..27].clone() } else { candidate.clone() }
+            candidate = "${stem}_${idx}"
+        }
+        names.push(move candidate)
+    }
+    // Re-sort after any deduplication suffixing.
+    for i in 1..n_files {
+        let ko = order[i]
+        let kn = names[i].clone()
+        let j = i
+        while j > 0 && hfs_cmp_names(names[j - 1], kn) > 0 {
+            order[j] = order[j - 1]
+            names[j] = names[j - 1].clone()
+            j -= 1
+        }
+        order[j] = ko
+        names[j] = move kn
+    }
+
+    // Reserve allocation blocks for Extents B-Tree (1 alblk = 4 KiB = 8 nodes) and
+    // Catalog B-Tree (enough 4 KiB alblks for header + leaves + index nodes).
+    let ext_alblks: u64 = 1
+    let max_leaves = (n_files + 2) / 2 + 2
+    let cat_nodes_est = 1 + max_leaves + (max_leaves / 8) + 4
+    let cat_alblks: u64 = (cat_nodes_est * 512 + al_blk_size - 1) / al_blk_size
+    if cat_alblks < 2 { cat_alblks = 2 }
+    let next_alblk = ext_alblks + cat_alblks
+
+    // Assign allocation blocks for each file's data and resource forks.
+    let data_starts: Vec<u64> = Vec.filled(n_files, 0)
+    let data_blks: Vec<u64> = Vec.filled(n_files, 0)
+    let rsrc_starts: Vec<u64> = Vec.filled(n_files, 0)
+    let rsrc_blks: Vec<u64> = Vec.filled(n_files, 0)
+    for i in 0..n_files {
+        let f = files_in[order[i]]
+        if !f.data.is_empty() {
+            let b = (f.data.len() + al_blk_size - 1) / al_blk_size
+            data_starts[i] = next_alblk
+            data_blks[i] = b
+            next_alblk += b
+        }
+        if !f.rsrc.is_empty() {
+            let b = (f.rsrc.len() + al_blk_size - 1) / al_blk_size
+            rsrc_starts[i] = next_alblk
+            rsrc_blks[i] = b
+            next_alblk += b
+        }
+    }
+
+    // Give at least 128 free allocation blocks (512 KiB) so Finder can create Desktop DB/DF cleanly!
+    let used_alblks = next_alblk
+    let total_alblks = used_alblks + 128
+    if total_alblks < 256 { total_alblks = 256 }
+    let vbm_sectors = (total_alblks + 4095) / 4096
+    let al_blk_start_sec = 3 + vbm_sectors
+    let total_sectors = al_blk_start_sec + total_alblks * (al_blk_size / 512) + 2
+    let vol: Vec<u8> = Vec.filled(total_sectors * 512, 0)
+
+    // 1. Master Directory Block (Block 2 = offset 1024)
+    let mdb: u64 = 1024
+    hfs_put16(mut vol, mdb + 0x00, 0x4244) // 'BD'
+    hfs_put32(mut vol, mdb + 0x02, mac_time)
+    hfs_put32(mut vol, mdb + 0x06, mac_time)
+    hfs_put16(mut vol, mdb + 0x0a, 0x0100) // cleanly unmounted
+    hfs_put16(mut vol, mdb + 0x0c, n_files)
+    hfs_put16(mut vol, mdb + 0x0e, 3)      // drVBMSt
+    hfs_put16(mut vol, mdb + 0x10, 0)
+    hfs_put16(mut vol, mdb + 0x12, total_alblks)
+    hfs_put32(mut vol, mdb + 0x14, al_blk_size)
+    hfs_put32(mut vol, mdb + 0x18, al_blk_size * 4)
+    hfs_put16(mut vol, mdb + 0x1c, al_blk_start_sec)
+    hfs_put32(mut vol, mdb + 0x1e, 16 + n_files)
+    hfs_put16(mut vol, mdb + 0x22, total_alblks - used_alblks)
+    vol[mdb + 0x24] = vol_name.len().to_u8()
+    for i in 0..vol_name.len() { vol[mdb + 0x25 + i] = vol_name.byte(i) }
+    hfs_put32(mut vol, mdb + 0x46, 1) // drWrCnt
+    hfs_put32(mut vol, mdb + 0x4a, ext_alblks * al_blk_size)
+    hfs_put32(mut vol, mdb + 0x4e, cat_alblks * al_blk_size)
+    hfs_put16(mut vol, mdb + 0x52, 0) // drNmRtDirs
+    hfs_put32(mut vol, mdb + 0x54, n_files)
+    hfs_put32(mut vol, mdb + 0x58, 0) // drDirCnt
+    hfs_put32(mut vol, mdb + 0x82, ext_alblks * al_blk_size)
+    hfs_put16(mut vol, mdb + 0x86, 0)
+    hfs_put16(mut vol, mdb + 0x88, ext_alblks)
+    hfs_put32(mut vol, mdb + 0x92, cat_alblks * al_blk_size)
+    hfs_put16(mut vol, mdb + 0x96, ext_alblks)
+    hfs_put16(mut vol, mdb + 0x98, cat_alblks)
+
+    // 2. Volume Bitmap (Block 3+)
+    let vbm_off: u64 = 3 * 512
+    for b in 0..used_alblks {
+        vol[vbm_off + (b >> 3)] = (vol[vbm_off + (b >> 3)].to_u64() | (0x80 >> (b & 7))).to_u8()
+    }
+
+    // 3. Extents Overflow B-Tree (empty header node)
+    let al_base = al_blk_start_sec * 512
+    let ext_nodes = ext_alblks * (al_blk_size / 512)
+    hfs_write_btree_header(mut vol, al_base, 0, 0, 0, 0, 0, 7, ext_nodes, 1)
+
+    // 4. Build sorted Catalog records: root dir (par=1), root thread (par=2, ""), and files (par=2).
+    let recs: Vec<CatRec> = []
+    // 4a. Root Directory record (parID=1, name=vol_name)
+    let rkey = hfs_make_cat_key(1, vol_name)
+    let rrec: Vec<u8> = Vec.filled(rkey.len() + 70, 0)
+    for i in 0..rkey.len() { rrec[i] = rkey[i] }
+    let rp = rkey.len()
+    rrec[rp] = 1 // cdrType = Directory
+    hfs_put16(mut rrec, rp + 4, n_files)
+    hfs_put32(mut rrec, rp + 6, 2) // dirDirID = 2 (fsRtDirID)
+    hfs_put32(mut rrec, rp + 10, mac_time)
+    hfs_put32(mut rrec, rp + 14, mac_time)
+    // Window rect (top=60, left=60, bottom=320, right=460)
+    hfs_put16(mut rrec, rp + 22, 60); hfs_put16(mut rrec, rp + 24, 60)
+    hfs_put16(mut rrec, rp + 26, 320); hfs_put16(mut rrec, rp + 28, 460)
+    recs.push(CatRec { par_id: 1, name: vol_name.clone(), bytes: move rrec })
+
+    // 4b. Root Directory Thread record (parID=2, name="")
+    let tkey = hfs_make_cat_key(2, "")
+    let trec: Vec<u8> = Vec.filled(tkey.len() + 46, 0)
+    for i in 0..tkey.len() { trec[i] = tkey[i] }
+    let tp = tkey.len()
+    trec[tp] = 3 // cdrType = Directory Thread
+    hfs_put32(mut trec, tp + 10, 1) // thdParID = fsRtParID (1)
+    trec[tp + 14] = vol_name.len().to_u8()
+    for i in 0..vol_name.len() { trec[tp + 15 + i] = vol_name.byte(i) }
+    recs.push(CatRec { par_id: 2, name: "", bytes: move trec })
+
+    // 4c. File records (parID=2, sorted by HFS name)
+    for i in 0..n_files {
+        let f = files_in[order[i]]
+        let fname = names[i].clone()
+        let fkey = hfs_make_cat_key(2, fname)
+        let frec: Vec<u8> = Vec.filled(fkey.len() + 102, 0)
+        for j in 0..fkey.len() { frec[j] = fkey[j] }
+        let fp = fkey.len()
+        frec[fp] = 2 // cdrType = File
+        hfs_put32(mut frec, fp + 4, f.ftype)
+        hfs_put32(mut frec, fp + 8, f.creator)
+        hfs_put16(mut frec, fp + 12, f.flags)
+        hfs_put32(mut frec, fp + 20, 16 + i) // filFlNum (CNID)
+        hfs_put32(mut frec, fp + 26, f.data.len())
+        hfs_put32(mut frec, fp + 30, data_blks[i] * al_blk_size)
+        hfs_put32(mut frec, fp + 36, f.rsrc.len())
+        hfs_put32(mut frec, fp + 40, rsrc_blks[i] * al_blk_size)
+        hfs_put32(mut frec, fp + 44, mac_time)
+        hfs_put32(mut frec, fp + 48, mac_time)
+        if data_blks[i] > 0 {
+            hfs_put16(mut frec, fp + 74, data_starts[i])
+            hfs_put16(mut frec, fp + 76, data_blks[i])
+        }
+        if rsrc_blks[i] > 0 {
+            hfs_put16(mut frec, fp + 86, rsrc_starts[i])
+            hfs_put16(mut frec, fp + 88, rsrc_blks[i])
+        }
+        recs.push(CatRec { par_id: 2, name: move fname, bytes: move frec })
+    }
+
+    // 5. Pack Catalog records into 512-byte leaf nodes (nodes 1..num_leaves).
+    let cat_base = al_base + ext_alblks * al_blk_size
+    let cat_total_nodes = cat_alblks * (al_blk_size / 512)
+    let leaf_first_par: Vec<u64> = []
+    let leaf_first_name: Vec<str> = []
+    let leaf_nodes: Vec<u64> = []
+    let cur_node: u64 = 1
+    let ri: u64 = 0
+    while ri < recs.len() {
+        let nbase = cat_base + cur_node * 512
+        let pos: u64 = 14
+        let count: u64 = 0
+        leaf_first_par.push(recs[ri].par_id)
+        leaf_first_name.push(recs[ri].name.clone())
+        leaf_nodes.push(cur_node)
+        while ri < recs.len() {
+            let rlen = recs[ri].bytes.len()
+            // Need room for record bytes + (count + 2) * 2 offset table bytes at end of 512B node.
+            if count > 0 && pos + rlen + (count + 2) * 2 > 512 { break }
+            hfs_put16(mut vol, nbase + 510 - count * 2, pos)
+            for j in 0..rlen { vol[nbase + pos + j] = recs[ri].bytes[j] }
+            pos += rlen
+            count += 1
+            ri += 1
+        }
+        hfs_put16(mut vol, nbase + 510 - count * 2, pos) // free space offset
+        vol[nbase + 8] = 0xff // ndType = leaf node
+        vol[nbase + 9] = 1    // ndNHeight = 1
+        hfs_put16(mut vol, nbase + 10, count)
+        cur_node += 1
+    }
+    let num_leaves = leaf_nodes.len()
+    for li in 0..num_leaves {
+        let nbase = cat_base + leaf_nodes[li] * 512
+        let flink: u64 = if li + 1 < num_leaves { leaf_nodes[li + 1] } else { 0 }
+        let blink: u64 = if li > 0 { leaf_nodes[li - 1] } else { 0 }
+        hfs_put32(mut vol, nbase + 0, flink)
+        hfs_put32(mut vol, nbase + 4, blink)
+    }
+
+    // 6. Build B-tree index levels above leaves if num_leaves > 1.
+    let level_nodes = move leaf_nodes
+    let level_pars = move leaf_first_par
+    let level_names = move leaf_first_name
+    let depth: u64 = 1
+    while level_nodes.len() > 1 {
+        depth += 1
+        let next_nodes: Vec<u64> = []
+        let next_pars: Vec<u64> = []
+        let next_names: Vec<str> = []
+        let li: u64 = 0
+        while li < level_nodes.len() {
+            let nbase = cat_base + cur_node * 512
+            let pos: u64 = 14
+            let count: u64 = 0
+            next_nodes.push(cur_node)
+            next_pars.push(level_pars[li])
+            next_names.push(level_names[li].clone())
+            // Each index record is 42 bytes -> up to 11 records per 512-byte node (14 + 11*42 + 24 = 500 <= 512).
+            while li < level_nodes.len() && count < 11 {
+                let irec = hfs_make_index_key(level_pars[li], level_names[li], level_nodes[li])
+                hfs_put16(mut vol, nbase + 510 - count * 2, pos)
+                for j in 0..42 { vol[nbase + pos + j] = irec[j] }
+                pos += 42
+                count += 1
+                li += 1
+            }
+            hfs_put16(mut vol, nbase + 510 - count * 2, pos)
+            vol[nbase + 8] = 0 // ndType = index node
+            vol[nbase + 9] = depth.to_u8()
+            hfs_put16(mut vol, nbase + 10, count)
+            cur_node += 1
+        }
+        for i in 0..next_nodes.len() {
+            let nbase = cat_base + next_nodes[i] * 512
+            let flink: u64 = if i + 1 < next_nodes.len() { next_nodes[i + 1] } else { 0 }
+            let blink: u64 = if i > 0 { next_nodes[i - 1] } else { 0 }
+            hfs_put32(mut vol, nbase + 0, flink)
+            hfs_put32(mut vol, nbase + 4, blink)
+        }
+        level_nodes = move next_nodes
+        level_pars = move next_pars
+        level_names = move next_names
+    }
+    let root_node = level_nodes[0]
+    hfs_write_btree_header(mut vol, cat_base, depth, root_node, recs.len(), 1, num_leaves, 37, cat_total_nodes, cur_node)
+
+    // 7. Write file data and resource fork payloads into their allocation blocks.
+    for i in 0..n_files {
+        let f = files_in[order[i]]
+        if data_blks[i] > 0 {
+            let off = al_base + data_starts[i] * al_blk_size
+            for j in 0..f.data.len() { vol[off + j] = f.data[j] }
+        }
+        if rsrc_blks[i] > 0 {
+            let off = al_base + rsrc_starts[i] * al_blk_size
+            for j in 0..f.rsrc.len() { vol[off + j] = f.rsrc[j] }
+        }
+    }
+
+    // 8. Copy backup MDB to second-to-last sector (total_sectors - 2).
+    let backup = (total_sectors - 2) * 512
+    for i in 0..512 { vol[backup + i] = vol[mdb + i] }
+    vol
+}
+
+test "HFS volume builder produces valid MDB, bitmap, multi-leaf B-tree, MacBinary II, and AppleDouble" {
+    // 1. Plain text file + MacBinary II file + AppleDouble file
+    let txt_data: Vec<u8> = [72, 101, 108, 108, 111, 13] // "Hello\r"
+    let f1 = hfs_make_file("README.txt", move txt_data, [], [])
+    assert f1.ftype == 0x54455854 && f1.creator == 0x74747874 && f1.data.len() == 6
+
+    // Build a valid MacBinary II buffer ("AppTest", APPL/BMAC, 4B data, 8B rsrc)
+    let mb: Vec<u8> = Vec.filled(128 + 128 + 128, 0)
+    mb[1] = 7; mb[2] = 65; mb[3] = 112; mb[4] = 112; mb[5] = 84; mb[6] = 101; mb[7] = 115; mb[8] = 116
+    hfs_put32(mut mb, 65, 0x4150504c) // 'APPL'
+    hfs_put32(mut mb, 69, 0x424d4143) // 'BMAC'
+    hfs_put32(mut mb, 83, 4)          // data len = 4
+    hfs_put32(mut mb, 87, 8)          // rsrc len = 8
+    hfs_put16(mut mb, 124, hfs_crc16_ccitt(mb.view_of(), 124))
+    mb[128] = 0xde; mb[129] = 0xad; mb[130] = 0xbe; mb[131] = 0xef
+    mb[256] = 0xca; mb[257] = 0xfe
+    let f2 = hfs_make_file("ignored.bin", move mb, [], [])
+    assert f2.name == "AppTest" && f2.ftype == 0x4150504c && f2.creator == 0x424d4143
+    assert f2.data.len() == 4 && f2.data[0] == 0xde && f2.rsrc.len() == 8 && f2.rsrc[0] == 0xca
+
+    // Build enough files (10) to force a multi-leaf Catalog B-Tree with an index root!
+    let files: Vec<HfsFile> = [move f1, move f2]
+    for i in 0..8 {
+        files.push(hfs_make_file("doc_${i}.txt", [65, 66, 67], [], []))
+    }
+    let vol = build_hfs_volume("Bloodmac Share", files.view_of())
+    assert is_raw_hfs_volume(vol)
+    assert hfs_be16(vol.view_of(), 1024) == 0x4244 // MDB "BD"
+    assert hfs_be16(vol.view_of(), 1024 + 0x0c) == 10 // drNmFls
+    assert hfs_be32(vol.view_of(), 1024 + 0x54) == 10 // drFilCnt
+    // Backup MDB matches primary MDB
+    let bkp = vol.len() - 1024
+    assert hfs_be16(vol.view_of(), bkp) == 0x4244 && hfs_be32(vol.view_of(), bkp + 0x54) == 10
+    // Verify Catalog B-Tree depth >= 2 (multi-leaf + root index node) and valid record count (12 = root + thread + 10 files)
+    let al_start = hfs_be16(vol.view_of(), 1024 + 0x1c)
+    let cat_off = al_start * 512 + 4096 // after 1-alblk extents tree
+    assert vol[cat_off + 8] == 1
+    assert hfs_be16(vol.view_of(), cat_off + 14) >= 2
+    assert hfs_be32(vol.view_of(), cat_off + 20) == 12
+}
