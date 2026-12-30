@@ -354,3 +354,83 @@ test "NuBus Slot A DP8390 Ethernet card serves declaration ROM, loopback/host TX
     for i in 0..6 { mine[i] = b.eth.mac[i] }
     assert eth_push_rx(mut b.eth, mine) && b.eth.rx_packets == 2
 }
+
+test "Macintosh IIx and IIsi board IDs, Toby/RBV video, Egret, and FPU configuration" {
+    let x = iix(Vec.filled(262144, 0), Vec.filled(4096, 0))?
+    x.overlay = false
+    // IIx reports PA6=0 (0xBF) on VIA1 Port A and PB3=0 (0xF7) on VIA2 Port B -> BoxFlag=1 (boxMacIIx).
+    assert (read(x, 0x50f01e00, 1)? & 0x40) == 0
+    assert (read(x, 0x50f02000, 1)? & 0x08) == 0
+    assert display_width(x) == 640 && display_height(x) == 480
+    let cx = reset(x)?
+    assert cx.has_fpu
+    // IIsi reports PA4|PA2|PA1 (0x16 under 0x56 mask) on VIA1 Port A, uses RBV+VDAC+Egret, and has no FPU.
+    let si = iisi(Vec.filled(524288, 0))?
+    si.overlay = false
+    assert (read(si, 0x50f01e00, 1)? & 0x56) == 0x16
+    assert display_width(si) == 640 && display_height(si) == 480
+    write(mut si, 0x50f24000, 1, 0xfe)?
+    write(mut si, 0x50f24004, 1, 0x12)?
+    assert si.rbv.clut[0xfe * 3] == 0x12
+    let csi = reset(si)?
+    assert !csi.has_fpu
+    // RBV rIFR clears bits regardless of bit 7 (as used by IIsi ROM MOVE.B #$90, $03(A0)).
+    si.rbv.ifr = 0x10
+    write(mut si, 0x50f26003, 1, 0x90)?
+    assert si.rbv.ifr == 0
+}
+
+test "Original Macintosh II board ID, 800K IWM drive, and 68851 PMOVE TC to An" {
+    let rom: Vec<u8> = Vec.filled(262144, 0)
+    // Reset SP = 0x00010000, PC = 0x40800020; at 0x20: F008 4200 (PMOVE TC, A0)
+    rom[1] = 0x01
+    rom[4] = 0x40; rom[5] = 0x80; rom[7] = 0x20
+    rom[0x20] = 0xf0; rom[0x21] = 0x08; rom[0x22] = 0x42; rom[0x23] = 0x00
+    let b = mac2(move rom, Vec.filled(4096, 0))?
+    let c = reset(b)?
+    b.overlay = false
+    assert (read(b, 0x50f01e00, 1)? & 0x40) == 0 // PA6=0
+    assert (read(b, 0x50f02000, 1)? & 0x08) != 0 // PB3=1 -> BoxFlag=0 (boxMacII)
+    assert !b.drive.superdrive
+    assert display_width(b) == 640 && display_height(b) == 480
+    b.tc = 0x00f05750
+    assert c.has_fpu
+    step(mut c, mut b)?
+    assert c.a[0] == 0x00f05750
+}
+
+test "Macintosh LC II and Color Classic V8/Ariel 512x384 video and CUDA sync handshake" {
+    let lc = lc2(Vec.filled(524288, 0))?
+    lc.overlay = false
+    assert (read(lc, 0x50f01e00, 1)? & 0x56) == 0x54
+    assert display_width(lc) == 512 && display_height(lc) == 384
+    assert set_ram(mut lc, 10485760) && lc.ram.len() == 10485760
+    // 512 KiB VRAM visible at both 32-bit ($50F40000) and 24-bit ($00F40000) apertures.
+    write(mut lc, 0x50fbfffc, 4, 0x3531324b)?
+    assert read(lc, 0x00fbfffc, 4)? == 0x3531324b
+    // Ariel RAMDAC CLUT (0x7F = 1bpp pixel 0, 0xFF = 1bpp pixel 1) and 16bpp RGB555 rendering.
+    write(mut lc, 0x50f24000, 1, 0x7f)?
+    write(mut lc, 0x50f24001, 1, 0xf0)?
+    write(mut lc, 0x50f24001, 1, 0xe0)?
+    write(mut lc, 0x50f24001, 1, 0xd0)?
+    write(mut lc, 0x50f26010, 1, 0x00)? // 1bpp
+    let rgba: Vec<u8> = Vec.filled(512 * 384 * 4, 0)
+    render_rgba(lc, mut rgba)
+    assert rgba[0] == 0xf0 && rgba[1] == 0xe0 && rgba[2] == 0xd0
+    write(mut lc, 0x50f26010, 1, 0x04)? // 16bpp RGB555
+    write(mut lc, 0x50f40000, 2, 0x7c00)? // pure red (r=31, g=0, b=0)
+    render_rgba(lc, mut rgba)
+    assert rgba[0] == 0xff && rgba[1] == 0x00 && rgba[2] == 0x00
+
+    let cc = color_classic(Vec.filled(1048576, 0))?
+    cc.overlay = false
+    assert (read(cc, 0x50f01e00, 1)? & 0x56) == 0x02
+    assert cc.egret.is_cuda && display_width(cc) == 512 && display_height(cc) == 384
+    // CUDA sync handshake: start idle (TIP=1, BYTEACK=1), then BYTEACK 1->0 asserts TREQ=0; 0->1 releases TREQ=1.
+    write(mut cc, 0x50f00000, 1, 0x30)? // VIA1 Port B output = TIP=1, BYTEACK=1
+    write(mut cc, 0x50f00400, 1, 0x30)? // VIA1 DDRB: PB5/PB4 outputs
+    write(mut cc, 0x50f00000, 1, 0x20)? // TIP=1, BYTEACK=0
+    assert (read(cc, 0x50f00000, 1)? & 0x08) == 0 // TREQ low
+    write(mut cc, 0x50f00000, 1, 0x30)? // TIP=1, BYTEACK=1
+    assert (read(cc, 0x50f00000, 1)? & 0x08) != 0 // TREQ high
+}

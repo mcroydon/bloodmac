@@ -19,19 +19,36 @@ System 6.0.5 disk to Finder, with ADB mouse and keyboard input.
 The SE FDHD and Macintosh Classic (`--model classic`, 512 KiB ROM) boot both
 the 800K disk and a 1.44MB System 6.0.8 Startup disk through SWIM and pass
 the TeachText mouse and keyboard checks.
-The `pkg/mac30` 68030 core boots unmodified ROMs for four desktop and compact
-68030 machines:
+The `pkg/mac30` 68020/68030 core boots unmodified ROMs for nine desktop and compact
+Macs:
 - **Macintosh SE/30** (`se30-play` / `se30-probe`): 512×342 slot-E monochrome,
   800K System 6.0.5 and 1.44MB System 6.0.8 Finder, and native ADB UI check.
+- **Macintosh II** (`mac2-play` / `mac2-probe`): original 1987 68020 + 68851
+  PMMU + 68881 FPU with 800K IWM floppy and Toby 640×480 NuBus color video,
+  System 6.0.5, 8 MiB System 7.0.1 (1/8bpp), and native UI check (`tools/mac2-test.sh`).
 - **Macintosh IIcx** (`iicx-play` / `iicx-probe`): NuBus slot 9 Toby 640×480
   color video (1/2/4/8bpp CLUT), 800K and 1.44MB Finder, and native UI check.
+- **Macintosh IIx** (`iix-play` / `iix-probe`): 6-slot desktop 68030 + 68882
+  with Toby 640×480 color video, System 6.0.5/6.0.8, System 7.0.1 (1/8bpp), and
+  native UI check (`tools/iix-test.sh`).
 - **Macintosh IIci** (`iici-play` / `iici-probe`): built-in RBV + VDAC 640×480
   color video, ASC FIFO audio, 68882 FPU, long-format MMU, 800K and 1.44MB
   Finder, and native UI check.
+- **Macintosh IIsi** (`iisi-play` / `iisi-probe`): RBV + VDAC 640×480 color
+  video with Egret 3-wire ADB/RTC/PRAM (68030 without FPU), System 6.0.8, 8 MiB
+  System 7.0.1 (1/8bpp), and native Egret UI check (`tools/iisi-test.sh`).
 - **Macintosh Classic II** (`classic2-play` / `classic2-probe`): 68030 without
   FPU on the 24-bit Eagle/VISA bus, 512×342 monochrome video, Egret 3-wire
   ADB/RTC/PRAM controller, no-disk prompt, 1.44MB startup-disk model check,
   and native Egret mouse/keyboard check.
+- **Macintosh LC II** (`lc2-play` / `lc2-probe`): 68030 without FPU on the V8
+  bus with 512 KiB VRAM + Ariel RAMDAC (512×384 1/2/4/8/16bpp Thousands of
+  Colors), Egret ADB/PRAM, up to 10 MiB RAM, System 6.0.8, System 7.0.1
+  (1/8/16bpp), and native UI check (`tools/lc2-test.sh`).
+- **Macintosh Color Classic** (`cc-play` / `cc-probe`): 1 MiB ROM, 68030
+  without FPU on the Spice/V8 bus with 512 KiB VRAM + Ariel RAMDAC (512×384
+  1/2/4/8/16bpp), CUDA 3-wire ADB/RTC/PRAM controller, up to 10 MiB RAM,
+  **Mac OS 7.5.3** (8/16bpp Finder), and native CUDA UI check (`tools/cc-test.sh`).
 
 Both Macintosh Plus and Macintosh SE/30 also boot directly to Finder from an
 emulated NCR 5380 SCSI-1 hard disk (`--scsi`, no floppy inserted; verified by
@@ -63,14 +80,19 @@ sh scripts/build.sh
 ./target/bloodmac --model 128k play /path/to/128k.rom "/path/to/System 1.1 400K.img"
 ./target/bloodmac --model classic play "/path/to/Macintosh Classic.rom" "/path/to/System 6.0.8 HD 1440K.img"
 ./target/bloodmac se30-play /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System 6.0.8 HD 1440K.img"
+./target/bloodmac mac2-play "/path/to/Macintosh II.rom" /path/to/Toby-Video.rom "/path/to/System Tools.img"
 ./target/bloodmac iicx-play /path/to/SE30.rom /path/to/Toby-Video.rom "/path/to/System 6.0.8 HD 1440K.img"
+./target/bloodmac iix-play /path/to/SE30.rom /path/to/Toby-Video.rom "/path/to/System 6.0.8 HD 1440K.img"
 ./target/bloodmac iici-play "/path/to/Macintosh IIci.rom" "/path/to/System 6.0.8 HD 1440K.img"
+./target/bloodmac iisi-play "/path/to/Macintosh IIsi.rom" "/path/to/System 6.0.8 HD 1440K.img"
 ./target/bloodmac classic2-play "/path/to/Macintosh Classic II.rom"
+./target/bloodmac lc2-play "/path/to/Macintosh LC II.rom" "/path/to/System 6.0.8 HD 1440K.img"
+./target/bloodmac --ram 10m --scsi "/path/to/System 7.5.3 SCSI.img" cc-play "/path/to/Macintosh Color Classic.rom"
 ```
 
-Optional device flags before any subcommand: `--ram 1m|2m|4m|6m|8m|16m`
-(configurable RAM: 1/2/4m on Plus/SE/Classic, 2/4/6m on Classic II, 4/8/16m on
-SE/30/IIcx/IIci), `--pram PATH` (persistent 256-byte PRAM), `--floppy-overlay PATH`
+Optional device flags before any subcommand: `--ram 1m|2m|4m|6m|8m|10m|16m`
+(configurable RAM: 1/2/4m on Plus/SE/Classic, 2/4/6m on Classic II, 2/4/6/8/10m
+on LC II/Color Classic, 4/8/16m on SE/30/Mac II/IIcx/IIx/IIci/IIsi), `--pram PATH` (persistent 256-byte PRAM), `--floppy-overlay PATH`
 (non-destructive writable GCR/MFM sector diff overlay), `--swap-floppy PATH`
 (repeatable runtime floppy swap via F12, Cmd+Opt+E, or guest eject),
 `--scsi PATH` (SCSI ID 0 hard disk image up to 256 MiB), `--scsi-overlay PATH`
@@ -84,9 +106,9 @@ optional `127.0.0.1` UDP packet bridge). Press `F11` or `Cmd+Shift+V` to paste
 host clipboard ASCII text into the guest. Raw and Disk Copy 4.2 (`.image`)
 floppy images are accepted transparently.
 
-Use Blood 0.0.25 on Apple Silicon with macOS 15+ and Clang 16+.
+Use Blood 0.0.26 on Apple Silicon with macOS 15+ and Clang 16+.
 `blood pkg fetch` installs the locked dependencies before the frozen build.
-If a newer launcher rejects the workspace pin, set `BLOOD_TOOLCHAIN=0.0.25`
+If a newer launcher rejects the workspace pin, set `BLOOD_TOOLCHAIN=0.0.26`
 to use the pinned toolchain explicitly.
 Startup runs accelerated for 4,400 guest frames, then targets the Mac
 refresh rate with live CoreAudio output (`app/audio.m`) honoring guest VIA and
@@ -134,9 +156,14 @@ sh tools/se-test.sh /path/to/Macintosh-SE.rom "/path/to/System Tools.img"
 sh tools/fdhd-test.sh /path/to/Macintosh-SE-FDHD.rom "/path/to/System Tools.img" "/path/to/System 6.0.8 HD 1440K.img"
 sh tools/classic-test.sh "/path/to/Macintosh Classic.rom" "/path/to/System Tools.img" "/path/to/System 6.0.8 HD 1440K.img"
 sh tools/se30-test.sh /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System 6.0.8 HD 1440K.img" "/path/to/System Tools.img"
+sh tools/mac2-test.sh "/path/to/Macintosh II.rom" /path/to/Toby-Video.rom "/path/to/System Tools.img" "/path/to/MacOS 7.0.1 Compilation HD1.img"
 sh tools/iicx-test.sh /path/to/SE30.rom /path/to/Toby-Video.rom "/path/to/System 6.0.8 HD 1440K.img" "/path/to/System Tools.img"
+sh tools/iix-test.sh /path/to/SE30.rom /path/to/Toby-Video.rom "/path/to/System 6.0.8 HD 1440K.img" "/path/to/System Tools.img" "/path/to/MacOS 7.0.1 Compilation HD1.img"
 sh tools/iici-test.sh "/path/to/Macintosh IIci.rom" "/path/to/System 6.0.8 HD 1440K.img" "/path/to/System Tools.img"
+sh tools/iisi-test.sh "/path/to/Macintosh IIsi.rom" "/path/to/System 6.0.8 HD 1440K.img" "/path/to/MacOS 7.0.1 Compilation HD1.img"
 sh tools/classic2-test.sh "/path/to/Macintosh Classic II.rom" "/path/to/System 6.0.8 HD 1440K.img"
+sh tools/lc2-test.sh "/path/to/Macintosh LC II.rom" "/path/to/System 6.0.8 HD 1440K.img" "/path/to/MacOS 7.0.1 Compilation HD1.img"
+sh tools/cc-test.sh "/path/to/Macintosh Color Classic.rom" "/path/to/System 7.5.3 SCSI.img"
 sh tools/scsi-test.sh /path/to/plus-v3.rom /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System Tools.img"
 sh tools/sys7-test.sh "/path/to/MacOS 7.0.1 Compilation HD1.img"
 BLOODMAC_MODEL=se sh tools/ui-test.sh /path/to/Macintosh-SE.rom "/path/to/System Tools.img"
@@ -273,6 +300,10 @@ Keep ROMs and disks outside the source tree. Reference images for local checks:
 | Macintosh Classic ROM (512 KiB) | `c1c47260bacac2473e21849925fbfdf48e5ab584aaef7c6d54569d0cb6b41cce` |
 | Toby Frame Buffer Card ROM (4 KiB) | `02261d5b8739352ead945de0fdccd3a364890fb67d75eb5449e4bd19e18c06fc` |
 | Macintosh IIci ROM (512 KiB) | `0419966cfd7445680c0dd6ca78e8b1f4bc212e75caf56f4a5f523afa576ad3f2` |
+| Macintosh IIsi ROM (512 KiB, `36B7FB6C`) | `b8b04d1478a609de89dd62e51165cc7ca5757f6f881e9770621d09af82890feb` |
+| Macintosh II 800K v2 ROM (256 KiB, `9779D2C4`) | `97f2a22bdb8972bfcc1f16aff1ebbe157887c26787a1c81747a9842fa7b97a06` |
 | Macintosh Classic II ROM (512 KiB) | `5e27acb45173a87e9dfd2c2a411f7cf521ff3cc8bfab083963cf4757d6ca289c` |
+| Macintosh LC II ROM (512 KiB, `35C28F5F`) | `18c3de07ca15cf66dfbaa5984aca34b48a2d7b4d0d8c7656f79533899ccec0a0` |
+| Macintosh Color Classic ROM (1 MiB, `ECD99DC0`) | `645a193a7817988f54ef0ec90b6ad882b698457600a41ec8d280bee94288c534` |
 | [System 1.1 System Disk (raw 400K)](https://archive.org/details/mac-os-system-1.1-finder-1.1g-macintosh-system-disk-apr-1984-3.5-400k) | `b0a35cfb484dd91c70e5a5a16e382f1d1ec41b87b5f8ebeaddd8da643c8ce5ef` |
 | [System 7.0.1 Compilation HD1 (SCSI hard disk)](https://archive.org/details/mac_MacOS_7.0.1_compilation) | `90ba6ea48dfb3d4f26f4f4ff939c667a1e2f33b37485840b4a04edf89e062139` |

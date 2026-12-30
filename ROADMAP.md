@@ -95,12 +95,31 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   clipboard paste into guest via `F11` / `Cmd+Shift+V`) and expanded 68030
   ISA/MMU/FPU conformance tests (fixing `TRAPF`).
 
+## 0.1.5 — Blood 0.0.26, Mac II / IIx / IIsi, V8/Ariel LC II & Color Classic (Mac OS 7.5.3)
+
+- [x] Upgrade workspace toolchain and CI to **Blood `0.0.26`**.
+- [x] Add **Macintosh IIx** (`iix-play` / `iix-probe` / `iix-ui-test`): VIA1
+  `PA6=0` + VIA2 `PB3=0` (`boxMacIIx`), Toby 640×480 color video, System 6.0.5/6.0.8
+  and 8 MiB System 7.0.1 (1/8bpp) Finder regressions (`tools/iix-test.sh`).
+- [x] Add & verify **Macintosh IIsi** (`iisi-play` / `iisi-probe` / `iisi-ui-test`):
+  unmodified 512 KiB ROM (`36B7FB6C`), RBV + VDAC 640×480 color video, Egret
+  3-wire ADB/RTC/PRAM, RBV `rIFR` clear fix & ASC FIFO half-empty/empty edge
+  interrupts, System 6.0.8 and 8 MiB System 7.0.1 (1/8bpp) Finder (`tools/iisi-test.sh`).
+- [x] Add & verify original **Macintosh II** (`mac2-play` / `mac2-probe` /
+  `mac2-ui-test`): unmodified 256 KiB 800K v2 ROM (`9779D2C4`), 68851 PMMU
+  `PMOVE TC, An` register support, 800K IWM floppy, Toby 640×480 NuBus color
+  video, System 6.0.5 and 8 MiB System 7.0.1 (1/8bpp) Finder (`tools/mac2-test.sh`).
+- [x] Add V8/Ariel 512×384 color video (512 KiB VRAM, 1/2/4/8bpp CLUT + 16bpp
+  RGB555 Thousands of Colors) and **Macintosh LC II** (`lc2-play` / `lc2-probe` /
+  `lc2-ui-test`): unmodified 512 KiB ROM (`35C28F5F`), up to 10 MiB RAM, System
+  6.0.8 and System 7.0.1 (1/8/16bpp) Finder (`tools/lc2-test.sh`).
+- [x] Add **CUDA** 3-wire controller and **Macintosh Color Classic** (`cc-play` /
+  `cc-probe` / `cc-ui-test`): unmodified 1 MiB ROM (`ECD99DC0`), Spice/V8 +
+  Ariel 512×384 color video, up to 10 MiB RAM, and full **Mac OS 7.5.3** 8bpp
+  (256-color) & 16bpp (Thousands of Colors) Finder (`tools/cc-test.sh`).
+
 ## Future milestones
 
-- [ ] Upgrade workspace toolchain to Blood `0.0.26`.
-- [ ] High-reuse 68020/68030 models: **Macintosh IIx**, **Macintosh IIsi**
-  (RBV + Egret), **Macintosh LC / LC II** & **Color Classic** (V8/Ariel video),
-  and original **Macintosh II**.
 - [ ] Additional 68k architectures: **68040 Quadra family** (Quadra 700 / 800 /
   650 with DAFB 16/24-bit video, NCR 53C96 SCSI, SONIC Ethernet for System
   7.5.5–8.1), **Macintosh IIfx** (OSS + dual IOPs), and **PowerBook 100 / 140 /

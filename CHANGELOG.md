@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.5
+
+- Upgrade workspace toolchain, `package.lock`, and CI to **Blood `0.0.26`**.
+- Add **Macintosh IIx** (`iix-play` / `iix-probe` / `iix-ui-test`): VIA1
+  `PA6=0` + VIA2 `PB3=0` (`boxMacIIx`), Toby 640×480 color video, System 6.0.5 /
+  6.0.8 and 8 MiB System 7.0.1 (1/8bpp) Finder regressions (`tools/iix-test.sh`).
+- Add **Macintosh IIsi** (`iisi-play` / `iisi-probe` / `iisi-ui-test`):
+  unmodified 512 KiB ROM (`36B7FB6C`), RBV + VDAC 640×480 color video, Egret
+  3-wire ADB/RTC/PRAM, RBV `rIFR` bit-7-agnostic clear fix, ASC FIFO half-empty
+  and empty edge-triggered interrupts, System 6.0.8 and 8 MiB System 7.0.1
+  (1/8bpp) Finder regressions (`tools/iisi-test.sh`).
+- Add original **Macintosh II** (`mac2-play` / `mac2-probe` / `mac2-ui-test`):
+  unmodified 256 KiB 800K v2 ROM (`9779D2C4`), 68851 PMMU `PMOVE TC, An` /
+  `PMOVE PSR, Dn` register support, 800K IWM floppy, Toby 640×480 NuBus color
+  video, System 6.0.5 and 8 MiB System 7.0.1 (1/8bpp) Finder regressions
+  (`tools/mac2-test.sh`).
+- Add V8/Ariel 512×384 color video (512 KiB VRAM at `$50F40000`/`$00F40000`,
+  Ariel RAMDAC CLUT with MSB-aligned 1/2/4bpp indexing + **16bpp RGB555
+  Thousands of Colors**) and **Macintosh LC II** (`lc2-play` / `lc2-probe` /
+  `lc2-ui-test`, unmodified 512 KiB ROM `35C28F5F`, up to 10 MiB RAM, System
+  6.0.8 & System 7.0.1 1/8/16bpp Finder, `tools/lc2-test.sh`).
+- Add **CUDA** 3-wire ADB/RTC/PRAM controller (`pkg/mac30/egret.blood`) and
+  **Macintosh Color Classic** (`cc-play` / `cc-probe` / `cc-ui-test`,
+  unmodified 1 MiB ROM `ECD99DC0`, Spice/V8 + Ariel 512×384 color video, up to
+  10 MiB RAM, **Mac OS 7.5.3** 8bpp & 16bpp Finder, `tools/cc-test.sh`).
+
 ## 0.1.4
 
 - Upgrade NCR 5380 SCSI bus (`pkg/macplus/scsi.blood`) to a multi-ID SCSI-1/2

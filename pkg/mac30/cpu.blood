@@ -28,7 +28,8 @@ pub struct Cpu {
 }
 
 pub fn reset(b: Bus) -> Cpu fails { Fault } {
-    let c = Cpu { pc: read(b, 4, 4)?, has_fpu: b.model != .ClassicII }
+    let c = Cpu { pc: read(b, 4, 4)?,
+        has_fpu: b.model != .ClassicII && b.model != .IIsi && b.model != .LCII && b.model != .ColorClassic }
     c.a[7] = read(b, 0, 4)?
     c
 }
@@ -45,8 +46,13 @@ priv fn fetch(mut c: Cpu, mut b: Bus, size: u64) -> u64 fails { Fault } {
     }
     let phys = if (b.tc & 0x80000000) == 0 { c.pc }
         else { translate(mut b, c.pc, Translation { supervisor: (c.sr & 0x2000) != 0 })? }
-    if b.model == .ClassicII && b.overlay && phys >= 0x00a00000 && phys < 0x00b00000 {
-        b.overlay = false
+    if b.overlay {
+        if (b.model == .ClassicII || b.model == .LCII || b.model == .ColorClassic) &&
+            ((phys >= 0x00a00000 && phys < 0x00b00000) || (phys >= 0x40a00000 && phys < 0x40b00000)) {
+            b.overlay = false
+        } else if (b.model == .IIci || b.model == .IIsi) && phys >= 0x40000000 && phys < 0x50000000 {
+            b.overlay = false
+        }
     }
     let value = read(b, phys, size)?
     b.cycles += 3
@@ -303,6 +309,11 @@ priv fn pmove(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
         return
     }
     if (ext & 0xfdff) == 0x6000 {
+        if ea < 8 && b.model == .MacII {
+            if (ext & 0x200) != 0 { c.d[ea] = (c.d[ea] & 0xffff0000) | (c.mmusr & 0xffff) }
+            else { c.mmusr = c.d[ea] & 0xffff }
+            return
+        }
         let regaddr = operand_address(mut c, mut b, ea, 2, op)?
         if (ext & 0x200) != 0 { store(c, mut b, regaddr, 2, c.mmusr)? }
         else { c.mmusr = load(c, mut b, regaddr, 2)? }
@@ -312,6 +323,24 @@ priv fn pmove(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
     let reg = (ext >> 10) & 7
     if reg != 0 && reg != 2 && reg != 3 { fail .Unsupported(op) }
     let wide = reg != 0
+    if !wide && ea < 16 && b.model == .MacII {
+        if (ext & 0x200) != 0 {
+            if ea < 8 { c.d[ea] = b.tc } else { c.a[ea - 8] = b.tc }
+        } else {
+            let value = if ea < 8 { c.d[ea] } else { c.a[ea - 8] }
+            if value != b.tc {
+                let next_word = try instruction_word(c, b, c.pc, 2)
+                if next_word is .Ok(w) {
+                    c.has_prefetch = true
+                    c.prefetch_pc = c.pc
+                    c.prefetch_word = w
+                }
+            }
+            b.tc = value
+            if (ext & 0x100) == 0 { flush_tlb(mut b) }
+        }
+        return
+    }
     let regaddr = operand_address(mut c, mut b, ea, if wide { 8 } else { 4 }, op)?
     if (ext & 0x200) != 0 {
         let value = match reg { 0 => b.tc, 2 => b.srp, _ => b.crp }
@@ -322,7 +351,7 @@ priv fn pmove(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
         let value = if wide { (hi << 32) | load(c, mut b, offset(regaddr, 4), 4)? } else { hi }
         if reg == 0 && value != b.tc {
             let next_word = try instruction_word(c, b, c.pc, 2)
-            if next_word is .Ok(w) {
+            if next_word is .Ok(w) && w != 0xffff {
                 c.has_prefetch = true
                 c.prefetch_pc = c.pc
                 c.prefetch_word = w
@@ -457,7 +486,7 @@ pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
 
 priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
     if ((c.sr >> 8) & 7) < 2 {
-        let pending = if b.model == .IIci || b.model == .ClassicII {
+        let pending = if b.model == .IIci || b.model == .IIsi || b.model == .ClassicII || b.model == .LCII || b.model == .ColorClassic {
             rbv_irq_active(b.rbv) || (b.via1_timers.flags & b.via1_ier) != 0
         } else {
             (b.via2_timers.flags & b.via2_ier) != 0 || (b.via1_timers.flags & b.via1_ier) != 0

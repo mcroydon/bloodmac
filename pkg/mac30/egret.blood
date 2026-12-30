@@ -4,6 +4,7 @@ namespace mac30
 // Wired to VIA1 Port B: PB3=TREQ (input, active low), PB4=BYTEACK (output), PB5=TIP (output, active high)
 // plus VIA1 Shift Register (SR) and CB1 shift-complete interrupt.
 pub struct Egret {
+    is_cuda: bool = false,
     pram: [u8; 256] = [0; 256],
     ram6805: [u8; 256] = [0; 256],
     seconds: u64 = 0x83da4f80,
@@ -31,9 +32,11 @@ pub struct Egret {
 }
 
 pub fn new_egret() -> Egret {
-    let e = Egret {}
-    // Default Classic II PRAM validation signature ("NuLk" at 0x0C..0x0F? Leave 0 so ROM initializes PRAM cleanly).
-    e
+    Egret {}
+}
+
+pub fn new_cuda() -> Egret {
+    Egret { is_cuda: true, last_tip: true, last_byteack: true }
 }
 
 pub fn egret_load_pram(mut e: Egret, data: [u8]) {
@@ -229,12 +232,13 @@ priv fn egret_execute(mut e: Egret, mut adb: macplus.Adb, mut keys: Vec<u8>, mut
         0x14 => {
             if e.rx_len >= 3 { e.auto_rate = e.rx[2].to_u64() }
         },
-        0x17 | 0x1d => {
+        0x17 | 0x1c | 0x1d => {
             egret_push_tx(mut e, 0)
             egret_push_tx(mut e, (1 << e.kbd_addr) | (1 << e.mouse_addr))
         },
         0x1a => { egret_push_tx(mut e, e.auto_rate) },
         0x1b | 0x21 => { egret_push_tx(mut e, 0) },
+        0x22 => { egret_push_tx(mut e, 0) },
         _ => {},
     }
     e.treq = false
@@ -295,7 +299,104 @@ pub fn egret_sync(mut e: Egret, mut via_sr: u64, mut via_ifr: u64, mut adb: macp
     }
 }
 
+priv fn cuda_port_b_write(mut e: Egret, pins: u64, acr: u64, sr: u64, mut adb: macplus.Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    let tip = (pins & 0x20) != 0
+    let byteack = (pins & 0x10) != 0
+    let shift_out = (acr & 0x10) != 0
+    let tip_changed = tip != e.last_tip
+    let ack_changed = byteack != e.last_byteack
+    e.last_tip = tip
+    e.last_byteack = byteack
+
+    if tip {
+        // TIP = 1 (idle or end-of-packet or sync handshake).
+        if tip_changed {
+            if e.phase == 1 {
+                e.phase = 0
+                egret_execute(mut e, mut adb, mut keys, mut key_index, now)
+                e.due = now + 200
+                e.sr_pending = false
+                e.pending_treq_high = false
+                return
+            } else if e.phase == 2 {
+                e.phase = 0
+                e.tx_len = 0
+                e.tx_pos = 0
+                e.treq = true
+                e.due = now + 200
+                e.sr_pending = false
+                e.pending_treq_high = false
+                return
+            }
+        }
+        if ack_changed {
+            e.phase = 0
+            e.rx_len = 0
+            e.tx_len = 0
+            e.tx_pos = 0
+            if !byteack {
+                // Sync start: TIP=1, BYTEACK 1->0 -> assert TREQ=0 + CB1 IRQ.
+                e.treq = false
+                e.due = now + 200
+                e.sr_pending = false
+                e.pending_treq_high = false
+            } else {
+                // Sync end: TIP=1, BYTEACK 0->1 -> deassert TREQ=1 + CB1 IRQ.
+                e.treq = true
+                e.due = now + 200
+                e.sr_pending = false
+                e.pending_treq_high = false
+            }
+        }
+        return
+    }
+
+    // TIP = 0 (active transaction on CUDA).
+    if shift_out {
+        if tip_changed {
+            // Host starts sending command packet; byte 0 is already in VIA1 SR.
+            e.phase = 1
+            e.rx_len = 1
+            e.rx[0] = (sr & 255).to_u8()
+            e.due = now + 200
+            e.sr_pending = false
+            e.pending_treq_high = false
+        } else if ack_changed {
+            if e.phase != 1 {
+                e.phase = 1
+                e.rx_len = 0
+            }
+            if e.rx_len < 32 {
+                e.rx[e.rx_len] = (sr & 255).to_u8()
+                e.rx_len += 1
+            }
+            e.due = now + 200
+            e.sr_pending = false
+            e.pending_treq_high = false
+        }
+    } else if tip_changed || ack_changed {
+        // Shift in: CUDA -> Host.
+        e.phase = 2
+        if e.tx_pos < e.tx_len {
+            e.pending_sr = e.tx[e.tx_pos].to_u64()
+            e.tx_pos += 1
+            e.sr_pending = true
+            e.due = now + 200
+            e.pending_treq_high = e.tx_pos >= e.tx_len
+        } else {
+            e.pending_sr = 0
+            e.sr_pending = true
+            e.due = now + 200
+            e.pending_treq_high = true
+        }
+    }
+}
+
 pub fn egret_port_b_write(mut e: Egret, pins: u64, acr: u64, sr: u64, mut adb: macplus.Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    if e.is_cuda {
+        cuda_port_b_write(mut e, pins, acr, sr, mut adb, mut keys, mut key_index, now)
+        return
+    }
     let tip = (pins & 0x20) != 0
     let byteack = (pins & 0x10) != 0
     let shift_out = (acr & 0x10) != 0

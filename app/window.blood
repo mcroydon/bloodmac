@@ -280,10 +280,11 @@ impl WindowGuest for Se30Guest {
                 g.bus.adb.button = down
                 g.bus.adb.mouse_pending = true
             }
-            let step_x = if g.bus.model == .ClassicII {
+            let is_egret = g.bus.model == .ClassicII || g.bus.model == .IIsi || g.bus.model == .LCII || g.bus.model == .ColorClassic
+            let step_x = if is_egret {
                 if motion.x > 30 { 15 } else if motion.x > 1 { motion.x / 2 } else { motion.x }
             } else { motion.x }
-            let step_y = if g.bus.model == .ClassicII {
+            let step_y = if is_egret {
                 if motion.y > 30 { 15 } else if motion.y > 1 { motion.y / 2 } else { motion.y }
             } else { motion.y }
             g.bus.adb.dx += if motion.right { step_x.to_i64() } else { 0 - step_x.to_i64() }
@@ -294,8 +295,8 @@ impl WindowGuest for Se30Guest {
         while g.bus.cycles < end { mac30.step(mut g.cpu, mut g.bus)? }
     }
     fn pixels(mut g: Se30Guest, mut rgba: Vec<u8>) {
-        if g.bus.model == .IIcx || g.bus.model == .IIci { mac30.render_rgba(g.bus, mut rgba) }
-        else { expand_screen(mac30.frame_bits(g.bus), mut rgba) }
+        if g.bus.model == .Se30 || g.bus.model == .ClassicII { expand_screen(mac30.frame_bits(g.bus), mut rgba) }
+        else { mac30.render_rgba(g.bus, mut rgba) }
     }
     fn capture(g: Se30Guest) -> Vec<u8> { mac30.screen(g.bus) }
     fn keymap(g: Se30Guest, index: u64) -> u8 {
@@ -455,18 +456,23 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
 
 pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let b = match model {
+        .MacII => mac30.mac2(move image, move video)?,
         .IIcx => mac30.iicx(move image, move video)?,
+        .IIx => mac30.iix(move image, move video)?,
         .IIci => mac30.iici(move image)?,
+        .IIsi => mac30.iisi(move image)?,
         .ClassicII => mac30.classic2(move image)?,
+        .LCII => mac30.lc2(move image)?,
+        .ColorClassic => mac30.color_classic(move image)?,
         .Se30 => mac30.machine(move image, move video)?,
     }
     if !mac30.set_ram(mut b, opts.ram_bytes) {
-        std.sys.Stdio.eprintln("RAM size is not valid for selected 68030 model (use 2m, 4m or 6m on Classic II; 4m, 8m or 16m on SE/30, IIcx, IIci)")
+        std.sys.Stdio.eprintln("RAM size is not valid for selected 68030 model (use 2m/4m/6m on Classic II; 2m/4m/6m/8m/10m on LC II/Color Classic; 4m/8m/16m on SE/30, Mac II, IIcx, IIx, IIci, IIsi)")
         return 2
     }
     let pram_in = read_optional(opts.pram_path, 4096)
     if !pram_in.is_empty() {
-        if model == .ClassicII { mac30.egret_load_pram(mut b.egret, pram_in) }
+        if model == .ClassicII || model == .IIsi || model == .LCII || model == .ColorClassic { mac30.egret_load_pram(mut b.egret, pram_in) }
         else { macplus.load_pram(mut b.rtc, pram_in) }
     }
     let scsi_base: Vec<u8> = []
@@ -484,7 +490,7 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
     }
     mount_extra_scsi(mut b.scsi, opts.scsi_mounts.view_of())
     b.scc.loopback = opts.serial_loopback
-    if (opts.ethernet || opts.eth_local_port != 0) && (model == .IIci || model == .IIcx) {
+    if (opts.ethernet || opts.eth_local_port != 0) && (model == .MacII || model == .IIci || model == .IIsi || model == .IIcx || model == .IIx) {
         mac30.enable_ethernet(mut b.eth)
     }
     if !disk.is_empty() {
@@ -500,19 +506,24 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
     let gw = mac30.display_width(b)
     let gh = mac30.display_height(b)
     let base_title = match model {
+        .MacII => "Bloodmac — Macintosh II",
         .IIcx => "Bloodmac — Macintosh IIcx",
+        .IIx => "Bloodmac — Macintosh IIx",
         .IIci => "Bloodmac — Macintosh IIci",
+        .IIsi => "Bloodmac — Macintosh IIsi",
         .ClassicII => "Bloodmac — Macintosh Classic II",
+        .LCII => "Bloodmac — Macintosh LC II",
+        .ColorClassic => "Bloodmac — Macintosh Color Classic",
         .Se30 => "Bloodmac — Macintosh SE/30",
     }
     let has_cd = for m in opts.scsi_mounts.view_of() { if m.cdrom { break true } } else { false }
     let (serial_live, eth_live) = if check.is_empty() { open_host_io(opts, b.eth.enabled) } else { (false, false) }
     let title = format_window_title(base_title, b.ram.len(), b.scsi.has_targets, has_cd, b.eth.enabled, serial_live)
     let guest = Se30Guest { bus: move b, cpu: move c }
-    let swaps = load_swap_disks(opts.swap_disks, true, 819200)
+    let swaps = load_swap_disks(opts.swap_disks, model != .MacII, 819200)
     let rc = play_window(mut guest, title, check, hd, false, true, gw, gh, swaps, serial_live, eth_live)?
     if !opts.pram_path.is_empty() {
-        let data = if model == .ClassicII { mac30.egret_save_pram(guest.bus.egret) } else { macplus.save_pram(guest.bus.rtc) }
+        let data = if model == .ClassicII || model == .IIsi || model == .LCII || model == .ColorClassic { mac30.egret_save_pram(guest.bus.egret) } else { macplus.save_pram(guest.bus.rtc) }
         std.sys.Fs.write(opts.pram_path, data)?
     }
     if !opts.overlay_path.is_empty() && !disk.is_empty() && guest.bus.drive.dirty {

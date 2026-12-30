@@ -75,6 +75,8 @@ pub fn sound_sync(mut s: Sound, now: u64) {
             }
         }
     } else if s.mode == 1 {
+        let prev_a = s.fifo_a_count
+        let prev_b = s.fifo_b_count
         if s.capture_audio {
             let stereo = (s.control & 2) != 0
             let emit = if samples > 2048 { 2048 } else { samples }
@@ -89,13 +91,13 @@ pub fn sound_sync(mut s: Sound, now: u64) {
             }
             for _ in 0..emit {
                 let sa: i64 = if s.fifo_a_count > 0 {
-                    let v = s.table[s.fifo_a_head].to_i64()
+                    let v = s.table[s.fifo_a_head].to_u64().to_i64()
                     s.fifo_a_head = (s.fifo_a_head + 1) & 1023
                     s.fifo_a_count -= 1
                     v
                 } else { 128 }
                 let sb: i64 = if s.fifo_b_count > 0 {
-                    let v = s.table[1024 + s.fifo_b_head].to_i64()
+                    let v = s.table[1024 + s.fifo_b_head].to_u64().to_i64()
                     s.fifo_b_head = (s.fifo_b_head + 1) & 1023
                     s.fifo_b_count -= 1
                     v
@@ -111,7 +113,9 @@ pub fn sound_sync(mut s: Sound, now: u64) {
             s.fifo_b_head = (s.fifo_b_head + drain_b) & 1023
             s.fifo_b_count -= drain_b
         }
-        if s.fifo_a_count <= 512 || ((s.control & 2) != 0 && s.fifo_b_count <= 512) {
+        let a_trig = (prev_a > 512 && s.fifo_a_count <= 512) || (prev_a > 0 && s.fifo_a_count == 0)
+        let b_trig = (s.control & 2) != 0 && ((prev_b > 512 && s.fifo_b_count <= 512) || (prev_b > 0 && s.fifo_b_count == 0))
+        if a_trig || b_trig {
             s.irq = true
         }
     }
@@ -120,12 +124,18 @@ pub fn sound_sync(mut s: Sound, now: u64) {
 pub fn sound_next_irq(s: Sound) -> u64 {
     if s.mode != 1 || s.clock == 1 || s.irq { return 0 }
     let period = sound_period(s.clock)
-    let until_a: u64 = if s.fifo_a_count > 512 { s.fifo_a_count - 512 } else { 1 }
+    let until_a: u64 = if s.fifo_a_count > 512 { s.fifo_a_count - 512 }
+        else if s.fifo_a_count > 0 { s.fifo_a_count }
+        else { 0 }
     let until: u64 = if (s.control & 2) != 0 {
-        let until_b: u64 = if s.fifo_b_count > 512 { s.fifo_b_count - 512 } else { 1 }
-        if until_b < until_a { until_b } else { until_a }
+        let until_b: u64 = if s.fifo_b_count > 512 { s.fifo_b_count - 512 }
+            else if s.fifo_b_count > 0 { s.fifo_b_count }
+            else { 0 }
+        if until_a == 0 { until_b }
+        else if until_b == 0 || until_a < until_b { until_a }
+        else { until_b }
     } else { until_a }
-    s.sampled_at + until * period
+    if until == 0 { 0 } else { s.sampled_at + until * period }
 }
 
 pub fn sound_read(mut s: Sound, addr: u64, now: u64) -> u64 {
