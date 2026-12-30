@@ -623,3 +623,75 @@ test "Macintosh IIfx 65C02 IOP CPU, PIC timer/host IRQ, OSS, SCSI DMA, and save/
     assert load_state(mut c2, mut b2, snap)
     assert c2.pc == c.pc && b2.swim_iop.ram[0x10] == 0x42 && b2.oss_levels[10] == 1
 }
+
+test "Quadra 700/650/800 hardware: IDs, DAFB 1/8/16/24bpp + monitor sense, SONIC PROM, NCR 53C96 ESP SCSI, save/load" {
+    let rom7: Vec<u8> = Vec.filled(1048576, 0)
+    rom7[0] = 0x00; rom7[1] = 0x01; rom7[2] = 0x00; rom7[3] = 0x00
+    rom7[4] = 0x40; rom7[5] = 0x80; rom7[6] = 0x00; rom7[7] = 0x10
+    let b7 = quadra700(move rom7)?
+    let b650 = quadra650(Vec.filled(1048576, 0))?
+    let b8 = quadra800(Vec.filled(1048576, 0))?
+    b7.overlay = false; b650.overlay = false; b8.overlay = false
+    // VIA1 PA machine IDs + IOSB hardware ID (present on Q650/Q800, bus error on Q700).
+    assert read(b7, 0x50f01e00, 1)? == 0xc1
+    assert read(b650, 0x50f01e00, 1)? == 0xd2
+    assert read(b8, 0x50f01e00, 1)? == 0x92
+    assert read(b8, 0x5ffffffc, 4)? == 0xa55a2bad
+    let q7_no_iosb = try { let _ = read(b7, 0x5ffffffc, 4)?; false } catch { Fault.EmptySlot(_) => true, _ => ? }
+    assert q7_no_iosb
+    // djMEMC registers read back as written on Q800.
+    write(mut b8, 0x5000e004, 4, 0x12345678)?
+    assert read_data(mut b8, 0x5000e004, 4)? == 0x12345678
+    // SONIC Apple MAC PROM bit-reversed bytes + XOR checksum at offset 7.
+    let prom_xor: u64 = 0
+    for i in 0..6 { prom_xor ^= read_data(mut b8, 0x50008000 + i, 1)? }
+    assert read_data(mut b8, 0x50008007, 1)? == (prom_xor ^ 0xff)
+    assert read_data(mut b8, 0x5000a0a0, 4)? == 6 // DP83932C silicon revision reg 40
+    // DAFB version (1 on Q700, 3 on Q800), monitor sense (12/13/16/21"), VBL IRQ, and 16bpp/24bpp rendering.
+    assert (read_data(mut b7, 0xf980002c, 4)? >> 9) == 1
+    assert (read_data(mut b8, 0xf980002c, 4)? >> 9) == 3
+    assert set_monitor(mut b8, 16) && display_width(b8) == 832 && display_height(b8) == 624
+    assert set_monitor(mut b8, 13) && display_width(b8) == 640 && display_height(b8) == 480
+    // DAFB 16bpp RGB555 on Q800 (red=31, green=0, blue=0 -> 0x7C00) and 24bpp xRGB8888 on Q700.
+    b8.dafb.swatch_mode = 0; b8.dafb.mode = 5; b8.dafb.base = 0; b8.dafb.stride = 1280
+    write(mut b8, 0xf9000000, 2, 0x7c00)?
+    let rgba8: Vec<u8> = Vec.filled(640 * 480 * 4, 0)
+    render_rgba(b8, mut rgba8)
+    assert rgba8[0] == 255 && rgba8[1] == 0 && rgba8[2] == 0 && rgba8[3] == 255
+    b7.dafb.swatch_mode = 0; b7.dafb.mode = 4; b7.dafb.base = 0; b7.dafb.stride = 2560
+    write(mut b7, 0xf9000000, 4, 0x00123456)?
+    let rgba7: Vec<u8> = Vec.filled(640 * 480 * 4, 0)
+    render_rgba(b7, mut rgba7)
+    assert rgba7[0] == 0x12 && rgba7[1] == 0x34 && rgba7[2] == 0x56 && rgba7[3] == 255
+    // NCR 53C96 ESP SCSI on Q800 (0x50010000) + Turbo SCSI 32-bit DMA READ(10) of 17 bytes (odd trailing FIFO byte!).
+    let img: Vec<u8> = Vec.filled(4096, 0)
+    for i in 0..512 { img[i] = ((i * 3 + 7) & 255).to_u8() }
+    macplus.mount_scsi_disk(mut b8.scsi, img)
+    write(mut b8, 0x50010040, 1, 0)?    // bus_id = 0
+    write(mut b8, 0x50010030, 1, 0x01)? // Flush FIFO
+    // Non-DMA Select without ATN with 10-byte READ(10) CDB (LBA 0, 1 block) in FIFO.
+    let cdb: [u64; 10] = [0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+    for byte in cdb { write(mut b8, 0x50010020, 1, byte)? }
+    write(mut b8, 0x50010030, 1, 0x41)? // Select without ATN
+    assert (read_data(mut b8, 0x50010050, 1)? & 0x18) == 0x18
+    // Read 17 bytes via DMA: 4x32-bit Turbo DMA reads (16 bytes) -> INT raised with 1 odd byte left in FIFO!
+    write(mut b8, 0x50010000, 1, 17)?; write(mut b8, 0x50010010, 1, 0)?
+    write(mut b8, 0x50010030, 1, 0x90)? // DMA Transfer Info
+    let w0 = read_data(mut b8, 0x50010100, 4)?
+    let _ = read_data(mut b8, 0x50010100, 4)?
+    let _ = read_data(mut b8, 0x50010100, 4)?
+    let _ = read_data(mut b8, 0x50010100, 4)?
+    assert w0 == 0x070a0d10
+    assert (read_data(mut b8, 0x50010040, 1)? & 0x90) == 0x90 // INT + TC0
+    assert (read_data(mut b8, 0x50010070, 1)? & 0x1f) == 1    // 1 odd trailing byte in FIFO
+    assert read_data(mut b8, 0x50010020, 1)? == ((16 * 3 + 7) & 255)
+    // Save/load state round-trip preserves 68040 MMU, DAFB VRAM, ESP, SONIC, and djMEMC regs.
+    let c8 = Cpu { pc: 0x40800010, sr: 0x2700, has_fpu: true }
+    b8.tc040 = 0x8000; b8.srp040 = 0x00100000
+    let snap = save_state(c8, b8)
+    let b8_2 = quadra800(Vec.filled(1048576, 0))?
+    let c8_2 = Cpu { pc: 0, sr: 0x2700, has_fpu: true }
+    assert load_state(mut c8_2, mut b8_2, snap)
+    assert c8_2.pc == 0x40800010 && b8_2.tc040 == 0x8000 && b8_2.srp040 == 0x00100000
+    assert read_data(mut b8_2, 0x5000e004, 4)? == 0x12345678 && read(b8_2, 0xf9000000, 2)? == 0x7c00
+}

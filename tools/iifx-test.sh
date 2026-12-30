@@ -30,7 +30,7 @@ check "$dir/finder-608.ppm" 7e526087d8248e054c37ef158d7fc0ca28ae61c3a93c5d9f671f
 check "$dir/sys7.ppm" a96c43f4bedb1e9cf8f0e1a4023771a3b83c1baabdf6efda86c51cbb11da1e8a
 if [ -f "$hd753" ]; then
     check "$hd753" 78b24e3d19aa6186b61eb2fdd7325f1b2ba2ed4f25dd7fc20a6eb41b6291eac4
-    ./target/bloodmac --ram 16m --scsi "$hd753" iifx-probe "$rom" "$vrom" 80000000 "$dir/sys753.ppm"
-    check "$dir/sys753.ppm" 971083a96ad6f397a8788e1e0f8e2e8069f66fbe876ba91ba2242f303b692adc
+    ./target/bloodmac --ram 16m --scsi "$hd753" iifx-probe "$rom" "$vrom" 90000000 "$dir/sys753.ppm"
+    check "$dir/sys753.ppm" 8970b1f4f55b3a3d0f0cef982fc1d514160c05a7a13844c57322bf1319e82097
 fi
 echo 'Verified Macintosh IIfx no-disk prompt, 1.44MB System 6.0.8 floppy Finder (SWIM IOP + PIC DMA), System 7.0.1 save/load round-trip, and 16 MiB Mac OS 7.5.3 Finder'

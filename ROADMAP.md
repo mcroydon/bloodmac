@@ -182,10 +182,33 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   floppy, System 7.0.1 save/load round-trip, and 16 MiB **Mac OS 7.5.3** Finder
   (`tools/iifx-test.sh`).
 
+## 0.2.0 — 68040 Quadra family & Mac OS 8.1 (Track 2 complete)
+
+- [x] Add clean-room **Motorola 68040 CPU / MMU / FPU core** (`pkg/mac30`):
+  68040 `MOVEC` (`TC`/`ITT0`/`ITT1`/`DTT0`/`DTT1`/`MMUSR`/`URP`/`SRP`, 68040
+  `CACR` mask, illegal `CAAR`), `CINV`/`CPUSH`, `PFLUSH`/`PFLUSHA`/`PTEST`,
+  `MOVE16`, 3-level 4K/8K page tables with indirect descriptors and `U`/`M`
+  updates, Format 7 (60-byte) Access Error stack frames + `RTE` Format 3/7,
+  68040 `FS*`/`FD*` single/double FPU opmodes, 4-byte `FSAVE`/`FRESTORE` Idle
+  frames, and Line-F FPSP traps for unimplemented transcendentals.
+- [x] Add clean-room **Quadra hardware devices** (`pkg/mac30/quadra.blood`,
+  `caps: []`): Apple **DAFB / DAFB II** (djMEMC) built-in color video (2 MiB
+  VRAM ver 1 / 1 MiB VRAM ver 3, 1/2/4/8/16bpp Thousands & 24bpp Millions of
+  Colors, `--monitor 12|13|16|21`, Swatch VBL IRQ), **NCR 53C96 ESP SCSI** +
+  16/32-bit Turbo SCSI Pseudo-DMA (with 32 KiB chunking in our clean-room
+  68000 SCSI boot driver), and **DP83932C SONIC** Ethernet + bit-reversed Apple
+  MAC PROM.
+- [x] Add **Macintosh Quadra 700** (`q700-*`): unmodified 1 MiB ROM
+  (`420DBFF3`), 4–128 MiB RAM, DAFB 2 MiB VRAM, verified on no-disk, 16 MiB
+  Mac OS 7.5.3, and **Mac OS 8.1** Finder (1bpp & 24-bit Millions of Colors;
+  `tools/q700-test.sh`).
+- [x] Add **Macintosh Quadra 650 & Quadra 800** (`q650-*`, `q800-*`): unmodified
+  1 MiB ROM (`F1ACAD13`), djMEMC + IOSB + DAFB II 1 MiB VRAM, 4–128 MiB RAM,
+  verified on no-disk, 16 MiB Mac OS 7.5.3 save/load round-trip, and **Mac OS
+  8.1** Finder (8bpp, 16bpp Thousands of Colors, and 16" `832×624`;
+  `tools/q800-test.sh`).
+
 ## Future milestones
 
-- [ ] **Remaining Track 4**: external 68020/68030 SingleStepTests corpus and
-  physical hardware-trace timing calibration.
-- [ ] **0.2.0 — 68040 Quadra family** (**Quadra 700 / 800 / 650** with 68040
-  CPU/MMU/FPU, DAFB 16/24-bit video, NCR 53C96 ESP SCSI, SONIC Ethernet for
-  Mac OS 7.5.5–8.1).
+- [ ] **Remaining Track 4**: external 68020/68030/68040 SingleStepTests corpus
+  and physical hardware-trace timing calibration.

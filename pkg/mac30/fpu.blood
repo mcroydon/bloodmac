@@ -375,21 +375,28 @@ priv fn fpu_write_ea(mut c: Cpu, mut b: Bus, ea: u64, fmt: u64, val: f64, op: u6
 priv fn fpu_alu(mut c: Cpu, opmode: u64, dst: u64, src_val: f64, op: u64) fails { Fault } {
     let cur = c.fp[dst]
     match opmode {
-        0x00 => { c.fp[dst] = src_val; fpu_set_cc(mut c, src_val) }, // FMOVE
+        0x00 | 0x44 => { c.fp[dst] = src_val; fpu_set_cc(mut c, src_val) }, // FMOVE / FDMOVE
+        0x40 => { let r = f64_from_s32(f64_to_s32(src_val)); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSMOVE
         0x01 => { let r = fpu_round(src_val, c.fpcr); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FINT
         0x03 => { let r = fpu_trunc(src_val); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FINTZ
-        0x04 => { let r = fpu_sqrt(src_val); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSQRT
-        0x18 => { let r = if src_val < 0.0 { 0.0 - src_val } else { src_val }; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FABS
-        0x1a => { let r = 0.0 - src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FNEG
-        0x20 => { let r = cur / src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FDIV
+        0x04 | 0x45 => { let r = fpu_sqrt(src_val); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSQRT / FDSQRT
+        0x41 => { let r = f64_from_s32(f64_to_s32(fpu_sqrt(src_val))); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSSQRT
+        0x18 | 0x5c => { let r = if src_val < 0.0 { 0.0 - src_val } else { src_val }; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FABS / FDABS
+        0x58 => { let r = f64_from_s32(f64_to_s32(if src_val < 0.0 { 0.0 - src_val } else { src_val })); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSABS
+        0x1a | 0x5e => { let r = 0.0 - src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FNEG / FDNEG
+        0x5a => { let r = f64_from_s32(f64_to_s32(0.0 - src_val)); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSNEG
+        0x20 | 0x64 => { let r = cur / src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FDIV / FDDIV
+        0x60 => { let r = f64_from_s32(f64_to_s32(cur / src_val)); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSDIV
         0x21 => {
             let q = fpu_trunc(cur / src_val)
             let r = cur - q * src_val
             c.fp[dst] = r
             fpu_set_cc(mut c, r)
         }, // FMOD
-        0x22 => { let r = cur + src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FADD
-        0x23 => { let r = cur * src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FMUL
+        0x22 | 0x66 => { let r = cur + src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FADD / FDADD
+        0x62 => { let r = f64_from_s32(f64_to_s32(cur + src_val)); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSADD
+        0x23 | 0x67 => { let r = cur * src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FMUL / FDMUL
+        0x63 => { let r = f64_from_s32(f64_to_s32(cur * src_val)); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSMUL
         0x24 => { let r = cur / src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSGLDIV
         0x25 => {
             let q = fpu_round(cur / src_val, 0)
@@ -403,7 +410,8 @@ priv fn fpu_alu(mut c: Cpu, opmode: u64, dst: u64, src_val: f64, op: u64) fails 
             fpu_set_cc(mut c, r)
         }, // FSCALE
         0x27 => { let r = cur * src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSGLMUL
-        0x28 => { let r = cur - src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSUB
+        0x28 | 0x6c => { let r = cur - src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSUB / FDSUB
+        0x68 => { let r = f64_from_s32(f64_to_s32(cur - src_val)); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSSUB
         0x38 => { fpu_set_cc(mut c, cur - src_val) }, // FCMP
         0x3a => { fpu_set_cc(mut c, src_val) }, // FTST
         _ => fail .Unsupported(op),
@@ -427,7 +435,13 @@ pub fn fpu_step(mut c: Cpu, mut b: Bus, op: u64, pc: u64) fails { Fault } {
             match opclass {
                 0 => {
                     let src = (cmd >> 10) & 7
-                    fpu_alu(mut c, cmd & 0x7f, dst, c.fp[src], op)?
+                    try { fpu_alu(mut c, cmd & 0x7f, dst, c.fp[src], op)? } catch {
+                        Fault.Unsupported(_) => {
+                            if has_040(b.model) { c.pc = pc; exception(mut c, mut b, 11)?; return }
+                            fail .Unsupported(op)
+                        },
+                        _ => ?,
+                    }
                 },
                 2 => {
                     let fmt = (cmd >> 10) & 7
@@ -437,7 +451,13 @@ pub fn fpu_step(mut c: Cpu, mut b: Bus, op: u64, pc: u64) fails { Fault } {
                         fpu_set_cc(mut c, val)
                     } else {
                         let val = fpu_read_ea(mut c, mut b, ea, fmt, op)?
-                        fpu_alu(mut c, cmd & 0x7f, dst, val, op)?
+                        try { fpu_alu(mut c, cmd & 0x7f, dst, val, op)? } catch {
+                            Fault.Unsupported(_) => {
+                                if has_040(b.model) { c.pc = pc; exception(mut c, mut b, 11)?; return }
+                                fail .Unsupported(op)
+                            },
+                            _ => ?,
+                        }
                     }
                 },
                 3 => {
@@ -566,6 +586,12 @@ pub fn fpu_step(mut c: Cpu, mut b: Bus, op: u64, pc: u64) fails { Fault } {
         },
         4 => {
             if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
+            if has_040(b.model) {
+                // 68040 FSAVE: 4-byte Null (0x00000000) or 4-byte Idle (0x41000000).
+                let addr = operand_address(mut c, mut b, ea, 4, op)?
+                store(c, mut b, addr, 4, if c.fpu_used { 0x41000000 } else { 0 })?
+                return
+            }
             let size: u64 = if c.fpu_used { 60 } else { 4 }
             let addr = operand_address(mut c, mut b, ea, size, op)?
             store(c, mut b, addr, 4, if c.fpu_used { 0x1f380000 } else { 0 })?
@@ -580,8 +606,15 @@ pub fn fpu_step(mut c: Cpu, mut b: Bus, op: u64, pc: u64) fails { Fault } {
             if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
             let addr = operand_address(mut c, mut b, ea, 4, op)?
             let header = load(c, mut b, addr, 4)?
-            if (header >> 24) == 0 { c.fpu_used = false }
-            else if (header >> 16) == 0x1f38 {
+            let ver = header >> 24
+            if ver == 0 { c.fpu_used = false }
+            else if has_040(b.model) && ver == 0x41 {
+                c.fpu_used = true
+                let extra = (header >> 16) & 255
+                let words = extra / 4
+                for i in 0..words { let _ = load(c, mut b, offset(addr, ((i + 1) * 4).to_i64()), 4)? }
+                if (ea >> 3) == 3 { c.a[ea & 7] = offset(addr, (4 + extra).to_i64()) }
+            } else if (header >> 16) == 0x1f38 {
                 c.fpu_used = true
                 for i in 1..15 { let _ = load(c, mut b, offset(addr, (i * 4).to_i64()), 4)? }
                 if (ea >> 3) == 3 { c.a[ea & 7] = offset(addr, 60) }

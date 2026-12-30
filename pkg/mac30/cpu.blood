@@ -73,7 +73,7 @@ priv fn fetch(mut c: Cpu, mut b: Bus, size: u64) -> u64 fails { Fault } {
             ((phys >= 0x00a00000 && phys < 0x00b00000) || (phys >= 0x40a00000 && phys < 0x40b00000)) {
             b.overlay = false
             b.fetch_tag = 0xffffffffffffffff
-        } else if (b.model == .IIci || b.model == .IIsi || has_sonora(b.model) || is_pb(b.model) || b.model == .IIfx) && phys >= 0x40000000 && phys < 0x50000000 {
+        } else if (b.model == .IIci || b.model == .IIsi || has_sonora(b.model) || is_pb(b.model) || b.model == .IIfx || has_040(b.model)) && phys >= 0x40000000 && phys < 0x50000000 {
             b.overlay = false
             b.fetch_tag = 0xffffffffffffffff
         }
@@ -568,6 +568,23 @@ priv fn bitfield(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
 priv fn access_error(mut c: Cpu, mut b: Bus, pc: u64, address: u64, size: u64, reading: bool, data: u64) fails { Fault } {
     let saved = c.sr
     set_sr(mut c, mut b, (saved & 0x371f) | 0x2000)
+    if has_040(b.model) {
+        // 68040 Access Error uses Format 7 (60-byte) stack frame.
+        c.a[7] = offset(c.a[7], -60)
+        let sp = c.a[7]
+        for i in 0..15 { store(c, mut b, offset(sp, (4 * i).to_i64()), 4, 0)? }
+        let tm: u64 = if (saved & 0x2000) != 0 { 5 } else { 1 }
+        let siz: u64 = if size == 1 { 0x20 } else if size == 2 { 0x40 } else { 0 }
+        let ssw = (if reading { 0x100 } else { 0 }) | siz | tm
+        store(c, mut b, sp, 2, saved)?
+        store(c, mut b, offset(sp, 2), 4, pc)?
+        store(c, mut b, offset(sp, 6), 2, 0x7008)?
+        store(c, mut b, offset(sp, 8), 4, address)?
+        store(c, mut b, offset(sp, 12), 2, ssw)?
+        store(c, mut b, offset(sp, 20), 4, address)?
+        c.pc = load(c, mut b, offset(c.vbr, 8), 4)?
+        return
+    }
     // A data cycle fault during an instruction uses the 68030 format-B
     // frame. Slot discovery abandons the faulting cycle in its handler.
     c.a[7] = offset(c.a[7], -92)
@@ -874,7 +891,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                     let sr = load(c, mut b, sp, 2)?
                     let ret_pc = load(c, mut b, offset(sp, 2), 4)?
                     let format = load(c, mut b, offset(sp, 6), 2)? >> 12
-                    let length: i64 = match format { 0 | 1 => 8, 2 => 12, 10 => 32, 11 => 92, _ => fail .Unsupported(op) }
+                    let length: i64 = match format { 0 | 1 => 8, 2 | 3 => 12, 7 => 60, 10 => 32, 11 => 92, _ => fail .Unsupported(op) }
                     c.a[7] = offset(sp, length)
                     set_sr(mut c, mut b, sr)
                     if format != 1 { c.pc = ret_pc; break }
@@ -1068,13 +1085,38 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 let from_address = (extra & 0x8000) != 0
                 if op == 0x4e7b {
                     let value = if from_address { c.a[reg] } else { c.d[reg] }
+                    let is040 = has_040(b.model)
                     match control {
                         0 => { c.sfc = value & 7 },
                         1 => { c.dfc = value & 7 },
-                        2 => { c.cacr = value & 0x3313 },
+                        2 => { c.cacr = value & (if is040 { 0x80008000 } else { 0x3313 }) },
+                        3 => {
+                            if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }
+                            let next_tc = value & 0xc000
+                            if next_tc != b.tc040 {
+                                let pf_phys = if (b.tc & 0x80000000) == 0 { c.pc }
+                                    else { physical(b, c.pc, Translation { supervisor: (c.sr & 0x2000) != 0 }) ?? 0xffffffffffffffff }
+                                let next_word = try read(b, pf_phys, 2)
+                                if next_word is .Ok(w) && w != 0xffff {
+                                    c.has_prefetch = true
+                                    c.prefetch_pc = c.pc
+                                    c.prefetch_word = w
+                                }
+                            }
+                            b.tc040 = next_tc
+                            b.tc = if (next_tc & 0x8000) != 0 { 0x80000000 } else { 0 }
+                            flush_tlb(mut b)
+                        },
+                        4 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; b.itt0 = value & 0xffffe364; flush_tlb(mut b) },
+                        5 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; b.itt1 = value & 0xffffe364; flush_tlb(mut b) },
+                        6 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; b.dtt0 = value & 0xffffe364; flush_tlb(mut b) },
+                        7 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; b.dtt1 = value & 0xffffe364; flush_tlb(mut b) },
                         0x800 => { c.usp = value },
                         0x801 => { c.vbr = value },
-                        0x802 => { c.caar = value },
+                        0x802 => {
+                            if is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }
+                            c.caar = value
+                        },
                         0x803 => {
                             if (c.sr & 0x1000) != 0 { c.a[7] = value }
                             else { c.msp = value }
@@ -1083,19 +1125,31 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                             if (c.sr & 0x1000) == 0 { c.a[7] = value }
                             else { c.isp = value }
                         },
-                        _ => fail .Unsupported(op),
+                        0x805 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; c.mmusr = value & 0xfffffff7 },
+                        0x806 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; b.urp = value & 0xfffffe00; flush_tlb(mut b) },
+                        0x807 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; b.srp040 = value & 0xfffffe00; flush_tlb(mut b) },
+                        _ => { c.pc = pc; exception(mut c, mut b, 4)?; return },
                     }
                 } else {
+                    let is040 = has_040(b.model)
                     let value = match control {
                         0 => c.sfc,
                         1 => c.dfc,
                         2 => c.cacr,
+                        3 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; b.tc040 },
+                        4 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; b.itt0 },
+                        5 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; b.itt1 },
+                        6 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; b.dtt0 },
+                        7 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; b.dtt1 },
                         0x800 => c.usp,
                         0x801 => c.vbr,
-                        0x802 => c.caar,
+                        0x802 => { if is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; c.caar },
                         0x803 => if (c.sr & 0x1000) != 0 { c.a[7] } else { c.msp },
                         0x804 => if (c.sr & 0x1000) == 0 { c.a[7] } else { c.isp },
-                        _ => fail .Unsupported(op),
+                        0x805 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; c.mmusr },
+                        0x806 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; b.urp },
+                        0x807 => { if !is040 { c.pc = pc; exception(mut c, mut b, 4)?; return }; b.srp040 },
+                        _ => { c.pc = pc; exception(mut c, mut b, 4)?; return },
                     }
                     if from_address { c.a[reg] = value } else { c.d[reg] = value }
                 }
@@ -1441,10 +1495,62 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
         },
         _ => {
             if (op & 0xffc0) == 0xf000 {
+                if has_040(b.model) { c.pc = pc; exception(mut c, mut b, 11)?; return }
                 if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
                 pmove(mut c, mut b, op)?
             } else if (op & 0xfe00) == 0xf200 {
                 fpu_step(mut c, mut b, op, pc)?
+            } else if (op & 0xff00) == 0xf400 && ((op >> 3) & 3) != 0 {
+                // 68040 CINV / CPUSH
+                if !has_040(b.model) { c.pc = pc; exception(mut c, mut b, 11)?; return }
+                if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
+                b.fetch_tag = 0xffffffffffffffff
+            } else if (op & 0xff80) == 0xf500 {
+                // 68040 PFLUSH / PFLUSHA / PTEST
+                if !has_040(b.model) { c.pc = pc; exception(mut c, mut b, 11)?; return }
+                if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
+                if (op & 0x40) == 0 {
+                    flush_tlb(mut b)
+                } else if (op & 0x18) == 0x08 {
+                    let addr = c.a[op & 7]
+                    let fc = c.dfc & 7
+                    let reading = (op & 0x20) != 0
+                    c.mmusr = ptest_040(b, addr, fc, !reading)
+                } else {
+                    c.pc = pc; exception(mut c, mut b, 11)?; return
+                }
+            } else if (op & 0xffc0) == 0xf600 {
+                // 68040 MOVE16
+                if !has_040(b.model) { c.pc = pc; exception(mut c, mut b, 11)?; return }
+                let src_base: u64 = 0
+                let dst_base: u64 = 0
+                let reg = op & 7
+                if (op & 0x38) == 0x20 {
+                    let ext = fetch(mut c, mut b, 2)?
+                    let ay = (ext >> 12) & 7
+                    src_base = c.a[reg] & 0xfffffff0
+                    dst_base = c.a[ay] & 0xfffffff0
+                    for i in 0..4 {
+                        let w = load(c, mut b, offset(src_base, (i * 4).to_i64()), 4)?
+                        store(c, mut b, offset(dst_base, (i * 4).to_i64()), 4, w)?
+                    }
+                    c.a[reg] = offset(c.a[reg], 16)
+                    c.a[ay] = offset(c.a[ay], 16)
+                } else if (op & 0x20) == 0 {
+                    let abs_addr = fetch(mut c, mut b, 4)?
+                    let mode = (op >> 3) & 3
+                    let from_reg = mode == 0 || mode == 2
+                    let postinc = mode == 0 || mode == 1
+                    src_base = (if from_reg { c.a[reg] } else { abs_addr }) & 0xfffffff0
+                    dst_base = (if from_reg { abs_addr } else { c.a[reg] }) & 0xfffffff0
+                    for i in 0..4 {
+                        let w = load(c, mut b, offset(src_base, (i * 4).to_i64()), 4)?
+                        store(c, mut b, offset(dst_base, (i * 4).to_i64()), 4, w)?
+                    }
+                    if postinc { c.a[reg] = offset(c.a[reg], 16) }
+                } else {
+                    c.pc = pc; exception(mut c, mut b, 11)?; return
+                }
             } else { fail .Unsupported(op) }
         },
     }

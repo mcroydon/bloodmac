@@ -588,3 +588,109 @@ test "68882 FPU conformance: FMOVE.S/FMOVE.X 96-bit extended, FMOVECR, FMOVEM, F
     assert (c.d[0] & 255) == 0xff
     assert c.a[7] == 0x4000
 }
+
+test "68040 CPU ISA: MOVEC 68040 regs, illegal CAAR, CINV/CPUSH, MOVE16, and Format 7 Access Error" {
+    let rom: Vec<u8> = Vec.filled(1048576, 0)
+    rom[0] = 0x00; rom[1] = 0x00; rom[2] = 0x40; rom[3] = 0x00
+    rom[4] = 0x40; rom[5] = 0x80; rom[6] = 0x00; rom[7] = 0x10
+    let b = quadra800(move rom)?
+    b.overlay = false
+    let c = Cpu { pc: 0x1000, sr: 0x2700, has_fpu: true }
+    c.a[7] = 0x4000
+    // 1. MOVEC 68040 registers: CACR mask 0x80008000, ITT0, DTT0, URP, SRP, MMUSR.
+    c.d[0] = 0xffffffff
+    write(mut b, 0x1000, 4, 0x4e7b0002)? // MOVEC D0, CACR
+    write(mut b, 0x1004, 4, 0x4e7a1002)? // MOVEC CACR, D1 -> 0x80008000
+    c.d[2] = 0x5000c040
+    write(mut b, 0x1008, 4, 0x4e7b2004)? // MOVEC D2, ITT0
+    write(mut b, 0x100c, 4, 0x4e7b2006)? // MOVEC D2, DTT0
+    c.d[3] = 0x00012000
+    write(mut b, 0x1010, 4, 0x4e7b3806)? // MOVEC D3, URP
+    write(mut b, 0x1014, 4, 0x4e7b3807)? // MOVEC D3, SRP
+    write(mut b, 0x1018, 4, 0x4e7a4004)? // MOVEC ITT0, D4
+    write(mut b, 0x101c, 4, 0x4e7a5807)? // MOVEC SRP, D5
+    // 2. CINV / CPUSH cache instructions advance cleanly.
+    write(mut b, 0x1020, 2, 0xf4f8)? // CINVA BC
+    write(mut b, 0x1022, 2, 0xf4d8)? // CPUSHA BC
+    // 3. MOVE16 (A0)+, (A1)+ copies 16 aligned bytes and advances both A0 and A1 by 16.
+    c.a[0] = 0x2000; c.a[1] = 0x2100
+    write(mut b, 0x2000, 4, 0x11223344)?; write(mut b, 0x2004, 4, 0x55667788)?
+    write(mut b, 0x2008, 4, 0x99aabbcc)?; write(mut b, 0x200c, 4, 0xddeeff00)?
+    write(mut b, 0x1024, 4, 0xf6209000)? // MOVE16 (A0)+, (A1)+
+    for _ in 0..11 { step(mut c, mut b)? }
+    assert c.d[1] == 0x80008000 && c.d[4] == 0x5000c040 && c.d[5] == 0x00012000
+    assert c.a[0] == 0x2010 && c.a[1] == 0x2110
+    assert read(b, 0x2100, 4)? == 0x11223344 && read(b, 0x210c, 4)? == 0xddeeff00
+    // 4. MOVEC CAAR (0x802) must trap Illegal Instruction (vector 4) on 68040.
+    write(mut b, 0x0010, 4, 0x00001500)? // Vector 4 -> 0x1500
+    write(mut b, 0x1028, 4, 0x4e7a0802)? // MOVEC CAAR, D0
+    step(mut c, mut b)?
+    assert c.pc == 0x1500
+    // 5. Empty NuBus slot read raises 68040 Format 7 (60-byte) Access Error and RTE restores PC/SR.
+    c.pc = 0x1100; c.a[7] = 0x4000; c.a[2] = 0x90000000
+    write(mut b, 0x0008, 4, 0x00001600)? // Vector 2 (Access Error) -> 0x1600
+    write(mut b, 0x1100, 2, 0x1012)?     // MOVE.B (A2), D0 -> EmptySlot Access Error
+    write(mut b, 0x1600, 2, 0x4e73)?     // RTE
+    step(mut c, mut b)?
+    assert c.pc == 0x1600 && c.a[7] == 0x4000 - 60
+    assert (read(b, c.a[7] + 6, 2)? & 0xf000) == 0x7000
+    assert read(b, c.a[7] + 20, 4)? == 0x90000000
+    step(mut c, mut b)?
+    assert c.pc == 0x1100 && c.a[7] == 0x4000
+}
+
+test "68040 MMU & FPU: 3-level 4K page walk, indirect desc, TTR, PFLUSH/PTEST, FSADD/FDADD, 4-byte FSAVE, FPSP trap" {
+    let b = quadra800(Vec.filled(1048576, 0))?
+    b.overlay = false
+    let c = Cpu { pc: 0x1000, sr: 0x2700, has_fpu: true }
+    c.a[7] = 0x4000
+    // Build a 3-level 4K 68040 page table at SRP=0x10000:
+    //   Root[0] -> Pointer table at 0x10200
+    //   Pointer[0] -> Page table at 0x10400
+    //   Page[0..3] -> identity 0x0000..0x3FFF (code/stack)
+    //   Page[5] (0x5000) -> direct mapping to physical 0x8000 (resident PDT=1)
+    //   Page[6] (0x6000) -> indirect descriptor at 0x10600 -> physical 0x9000 (resident PDT=1)
+    write(mut b, 0x10000, 4, 0x00010202)?
+    write(mut b, 0x10200, 4, 0x00010402)?
+    write(mut b, 0x10400, 4, 0x00000001)?; write(mut b, 0x10404, 4, 0x00001001)?
+    write(mut b, 0x10408, 4, 0x00002001)?; write(mut b, 0x1040c, 4, 0x00003001)?
+    write(mut b, 0x10410, 4, 0x00004001)?
+    write(mut b, 0x10414, 4, 0x00008001)? // VA 0x5000 -> PA 0x8000
+    write(mut b, 0x10418, 4, 0x00010602)? // VA 0x6000 -> indirect @ 0x10600
+    write(mut b, 0x10600, 4, 0x00009001)? // indirect -> PA 0x9000
+    write(mut b, 0x8000, 4, 0xdeadbeef)?
+    write(mut b, 0x9000, 4, 0x12345678)?
+    // Enable 68040 4K MMU (TC=0x8000) + DTT0 covering 0x50xxxxxx (0x5000c040).
+    c.d[0] = 0x00010000; c.d[1] = 0x00008000; c.d[2] = 0x5000c040
+    write(mut b, 0x1000, 4, 0x4e7b0807)? // MOVEC D0, SRP
+    write(mut b, 0x1004, 4, 0x4e7b2006)? // MOVEC D2, DTT0
+    write(mut b, 0x1008, 4, 0x4e7b1003)? // MOVEC D1, TC (4K pages, enabled)
+    write(mut b, 0x100c, 2, 0xf518)?     // PFLUSHA
+    // Read VA 0x5000 -> PA 0x8000, write VA 0x6000 -> PA 0x9000, PTESTW (A0) on 0x5000.
+    c.a[0] = 0x5000; c.a[1] = 0x6000; c.d[5] = 0xcafebabe; c.dfc = 5
+    write(mut b, 0x100e, 2, 0x2610)?     // MOVE.L (A0), D3
+    write(mut b, 0x1010, 2, 0x2285)?     // MOVE.L D5, (A1)
+    write(mut b, 0x1012, 2, 0xf548)?     // PTESTW (A0)
+    write(mut b, 0x1014, 4, 0x4e7a4805)? // MOVEC MMUSR, D4
+    for _ in 0..8 { step(mut c, mut b)? }
+    assert c.d[3] == 0xdeadbeef && read(b, 0x9000, 4)? == 0xcafebabe
+    // U bit (0x08) set on direct page desc; U+M bits (0x18) set on indirect page desc.
+    assert (read(b, 0x10414, 4)? & 0x08) != 0 && (read(b, 0x10600, 4)? & 0x18) == 0x18
+    assert (c.d[4] & 0xfffff001) == 0x00008001 // PTESTW returned PA 0x8000 | R
+    // Disable MMU and test 68040 FPU: FSADD/FDADD, 4-byte FSAVE/FRESTORE, and Line-F trap on FSIN (FPSP).
+    b.tc040 = 0; b.tc = 0; flush_tlb(mut b)
+    c.pc = 0x1200; c.a[7] = 0x4000; c.fp[0] = 1.5; c.fp[1] = 2.25
+    write(mut b, 0x1200, 4, 0xf2000462)? // FSADD FP1, FP0 (opmode 0x62)
+    write(mut b, 0x1204, 4, 0xf2000466)? // FDADD FP1, FP0 (opmode 0x66)
+    write(mut b, 0x1208, 2, 0xf327)?     // FSAVE -(A7) -> 4-byte 68040 Idle frame (0x41000000)
+    write(mut b, 0x120a, 2, 0xf35f)?     // FRESTORE (A7)+
+    write(mut b, 0x002c, 4, 0x00001800)? // Vector 11 (Line-F / FPSP) -> 0x1800
+    write(mut b, 0x120c, 4, 0xf200000e)? // FSIN FP0, FP0 (unimplemented on 68040 -> FPSP trap!)
+    for _ in 0..3 { step(mut c, mut b)? }
+    assert c.fp[0] > 5.99 && c.fp[0] < 6.01
+    assert c.a[7] == 0x3ffc && read(b, 0x3ffc, 4)? == 0x41000000
+    step(mut c, mut b)?
+    assert c.a[7] == 0x4000
+    step(mut c, mut b)?
+    assert c.pc == 0x1800
+}

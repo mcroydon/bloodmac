@@ -1,6 +1,6 @@
 namespace bloodmac
 
-priv const VERSION: str = "0.1.8"
+priv const VERSION: str = "0.2.0"
 priv const MAX_ROM_BYTES: u64 = 1048576
 priv const MAX_VIDEO_ROM_BYTES: u64 = 131072
 priv const MAX_FLOPPY_BYTES: u64 = 2097152
@@ -218,10 +218,13 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
             .PowerBook140 => mac30.pb140(move image)?,
             .PowerBook170 => mac30.pb170(move image)?,
             .IIfx => mac30.iifx(move image, move video_image)?,
+            .Quadra700 => mac30.quadra700(move image)?,
+            .Quadra650 => mac30.quadra650(move image)?,
+            .Quadra800 => mac30.quadra800(move image)?,
             .Se30 => mac30.machine(move image, move video_image)?,
         }
         if !mac30.set_ram(mut b, opts.ram_bytes) {
-            std.sys.Stdio.eprintln("RAM size is not valid for selected 68030 model (use 2m/4m/6m on Classic II; 2m/4m/6m/8m/10m on LC II/Color Classic; 4m/8m/16m/36m on LC III/Color Classic II; 4m/8m/16m on SE/30, Mac II, IIcx, IIx, IIci, IIsi)")
+            std.sys.Stdio.eprintln("RAM size is not valid for selected 68030/68040 model (use 4m/8m/16m/32m/64m/128m on IIfx and Quadra 700/650/800)")
             return 2
         }
         if !opts.video_rom_path.is_empty() {
@@ -232,7 +235,7 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
             }
         }
         if !mac30.set_monitor(mut b, opts.monitor_inches) {
-            std.sys.Stdio.eprintln("invalid --monitor option for selected model (use --monitor 12 or --monitor 13 on LC II or LC III)")
+            std.sys.Stdio.eprintln("invalid --monitor option for selected model (use 12/13 on LC II/LC III; 12/13/16/21 on Quadra 700/650/800 or Display Card 8-24)")
             return 2
         }
         let pram_in = read_optional(opts.pram_path, 4096)
@@ -329,6 +332,7 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
             else if model == .ColorClassic { std.sys.Stdio.eprintln("expected 1 MiB Color Classic ROM") }
             else if model == .PowerBook140 || model == .PowerBook170 { std.sys.Stdio.eprintln("expected 1 MiB PowerBook 140/170 ROM") }
             else if model == .IIfx { std.sys.Stdio.eprintln("expected 512 KiB Macintosh IIfx ROM and 4 KiB Toby or 32 KiB Display Card 8-24 video ROM") }
+            else if model == .Quadra700 || model == .Quadra650 || model == .Quadra800 { std.sys.Stdio.eprintln("expected 1 MiB Macintosh Quadra ROM") }
             else { std.sys.Stdio.eprintln("expected 256 KiB SE/30 ROM and 8 KiB video ROM") }
             2
         },
@@ -496,7 +500,13 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 std.sys.Stdio.write_out("       bloodmac pb170-play ROM [DISK]\n")?
                 std.sys.Stdio.write_out("       bloodmac iifx-probe ROM VIDEO_ROM STEPS [PPM [DISK]]\n")?
                 std.sys.Stdio.write_out("       bloodmac iifx-play ROM VIDEO_ROM [DISK]\n")?
-            } else if args.len() >= 3 && args.len() <= 5 && (args[0] == "iici-probe" || args[0] == "iisi-probe" || args[0] == "classic2-probe" || args[0] == "lc2-probe" || args[0] == "cc-probe" || args[0] == "lc3-probe" || args[0] == "cc2-probe" || args[0] == "pb140-probe" || args[0] == "pb170-probe") {
+                std.sys.Stdio.write_out("       bloodmac q700-probe ROM STEPS [PPM [DISK]]\n")?
+                std.sys.Stdio.write_out("       bloodmac q700-play ROM [DISK]\n")?
+                std.sys.Stdio.write_out("       bloodmac q650-probe ROM STEPS [PPM [DISK]]\n")?
+                std.sys.Stdio.write_out("       bloodmac q650-play ROM [DISK]\n")?
+                std.sys.Stdio.write_out("       bloodmac q800-probe ROM STEPS [PPM [DISK]]\n")?
+                std.sys.Stdio.write_out("       bloodmac q800-play ROM [DISK]\n")?
+            } else if args.len() >= 3 && args.len() <= 5 && (args[0] == "iici-probe" || args[0] == "iisi-probe" || args[0] == "classic2-probe" || args[0] == "lc2-probe" || args[0] == "cc-probe" || args[0] == "lc3-probe" || args[0] == "cc2-probe" || args[0] == "pb140-probe" || args[0] == "pb170-probe" || args[0] == "q700-probe" || args[0] == "q650-probe" || args[0] == "q800-probe") {
                 let limit = std.num.parse_u64(args[2]) ?? 0
                 if limit == 0 || limit > MAX_STEPS { return 2 }
                 let capture = if args.len() >= 4 { args[3] } else { "" }
@@ -509,11 +519,14 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     else if args[0] == "cc2-probe" { .ColorClassicII }
                     else if args[0] == "pb140-probe" { .PowerBook140 }
                     else if args[0] == "pb170-probe" { .PowerBook170 }
+                    else if args[0] == "q700-probe" { .Quadra700 }
+                    else if args[0] == "q650-probe" { .Quadra650 }
+                    else if args[0] == "q800-probe" { .Quadra800 }
                     else { .IIci }
                 return probe_mac30(m30, args[1], "", limit, capture, disk, opts)?
-            } else if ((args.len() == 2 || args.len() == 3) && (args[0] == "iici-play" || args[0] == "iisi-play" || args[0] == "classic2-play" || args[0] == "lc2-play" || args[0] == "cc-play" || args[0] == "lc3-play" || args[0] == "cc2-play" || args[0] == "pb140-play" || args[0] == "pb170-play")) ||
-                ((args.len() == 3 || args.len() == 4) && (args[0] == "iici-ui-test" || args[0] == "iisi-ui-test" || args[0] == "classic2-ui-test" || args[0] == "lc2-ui-test" || args[0] == "cc-ui-test" || args[0] == "lc3-ui-test" || args[0] == "cc2-ui-test" || args[0] == "pb140-ui-test" || args[0] == "pb170-ui-test")) {
-                let is_ui = args[0] == "iici-ui-test" || args[0] == "iisi-ui-test" || args[0] == "classic2-ui-test" || args[0] == "lc2-ui-test" || args[0] == "cc-ui-test" || args[0] == "lc3-ui-test" || args[0] == "cc2-ui-test" || args[0] == "pb140-ui-test" || args[0] == "pb170-ui-test"
+            } else if ((args.len() == 2 || args.len() == 3) && (args[0] == "iici-play" || args[0] == "iisi-play" || args[0] == "classic2-play" || args[0] == "lc2-play" || args[0] == "cc-play" || args[0] == "lc3-play" || args[0] == "cc2-play" || args[0] == "pb140-play" || args[0] == "pb170-play" || args[0] == "q700-play" || args[0] == "q650-play" || args[0] == "q800-play")) ||
+                ((args.len() == 3 || args.len() == 4) && (args[0] == "iici-ui-test" || args[0] == "iisi-ui-test" || args[0] == "classic2-ui-test" || args[0] == "lc2-ui-test" || args[0] == "cc-ui-test" || args[0] == "lc3-ui-test" || args[0] == "cc2-ui-test" || args[0] == "pb140-ui-test" || args[0] == "pb170-ui-test" || args[0] == "q700-ui-test" || args[0] == "q650-ui-test" || args[0] == "q800-ui-test")) {
+                let is_ui = args[0] == "iici-ui-test" || args[0] == "iisi-ui-test" || args[0] == "classic2-ui-test" || args[0] == "lc2-ui-test" || args[0] == "cc-ui-test" || args[0] == "lc3-ui-test" || args[0] == "cc2-ui-test" || args[0] == "pb140-ui-test" || args[0] == "pb170-ui-test" || args[0] == "q700-ui-test" || args[0] == "q650-ui-test" || args[0] == "q800-ui-test"
                 let has_disk = (!is_ui && args.len() == 3) || (is_ui && args.len() == 4)
                 let disk: Vec<u8> = if has_disk { read_floppy(args[2])? } else { [] }
                 if has_disk && disk.len() != 1474560 && disk.len() != 819200 {
@@ -529,6 +542,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     else if args[0] == "cc2-play" || args[0] == "cc2-ui-test" { .ColorClassicII }
                     else if args[0] == "pb140-play" || args[0] == "pb140-ui-test" { .PowerBook140 }
                     else if args[0] == "pb170-play" || args[0] == "pb170-ui-test" { .PowerBook170 }
+                    else if args[0] == "q700-play" || args[0] == "q700-ui-test" { .Quadra700 }
+                    else if args[0] == "q650-play" || args[0] == "q650-ui-test" { .Quadra650 }
+                    else if args[0] == "q800-play" || args[0] == "q800-ui-test" { .Quadra800 }
                     else { .IIci }
                 return play_mac30(m30, read_bounded(args[1], MAX_ROM_BYTES)?, [], disk, capture, opts)?
             } else if args.len() >= 4 && args.len() <= 6 && (args[0] == "se30-probe" || args[0] == "mac2-probe" || args[0] == "iicx-probe" || args[0] == "iix-probe" || args[0] == "iifx-probe") {

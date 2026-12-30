@@ -1,9 +1,9 @@
 # Bloodmac backlog
 
-Bloodmac `0.1.8` covers **22 classic 68k Macs** across 1984–1993 (128K through
-Color Classic II, PowerBook 100/140/170, and Macintosh IIfx; System 1.0 through
-Mac OS 7.5.3, up to 128 MiB RAM and 24-bit Millions of Colors; see
-[ROADMAP.md](ROADMAP.md)). Upcoming work is organized by track:
+Bloodmac `0.2.0` covers **25 classic 68k Macs** across 1984–1993 (128K through
+Color Classic II, PowerBook 100/140/170, Macintosh IIfx, and **Quadra 700 / 650 /
+800**; System 1.0 through **Mac OS 8.1**, up to 128 MiB RAM and 24-bit Millions
+of Colors; see [ROADMAP.md](ROADMAP.md)). Upcoming work is organized by track:
 
 ## Track 3 (complete) — Portables & Macintosh IIfx
 
@@ -36,10 +36,12 @@ Mac OS 7.5.3, up to 128 MiB RAM and 24-bit Millions of Colors; see
   external 68020/68030 instruction vector corpus against `pkg/mac30` and
   calibrate cycle timing against physical hardware traces.
 
-## Track 2 (`0.2.0`) — 68040 Quadra family (Mac OS 7.5.5 – 8.1)
+## Track 2 (complete — `0.2.0`) — 68040 Quadra family (Mac OS 7.5.3 – 8.1)
 
-- [ ] **68040 CPU / MMU / FPU core** (`MOVE16`, `CINV`/`CPUSH`, 3-level 68040
-  MMU, 68040 `FSAVE`/`FRESTORE` frames).
-- [ ] **Quadra 700 / 800 / 650** — DAFB 16/24-bit built-in video, NCR 53C96 ESP
-  SCSI, SONIC onboard Ethernet, reusing CUDA, ASC/EASC, SWIM, and SCC for
-  Mac OS 7.5.5–8.1 (HFS+, Appearance Manager).
+- [x] **68040 CPU / MMU / FPU core** (`MOVEC` 68040 regs, `MOVE16`, `CINV`/`CPUSH`,
+  `PFLUSH`/`PTEST`, 3-level 4K/8K 68040 MMU, Format 7 Access Error + `RTE`,
+  `FS*`/`FD*` opmodes, 4-byte `FSAVE`/`FRESTORE`, Line-F FPSP traps).
+- [x] **Quadra 700 / 650 / 800** — DAFB / DAFB II 16/24-bit built-in video
+  (`--monitor 12|13|16|21`), NCR 53C96 ESP SCSI + Turbo SCSI DMA, SONIC
+  onboard Ethernet, djMEMC + IOSB, verified on Mac OS 7.5.3 and **Mac OS 8.1**
+  (Appearance Manager, `tools/q700-test.sh`, `tools/q800-test.sh`).

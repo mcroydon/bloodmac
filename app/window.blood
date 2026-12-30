@@ -524,10 +524,13 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
         .PowerBook140 => mac30.pb140(move image)?,
         .PowerBook170 => mac30.pb170(move image)?,
         .IIfx => mac30.iifx(move image, move video)?,
+        .Quadra700 => mac30.quadra700(move image)?,
+        .Quadra650 => mac30.quadra650(move image)?,
+        .Quadra800 => mac30.quadra800(move image)?,
         .Se30 => mac30.machine(move image, move video)?,
     }
     if !mac30.set_ram(mut b, opts.ram_bytes) {
-        std.sys.Stdio.eprintln("RAM size is not valid for selected 68030 model (use 2m/4m/6m on Classic II; 2m/4m/6m/8m/10m on LC II/Color Classic; 4m/8m/16m/36m on LC III/Color Classic II; 4m/8m/16m on SE/30, Mac II, IIcx, IIx, IIci, IIsi)")
+        std.sys.Stdio.eprintln("RAM size is not valid for selected 68030/68040 model (use 4m/8m/16m/32m/64m/128m on IIfx and Quadra 700/650/800)")
         return 2
     }
     if !opts.video_rom_path.is_empty() {
@@ -538,7 +541,7 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
         }
     }
     if !mac30.set_monitor(mut b, opts.monitor_inches) {
-        std.sys.Stdio.eprintln("invalid --monitor option for selected model (use --monitor 12 or --monitor 13 on LC II or LC III)")
+        std.sys.Stdio.eprintln("invalid --monitor option for selected model (use 12/13 on LC II/LC III; 12/13/16/21 on Quadra 700/650/800 or Display Card 8-24)")
         return 2
     }
     let pram_in = read_optional(opts.pram_path, 4096)
@@ -602,6 +605,9 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
         .PowerBook140 => "Bloodmac — Macintosh PowerBook 140",
         .PowerBook170 => "Bloodmac — Macintosh PowerBook 170",
         .IIfx => "Bloodmac — Macintosh IIfx",
+        .Quadra700 => "Bloodmac — Macintosh Quadra 700",
+        .Quadra650 => "Bloodmac — Macintosh Quadra 650",
+        .Quadra800 => "Bloodmac — Macintosh Quadra 800",
         .Se30 => "Bloodmac — Macintosh SE/30",
     }
     let has_cd = for m in opts.scsi_mounts.view_of() { if m.cdrom { break true } } else { false }

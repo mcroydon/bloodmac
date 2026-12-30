@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.2.0
+
+- Add clean-room **Motorola 68040 CPU / MMU / FPU core** (`pkg/mac30`):
+  68040 `MOVEC` registers (`TC`, `ITT0/1`, `DTT0/1`, `MMUSR`, `URP`, `SRP`,
+  `CACR` mask `0x80008000`, illegal trap on `CAAR`), `CINV`/`CPUSH`,
+  `PFLUSH`/`PFLUSHA`/`PTEST`, `MOVE16`, 3-level 4K/8K page tables with indirect
+  descriptors and `U`/`M` updates, Format 7 (60-byte) Access Error stack frames
+  and `RTE` Format 3/7, 68040 `FS*`/`FD*` single/double FPU opmodes, 4-byte
+  `FSAVE`/`FRESTORE` (`0x41000000` Idle) frames, and Line-F FPSP traps for
+  unimplemented transcendentals.
+- Add clean-room **Quadra hardware devices** (`pkg/mac30/quadra.blood`,
+  `caps: []`): Apple **DAFB / DAFB II (djMEMC)** built-in color video (2 MiB
+  VRAM ver 1 on Q700, 1 MiB VRAM ver 3 on Q650/Q800; 1/2/4/8bpp CLUT, 16-bit
+  Thousands of Colors RGB555, 24-bit Millions of Colors xRGB8888; `--monitor
+  12|13|16|21`; Swatch VBL/cursor IRQ), **NCR 53C96 ESP SCSI** + 16/32-bit
+  Turbo SCSI Pseudo-DMA (with 32 KiB chunking in our clean-room 68000 SCSI boot
+  driver), **DP83932C SONIC** Ethernet + bit-reversed Apple MAC PROM, djMEMC &
+  IOSB (`0xA55A2BAD`), and full save/load state serialization.
+- Add **Macintosh Quadra 700** (`q700-play` / `q700-probe` / `q700-ui-test`):
+  unmodified 1 MiB ROM (`420DBFF3`), 4–128 MiB RAM, DAFB 2 MiB VRAM, verified
+  on no-disk prompt, 16 MiB Mac OS 7.5.3 Finder, and **Mac OS 8.1** Finder
+  (1bpp & 24-bit Millions of Colors; `tools/q700-test.sh`).
+- Add **Macintosh Quadra 650 & Quadra 800** (`q650-play` / `q650-probe` /
+  `q650-ui-test`, `q800-play` / `q800-probe` / `q800-ui-test`): unmodified 1 MiB
+  ROM (`F1ACAD13`), djMEMC + IOSB + DAFB II 1 MiB VRAM, 4–128 MiB RAM, verified
+  on no-disk prompts, 16 MiB Mac OS 7.5.3 save/load round-trip, and **Mac OS
+  8.1** Finder with Platinum Appearance Manager (8bpp, 16bpp Thousands of
+  Colors, and 16" `832×624`; `tools/q800-test.sh`).
+
 ## 0.1.8
 
 - Add clean-room **Apple M50753 PMU v1/v2 HLE** (`pkg/macplus/pmu.blood`,

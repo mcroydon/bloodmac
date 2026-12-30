@@ -19,7 +19,7 @@ System 6.0.5 disk to Finder, with ADB mouse and keyboard input.
 The SE FDHD, Macintosh Classic (`--model classic`, 512 KiB ROM), and **Macintosh
 PowerBook 100** (`--model pb100`, 256 KiB ROM, 640×400 monochrome LCD, M50753
 PMU v1 HLE, up to 8 MiB RAM) boot through SWIM and SCSI (`tools/pb100-test.sh`).
-The `pkg/mac30` 68020/68030 core boots unmodified ROMs for fourteen desktop,
+The `pkg/mac30` 68020/68030/68040 core boots unmodified ROMs for seventeen desktop,
 compact, and portable Macs:
 - **Macintosh SE/30** (`se30-play` / `se30-probe`): 512×342 slot-E monochrome,
   800K System 6.0.5 and 1.44MB System 6.0.8 Finder, and native ADB UI check.
@@ -69,6 +69,19 @@ compact, and portable Macs:
   ROM-uploaded SCC and SWIM/ADB firmware (zero external IOP ROM blobs), up to
   **128 MiB RAM**, 1.44MB System 6.0.8 floppy, System 7.0.1, and 16 MiB
   **Mac OS 7.5.3** Finder with Display Card 8•24 (`tools/iifx-test.sh`).
+- **Macintosh Quadra 700** (`q700-play` / `q700-probe`): 1 MiB ROM (`420DBFF3`),
+  25 MHz **68040** CPU/MMU/FPU, Apple **DAFB** built-in video (2 MiB VRAM,
+  1/2/4/8bpp CLUT + **24-bit Millions of Colors**, `--monitor 12|13|16|21`),
+  NCR 53C96 ESP SCSI + Turbo SCSI DMA, SONIC DP83932C Ethernet, up to
+  **128 MiB RAM**, **Mac OS 7.5.3**, and **Mac OS 8.1** Finder (1bpp & 24-bit
+  Millions of Colors; `tools/q700-test.sh`).
+- **Macintosh Quadra 650 & Quadra 800** (`q650-play` / `q650-probe`, `q800-play` /
+  `q800-probe`): 1 MiB ROM (`F1ACAD13`), 33 MHz **68040** CPU/MMU/FPU, djMEMC +
+  **DAFB II** built-in video (1 MiB VRAM, 1/2/4/8bpp + **16-bit Thousands of
+  Colors**, `--monitor 12|13|16|21` up to 832×624 and 1152×870), IOSB + NCR
+  53C96 ESP SCSI + Turbo SCSI DMA, SONIC Ethernet, up to **128 MiB RAM**,
+  **Mac OS 7.5.3** (with save/load state round-trip), and **Mac OS 8.1** Finder
+  with Platinum Appearance Manager (`tools/q800-test.sh`).
 - **Apple Macintosh Display Card 8•24** (`--video-rom PATH` / 32 KiB JMFB ROM
   `341-0868.BIN` in NuBus Slot 9 on Mac II / IIx / IIcx / IIci / IIsi / IIfx): 1 MiB
   VRAM, **24-bit Millions of Colors** Direct Color (`640×480` on IIci 32-bit
@@ -118,6 +131,9 @@ sh scripts/build.sh
 ./target/bloodmac --ram 36m --scsi "/path/to/System 7.5.3 HD.img" cc2-play "/path/to/Macintosh Color Classic II.rom"
 ./target/bloodmac --ram 8m --scsi "/path/to/System 7.5.3 HD.img" pb170-play "/path/to/Macintosh PowerBook 140-170.rom"
 ./target/bloodmac --ram 16m --scsi "/path/to/System 7.5.3 HD.img" iifx-play "/path/to/Macintosh IIfx.rom" /path/to/Display-Card-8-24.rom
+./target/bloodmac --ram 16m --scsi "/path/to/MacOS 8.1.dsk" q700-play "/path/to/Macintosh PowerBook 140-170.rom"
+./target/bloodmac --ram 16m --scsi "/path/to/MacOS 8.1.dsk" q650-play "/path/to/Macintosh Quadra 800.rom"
+./target/bloodmac --ram 16m --monitor 16 --scsi "/path/to/MacOS 8.1.dsk" q800-play "/path/to/Macintosh Quadra 800.rom"
 ./target/bloodmac --ram 16m --video-rom /path/to/Display-Card-8-24.rom --monitor 13 --scsi "/path/to/System 7.5.3 HD.img" iici-play "/path/to/Macintosh IIci.rom"
 ```
 
@@ -125,10 +141,10 @@ Optional device flags before any subcommand: `--ram 1m|2m|4m|6m|8m|10m|16m|36m|6
 (configurable RAM: 1/2/4m on Plus/SE/Classic, 2/4/6m on Classic II, 2/4/6/8m on
 PowerBook 100/140/170, 2/4/6/8/10m on LC II/Color Classic, 4/8/16m/36m on
 LC III/Color Classic II, 4/8/16m on SE/30/Mac II/IIcx/IIx/IIci/IIsi,
-4/8/16/32/64/128m on IIfx), `--video-rom PATH` (plug a 4 KiB Toby or
+4/8/16/32/64/128m on IIfx and Quadra 700/650/800), `--video-rom PATH` (plug a 4 KiB Toby or
 32 KiB Apple Display Card 8•24 ROM into NuBus Slot 9 on Mac II/IIx/IIcx/IIci/IIsi/IIfx),
 `--monitor 12|13|16|21` (12" 512×384 or 13" 640×480 on LC II/LC III; 12"/13"/16"
-832×624/21" 1152×870 on Display Card 8•24), `--state PATH` /
+832×624/21" 1152×870 on Quadra 700/650/800 or Display Card 8•24), `--state PATH` /
 `--save-state PATH` / `--load-state PATH` (instant bit-exact machine snapshots),
 `--pram PATH` (persistent 256-byte PRAM), `--floppy-overlay PATH`
 (non-destructive writable GCR/MFM sector diff overlay), `--swap-floppy PATH`
@@ -213,6 +229,8 @@ sh tools/cc2-test.sh "/path/to/Macintosh Color Classic II.rom" "/path/to/System 
 sh tools/pb100-test.sh "/path/to/Macintosh PowerBook 100.rom" "/path/to/System 6.0.8 HD 1440K.img" "/path/to/MacOS 7.0.1 Compilation HD1.img"
 sh tools/pb-test.sh "/path/to/Macintosh PowerBook 140-170.rom" "/path/to/MacOS 7.0.1 Compilation HD1.img" "/path/to/System 7.5.3 HD.img"
 sh tools/iifx-test.sh "/path/to/Macintosh IIfx.rom" /path/to/Display-Card-8-24.rom "/path/to/System 6.0.8 HD 1440K.img" "/path/to/MacOS 7.0.1 Compilation HD1.img" "/path/to/System 7.5.3 HD.img"
+sh tools/q700-test.sh "/path/to/Macintosh PowerBook 140-170.rom" "/path/to/System 7.5.3 HD.img" "/path/to/MacOS 8.1.dsk"
+sh tools/q800-test.sh "/path/to/Macintosh Quadra 800.rom" "/path/to/System 7.5.3 HD.img" "/path/to/MacOS 8.1.dsk"
 sh tools/video824-test.sh "/path/to/Macintosh IIci.rom" /path/to/SE30.rom /path/to/Display-Card-8-24.rom "/path/to/MacOS 7.0.1 Compilation HD1.img" "/path/to/System 7.5.3 HD.img"
 sh tools/scsi-test.sh /path/to/plus-v3.rom /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System Tools.img"
 sh tools/sys7-test.sh "/path/to/MacOS 7.0.1 Compilation HD1.img"
