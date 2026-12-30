@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.6
+
+- Wire Z8530 SCC Level 4 interrupts (TX/RX/External-Status, `RR3`/`RR2`, `WR0`
+  `0x28`/`0xC0`) and SDLC LocalTalk `Sync/Hunt` + `TX Underrun/EOM` handshaking
+  into `pkg/macplus` and `pkg/mac30` so unmodified System 7.1–7.5.5 disks boot
+  with AppleTalk active out-of-the-box.
+- Auto-wrap raw unpartitioned HFS `.dsk`/`.img` volumes on `--scsi` and
+  `--scsi-id` with an in-memory 8-sector Apple Partition Map and 504-byte
+  clean-room MIT 68000 SCSI boot driver (preserving `--scsi-overlay` writes),
+  verified on Macintosh Plus and Color Classic Mac OS 7.5.3.
+- Add pure `caps: []` instant save-states / snapshots (`pkg/macplus/state.blood`,
+  `pkg/mac30/state.blood`) with `--state`, `--save-state`, `--load-state` CLI
+  flags and `F5` save / `F9` restore interactive hotkeys, verified bit-exact on
+  Plus, LC II 13", and Color Classic Mac OS 7.5.3 (`tools/lc2-test.sh`,
+  `tools/cc-test.sh`).
+- Add `--monitor 12|13` display selector for V8/Ariel Macintosh LC II
+  (`512×384` 16bpp vs `640×480` 8bpp), `Cmd+Shift+R` hard-reset hotkey
+  (preserving PRAM and mounted disks), and runtime drag-and-drop floppy
+  insertion in the macOS window (`app/cursor.m`, `app/window.blood`).
+
 ## 0.1.5
 
 - Upgrade workspace toolchain, `package.lock`, and CI to **Blood `0.0.26`**.

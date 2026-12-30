@@ -118,11 +118,28 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   Ariel 512×384 color video, up to 10 MiB RAM, and full **Mac OS 7.5.3** 8bpp
   (256-color) & 16bpp (Thousands of Colors) Finder (`tools/cc-test.sh`).
 
+## 0.1.6 — Usability, zero-friction media, AppleTalk SCC & save-states
+
+- [x] Wire Z8530 SCC Level 4 interrupts (TX/RX/External-Status) and SDLC
+  LocalTalk `Sync/Hunt` + `TX Underrun/EOM` handshaking into `pkg/mac30` so
+  unmodified System 7.1–7.5.5 disks boot with AppleTalk active out-of-the-box.
+- [x] Auto-wrap raw HFS `.dsk` volumes on `--scsi` / `--scsi-id` with an
+  in-memory Apple Partition Map and 504-byte clean-room MIT 68000 SCSI boot
+  driver (including `--scsi-overlay` round-trips).
+- [x] Add pure `caps: []` instant save-states / snapshots (`--save-state`,
+  `--load-state`, `--state`, plus `F5` save / `F9` restore hotkeys) verified
+  bit-exact on Macintosh Plus, LC II, and Color Classic Mac OS 7.5.3.
+- [x] Add `--monitor 12|13` selector for V8/Ariel LC II (512×384 vs 640×480),
+  hard-reset hotkey (`Cmd+Shift+R`), and runtime drag-and-drop floppy insertion
+  in the macOS window.
+
 ## Future milestones
 
-- [ ] Additional 68k architectures: **68040 Quadra family** (Quadra 700 / 800 /
-  650 with DAFB 16/24-bit video, NCR 53C96 SCSI, SONIC Ethernet for System
-  7.5.5–8.1), **Macintosh IIfx** (OSS + dual IOPs), and **PowerBook 100 / 140 /
-  170** (PMU + LCD).
-- [ ] 24-bit NuBus Direct Color video card, VM save-states/snapshots, and
-  physical hardware-trace timing calibration.
+- [ ] **0.2.0 — 68040 Quadra family** (**Quadra 700 / 800 / 650** with 68040
+  CPU/MMU/FPU, DAFB 16/24-bit video, NCR 53C96 ESP SCSI, SONIC Ethernet for
+  Mac OS 7.5.5–8.1).
+- [ ] **High-reuse 68030 & 24-bit color**: **Macintosh LC III / Color Classic II**
+  (36 MiB RAM), 24-bit NuBus Direct Color card, **PowerBook 100 / 140 / 170**,
+  and **Macintosh IIfx** (OSS + dual IOPs).
+- [ ] **Engine speed & verification**: 68030 interpreter hot-path speedups,
+  68020/68030 SingleStepTests, and physical hardware-trace timing calibration.

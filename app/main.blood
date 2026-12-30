@@ -1,6 +1,6 @@
 namespace bloodmac
 
-priv const VERSION: str = "0.1.5"
+priv const VERSION: str = "0.1.6"
 priv const MAX_ROM_BYTES: u64 = 1048576
 priv const MAX_VIDEO_ROM_BYTES: u64 = 131072
 priv const MAX_FLOPPY_BYTES: u64 = 2097152
@@ -141,6 +141,13 @@ priv fn boot(move image: Vec<u8>, model: macplus.Model, limit: u64, prefix: str,
     b.capture_audio = !prefix.is_empty()
     if !prefix.is_empty() { b.raster = Vec.filled(21888, 0) }
     let c = macplus.reset(mut b)?
+    if !opts.state_load_path.is_empty() {
+        let st = read_bounded(opts.state_load_path, 33554432)?
+        if !macplus.load_state(mut c, mut b, st) {
+            std.sys.Stdio.eprintln("failed to load save-state ${opts.state_load_path} (incompatible model, RAM, or version)")
+            return 2
+        }
+    }
     let executed: u64 = 0
     while executed < limit {
         let pc = c.pc
@@ -157,6 +164,9 @@ priv fn boot(move image: Vec<u8>, model: macplus.Model, limit: u64, prefix: str,
         macplus.sync_video(mut b)
         std.sys.Fs.write("$prefix.pbm", macplus.screen(b))?
         std.sys.Fs.write("$prefix.wav", macplus.wave(b.audio))?
+    }
+    if !opts.state_save_path.is_empty() {
+        std.sys.Fs.write(opts.state_save_path, macplus.save_state(c, b))?
     }
     if !opts.pram_path.is_empty() { std.sys.Fs.write(opts.pram_path, macplus.save_pram(b.rtc))? }
     if !opts.overlay_path.is_empty() && !disk.is_empty() && b.drive.dirty {
@@ -197,6 +207,10 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
         }
         if !mac30.set_ram(mut b, opts.ram_bytes) {
             std.sys.Stdio.eprintln("RAM size is not valid for selected 68030 model (use 2m/4m/6m on Classic II; 2m/4m/6m/8m/10m on LC II/Color Classic; 4m/8m/16m on SE/30, Mac II, IIcx, IIx, IIci, IIsi)")
+            return 2
+        }
+        if !mac30.set_monitor(mut b, opts.monitor_inches) {
+            std.sys.Stdio.eprintln("invalid --monitor option for selected model (use --monitor 12 or --monitor 13 on LC II)")
             return 2
         }
         let pram_in = read_optional(opts.pram_path, 4096)
@@ -240,6 +254,13 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
             }
         }
         let c = mac30.reset(b)?
+        if !opts.state_load_path.is_empty() {
+            let st = read_bounded(opts.state_load_path, 33554432)?
+            if !mac30.load_state(mut c, mut b, st) {
+                std.sys.Stdio.eprintln("failed to load save-state ${opts.state_load_path} (incompatible model, RAM, or version)")
+                return 2
+            }
+        }
         for n in 0..limit {
             let pc = c.pc
             let outcome = try mac30.step(mut c, mut b)
@@ -262,6 +283,9 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
         if !capture.is_empty() {
             std.sys.Fs.write(capture, mac30.screen(b))?
             std.sys.Stdio.write_out("cycles=${b.cycles} floppy_reads=${b.drive.reads} scsi_reads=${b.scsi.reads}\n")?
+        }
+        if !opts.state_save_path.is_empty() {
+            std.sys.Fs.write(opts.state_save_path, mac30.save_state(c, b))?
         }
         if !opts.pram_path.is_empty() {
             let data = if model == .ClassicII || model == .IIsi || model == .LCII || model == .ColorClassic { mac30.egret_save_pram(b.egret) } else { macplus.save_pram(b.rtc) }
@@ -374,6 +398,25 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 if port == 0 || port > 65535 { std.sys.Stdio.eprintln("invalid --serial-tcp port (1..65535)"); return 2 }
                 opts.serial_tcp_port = port
                 args = args.slice(2, args.len())
+            } else if args[0] == "--monitor" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --monitor 12|13"); return 2 }
+                let m = std.num.parse_u64(args[1]) ?? 0
+                if m != 12 && m != 13 { std.sys.Stdio.eprintln("invalid --monitor size (use 12 for 512x384 or 13 for 640x480)"); return 2 }
+                opts.monitor_inches = m
+                args = args.slice(2, args.len())
+            } else if args[0] == "--state" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --state PATH"); return 2 }
+                opts.state_load_path = args[1].clone()
+                opts.state_save_path = args[1].clone()
+                args = args.slice(2, args.len())
+            } else if args[0] == "--save-state" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --save-state PATH"); return 2 }
+                opts.state_save_path = args[1].clone()
+                args = args.slice(2, args.len())
+            } else if args[0] == "--load-state" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --load-state PATH"); return 2 }
+                opts.state_load_path = args[1].clone()
+                args = args.slice(2, args.len())
             } else if args[0] == "--ethernet" {
                 opts.ethernet = true
                 args = args.slice(1, args.len())
@@ -396,7 +439,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             } else if args.len() == 1 && args[0] == "--version" {
                 std.sys.Stdio.write_out("bloodmac $VERSION\n")?
             } else if args.len() == 1 && args[0] == "--help" {
-                std.sys.Stdio.write_out("bloodmac $VERSION\nusage: bloodmac [--model plus|512ke|128k|512k|se|se-fdhd|classic] [--ram 1m|2m|4m|6m|8m|16m] [--pram PATH] [--floppy-overlay PATH] [--swap-floppy PATH] [--scsi PATH] [--scsi-overlay PATH] [--scsi-id N:PATH] [--scsi-cd PATH] [--scsi-cd-id N:PATH] [--serial-loopback|--serial-pty|--serial-tcp PORT] [--ethernet] [--eth-udp LOCAL:REMOTE] [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH | ui-test ROM IMAGE OUTPUT]\n")?
+                std.sys.Stdio.write_out("bloodmac $VERSION\nusage: bloodmac [--model plus|512ke|128k|512k|se|se-fdhd|classic] [--ram 1m|2m|4m|6m|8m|10m|16m] [--monitor 12|13] [--state PATH|--save-state PATH|--load-state PATH] [--pram PATH] [--floppy-overlay PATH] [--swap-floppy PATH] [--scsi PATH] [--scsi-overlay PATH] [--scsi-id N:PATH] [--scsi-cd PATH] [--scsi-cd-id N:PATH] [--serial-loopback|--serial-pty|--serial-tcp PORT] [--ethernet] [--eth-udp LOCAL:REMOTE] [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH | ui-test ROM IMAGE OUTPUT]\n")?
                 std.sys.Stdio.write_out("       bloodmac se30-probe ROM VIDEO_ROM STEPS [PBM [DISK]]\n")?
                 std.sys.Stdio.write_out("       bloodmac se30-play ROM VIDEO_ROM [DISK]\n")?
                 std.sys.Stdio.write_out("       bloodmac mac2-probe ROM VIDEO_ROM STEPS [PPM [DISK]]\n")?

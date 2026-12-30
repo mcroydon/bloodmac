@@ -2,6 +2,8 @@ namespace bloodmac
 
 pub extern service CursorHost {
     fn update(left: f32, top: f32, width: f32, height: f32) = "bloodmac_cursor";
+    fn drop_poll() -> u64 = "bloodmac_drop_poll";
+    fn drop_byte(index: u64) -> u64 = "bloodmac_drop_byte";
 }
 
 pub extern service AudioHost {
@@ -210,6 +212,10 @@ priv trait WindowGuest {
     fn push_serial_rx(mut g: Self, byte: u8);
     fn take_eth_tx(mut g: Self) -> Vec<Vec<u8>>;
     fn push_eth_rx(mut g: Self, frame: [u8]);
+    fn save_snapshot(g: Self) -> Vec<u8>;
+    fn load_snapshot(mut g: Self, data: [u8]) -> bool;
+    fn hard_reset(mut g: Self) fails { macplus.Fault, mac30.Fault };
+    fn current_frame(g: Self) -> u64;
 }
 
 priv struct CompactGuest {
@@ -253,6 +259,12 @@ impl WindowGuest for CompactGuest {
     fn push_serial_rx(mut g: CompactGuest, byte: u8) { macplus.scc_push_rx(mut g.bus.scc, true, byte) }
     fn take_eth_tx(mut _g: CompactGuest) -> Vec<Vec<u8>> { [] }
     fn push_eth_rx(mut _g: CompactGuest, _frame: [u8]) {}
+    fn save_snapshot(g: CompactGuest) -> Vec<u8> { macplus.save_state(g.cpu, g.bus) }
+    fn load_snapshot(mut g: CompactGuest, data: [u8]) -> bool { macplus.load_state(mut g.cpu, mut g.bus, data) }
+    fn hard_reset(mut g: CompactGuest) fails { macplus.Fault, mac30.Fault } {
+        macplus.hard_reset(mut g.cpu, mut g.bus)?
+    }
+    fn current_frame(g: CompactGuest) -> u64 { g.bus.cycles / 130240 }
 }
 
 priv struct Se30Guest {
@@ -325,6 +337,12 @@ impl WindowGuest for Se30Guest {
             g.bus.next_irq_cycle = 0
         }
     }
+    fn save_snapshot(g: Se30Guest) -> Vec<u8> { mac30.save_state(g.cpu, g.bus) }
+    fn load_snapshot(mut g: Se30Guest, data: [u8]) -> bool { mac30.load_state(mut g.cpu, mut g.bus, data) }
+    fn hard_reset(mut g: Se30Guest) fails { macplus.Fault, mac30.Fault } {
+        mac30.hard_reset(mut g.cpu, mut g.bus)?
+    }
+    fn current_frame(g: Se30Guest) -> u64 { g.bus.cycles / 260480 }
 }
 
 pub struct ScsiMount {
@@ -335,6 +353,7 @@ pub struct ScsiMount {
 
 pub struct RunOpts {
     ram_bytes: u64 = 0,
+    monitor_inches: u64 = 0,
     pram_path: str = "",
     overlay_path: str = "",
     scsi_path: str = "",
@@ -347,6 +366,8 @@ pub struct RunOpts {
     eth_local_port: u64 = 0,
     eth_remote_port: u64 = 0,
     swap_disks: Vec<str> = [],
+    state_load_path: str = "",
+    state_save_path: str = "",
 }
 
 priv fn format_window_title(base: str, ram_bytes: u64, has_scsi: bool, has_cd: bool, has_eth: bool, has_serial: bool) -> str {
@@ -428,6 +449,18 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
     }
     b.raster = Vec.filled(21888, 0)
     let c = macplus.reset(mut b)?
+    if !opts.state_load_path.is_empty() {
+        let st = read_optional(opts.state_load_path, 33554432)
+        if !st.is_empty() {
+            if !macplus.load_state(mut c, mut b, st) {
+                std.sys.Stdio.eprintln("failed to load save-state ${opts.state_load_path} (incompatible model, RAM, or version)")
+                return 2
+            }
+        }
+    }
+    let state_path = if !opts.state_save_path.is_empty() { opts.state_save_path.clone() }
+        else if !opts.state_load_path.is_empty() { opts.state_load_path.clone() }
+        else { "bloodmac.state" }
     let base_title = match model {
         .Plus => "Bloodmac — Macintosh Plus",
         .Mac512Ke => "Bloodmac — Macintosh 512Ke",
@@ -443,7 +476,10 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
     let hd = b.drive.high_density
     let guest = CompactGuest { bus: move b, cpu: move c }
     let swaps = load_swap_disks(opts.swap_disks, model.has_superdrive(), model.disk_size())
-    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, 512, 342, swaps, serial_live, false)?
+    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, 512, 342, swaps, serial_live, false, model.has_superdrive(), model.disk_size(), state_path)?
+    if !opts.state_save_path.is_empty() {
+        std.sys.Fs.write(opts.state_save_path, guest.save_snapshot())?
+    }
     if !opts.pram_path.is_empty() { std.sys.Fs.write(opts.pram_path, macplus.save_pram(guest.bus.rtc))? }
     if !opts.overlay_path.is_empty() && guest.bus.drive.dirty {
         std.sys.Fs.write(opts.overlay_path, macplus.export_overlay(guest.bus.drive, disk))?
@@ -468,6 +504,10 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
     }
     if !mac30.set_ram(mut b, opts.ram_bytes) {
         std.sys.Stdio.eprintln("RAM size is not valid for selected 68030 model (use 2m/4m/6m on Classic II; 2m/4m/6m/8m/10m on LC II/Color Classic; 4m/8m/16m on SE/30, Mac II, IIcx, IIx, IIci, IIsi)")
+        return 2
+    }
+    if !mac30.set_monitor(mut b, opts.monitor_inches) {
+        std.sys.Stdio.eprintln("invalid --monitor option for selected model (use --monitor 12 or --monitor 13 on LC II)")
         return 2
     }
     let pram_in = read_optional(opts.pram_path, 4096)
@@ -502,6 +542,18 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
         }
     }
     let c = mac30.reset(b)?
+    if !opts.state_load_path.is_empty() {
+        let st = read_optional(opts.state_load_path, 33554432)
+        if !st.is_empty() {
+            if !mac30.load_state(mut c, mut b, st) {
+                std.sys.Stdio.eprintln("failed to load save-state ${opts.state_load_path} (incompatible model, RAM, or version)")
+                return 2
+            }
+        }
+    }
+    let state_path = if !opts.state_save_path.is_empty() { opts.state_save_path.clone() }
+        else if !opts.state_load_path.is_empty() { opts.state_load_path.clone() }
+        else { "bloodmac.state" }
     let hd = b.drive.high_density
     let gw = mac30.display_width(b)
     let gh = mac30.display_height(b)
@@ -521,7 +573,10 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
     let title = format_window_title(base_title, b.ram.len(), b.scsi.has_targets, has_cd, b.eth.enabled, serial_live)
     let guest = Se30Guest { bus: move b, cpu: move c }
     let swaps = load_swap_disks(opts.swap_disks, model != .MacII, 819200)
-    let rc = play_window(mut guest, title, check, hd, false, true, gw, gh, swaps, serial_live, eth_live)?
+    let rc = play_window(mut guest, title, check, hd, false, true, gw, gh, swaps, serial_live, eth_live, model != .MacII, 819200, state_path)?
+    if !opts.state_save_path.is_empty() {
+        std.sys.Fs.write(opts.state_save_path, guest.save_snapshot())?
+    }
     if !opts.pram_path.is_empty() {
         let data = if model == .ClassicII || model == .IIsi || model == .LCII || model == .ColorClassic { mac30.egret_save_pram(guest.bus.egret) } else { macplus.save_pram(guest.bus.rtc) }
         std.sys.Fs.write(opts.pram_path, data)?
@@ -552,7 +607,7 @@ priv fn load_swap_disks(paths: [str], superdrive: bool, base_size: u64) -> Vec<V
     out
 }
 
-priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64, swaps: [Vec<u8>], serial_live: bool, eth_live: bool) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64, swaps: [Vec<u8>], serial_live: bool, eth_live: bool, superdrive: bool, base_disk_size: u64, state_path: str) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let init_scale: f32 = if guest_w > 512 { 1.5 } else { 2.0 }
     let init_w = guest_w.to_f32() * init_scale
     let init_h = guest_h.to_f32() * init_scale
@@ -569,11 +624,12 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
     let events = Vec.filled(128, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let p = Pointer { buttons: [] }
     let held: u64 = 0
-    let frame: u64 = 0
+    let frame: u64 = guest.current_frame()
     let hd_check = !check.is_empty() && high_density
     let early_check = !check.is_empty() && early
     let deadline = std.perf.now_ns()
-    let turbo = true
+    let turbo = frame < 4400
+    if !turbo && check.is_empty() { guest.set_audio_capture(true) }
     let swap_idx: u64 = 0
     let empty_frames: u64 = 0
     let had_disk = !guest.drive_empty()
@@ -631,6 +687,41 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                     for pi in 0..n { paste_queue.push(HostIo.paste_byte(pi).to_u8()) }
                     continue
                 }
+                // F5 (96): save instant snapshot to state_path.
+                if e.kind == 7 && e.b == 96 {
+                    let w = try std.sys.Fs.write(state_path, guest.save_snapshot())
+                    if w is .Ok(_) { std.sys.Stdio.eprintln("saved snapshot to $state_path") }
+                    else { std.sys.Stdio.eprintln("warning: failed to save snapshot to $state_path") }
+                    continue
+                }
+                // F9 (101): restore instant snapshot from state_path.
+                if e.kind == 7 && e.b == 101 {
+                    let st = read_optional(state_path, 33554432)
+                    if !st.is_empty() && guest.load_snapshot(st) {
+                        frame = guest.current_frame()
+                        p.buttons.clear(); p.active = false; p.pressed = false
+                        for code in 0..64 { guest.key(mut held, code, false) }
+                        turbo = frame < 4400
+                        guest.set_audio_capture(!turbo)
+                        deadline = std.perf.now_ns()
+                        std.sys.Stdio.eprintln("restored snapshot from $state_path")
+                    } else {
+                        std.sys.Stdio.eprintln("warning: could not restore snapshot from $state_path")
+                    }
+                    continue
+                }
+                // Cmd+Shift+R (15 with mods 3): hard reset machine (preserving PRAM and disks).
+                if e.kind == 7 && e.b == 15 && (e.mods & 3) == 3 {
+                    guest.hard_reset()?
+                    frame = 0
+                    p.buttons.clear(); p.active = false; p.pressed = false
+                    for code in 0..64 { guest.key(mut held, code, false) }
+                    turbo = true
+                    guest.set_audio_capture(false)
+                    deadline = std.perf.now_ns()
+                    std.sys.Stdio.eprintln("hard reset Macintosh")
+                    continue
+                }
                 guest.key(mut held, 55, (e.mods & 1) != 0)
                 guest.key(mut held, 56, (e.mods & 2) != 0)
                 guest.key(mut held, 58, (e.mods & 4) != 0)
@@ -644,7 +735,30 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
         }
         if std.perf.now_ns() < deadline && !turbo { continue }
         if !sh.is_open() { return 0 }
-        if check.is_empty() { CursorHost.update(d.left, d.top, d.w, d.h) }
+        if check.is_empty() {
+            CursorHost.update(d.left, d.top, d.w, d.h)
+            let drop_len = CursorHost.drop_poll()
+            if drop_len > 0 {
+                let drop_bytes: Vec<u8> = Vec.with_capacity<u8>(drop_len)
+                for di in 0..drop_len { drop_bytes.push(CursorHost.drop_byte(di).to_u8()) }
+                let decoded = try std.text.from_utf8_slice(drop_bytes.view_of())
+                if decoded is .Ok(drop_path) {
+                    let loaded: Option<Vec<u8>> = try read_floppy(drop_path)
+                    if loaded is .Some(raw) {
+                        if raw.len() == base_disk_size || (superdrive && raw.len() == 1474560) {
+                            guest.insert_floppy(raw)
+                            had_disk = true
+                            empty_frames = 0
+                            std.sys.Stdio.eprintln("inserted dropped floppy: $drop_path")
+                        } else {
+                            std.sys.Stdio.eprintln("ignoring dropped file $drop_path: incompatible floppy size")
+                        }
+                    } else {
+                        std.sys.Stdio.eprintln("ignoring dropped file $drop_path: not a valid floppy image")
+                    }
+                }
+            }
+        }
         // The optional UI regression drives the same mouse and key queues
         // without relying on desktop automation or guest memory writes.
         let open_disk = frame == (if hd_check { 7000 } else { 4600 })

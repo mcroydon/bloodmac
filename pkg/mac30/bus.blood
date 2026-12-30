@@ -562,6 +562,7 @@ pub fn interrupt_level(mut b: Bus) -> u64 {
         else if has_toby(b.model) && irq { b.via2_timers.flags |= 2 }
     }
     schedule_irq(mut b)
+    if macplus.scc_irq_active(b.scc) { return 4 }
     if has_rbv(b.model) {
         if rbv_irq_active(b.rbv) { 2 }
         else if (b.via1_timers.flags & b.via1_ier) != 0 { 1 }
@@ -628,12 +629,14 @@ pub fn screen(b: Bus) -> Vec<u8> {
 }
 
 pub fn display_width(b: Bus) -> u64 {
-    if has_toby(b.model) || has_vdac(b.model) { 640 } else { 512 }
+    if has_toby(b.model) || has_vdac(b.model) { 640 }
+    else if has_ariel(b.model) { v8_width(b.rbv) }
+    else { 512 }
 }
 
 pub fn display_height(b: Bus) -> u64 {
     if has_toby(b.model) || has_vdac(b.model) { 480 }
-    else if has_ariel(b.model) { 384 }
+    else if has_ariel(b.model) { v8_height(b.rbv) }
     else { 342 }
 }
 
@@ -705,6 +708,15 @@ pub fn set_ram(mut b: Bus, ram_bytes: u64) -> bool {
     if !b.model.valid_ram(ram_bytes) { return false }
     if b.ram.len() != ram_bytes { b.ram = Vec.filled(ram_bytes, 0) }
     true
+}
+
+pub fn set_monitor(mut b: Bus, inches: u64) -> bool {
+    if inches == 0 { return true }
+    if b.model == .LCII {
+        if inches == 12 { b.rbv.mon_sense = 2; return true }
+        if inches == 13 { b.rbv.mon_sense = 6; return true }
+    }
+    false
 }
 
 pub fn classic2(move rom: Vec<u8>) -> Bus fails { Fault } {
@@ -1098,6 +1110,7 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
         }
         if (io & 0x3e000) == 0x04000 {
             let _ = macplus.scc_access(mut b.scc, addr, true, value & 255)
+            if macplus.scc_irq_active(b.scc) { b.next_irq_cycle = 0 }
             return
         }
         if (io & 0x3e000) == 0x14000 {

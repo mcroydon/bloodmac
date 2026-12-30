@@ -9,6 +9,10 @@ pub struct Scc {
     master: u64 = 0,
     dcd: u64 = 0,
     pending: u64 = 0,
+    tx_pending: u64 = 0,
+    rx_pending: u64 = 0,
+    hunt: u64 = 0,
+    tx_underrun: u64 = 3,
     rx_a: Vec<u8> = [],
     rx_b: Vec<u8> = [],
     tx_a: Vec<u8> = [],
@@ -20,11 +24,26 @@ pub fn new_scc() -> Scc {
     Scc { registers: Vec.filled(32, 0) }
 }
 
+pub fn scc_irq_active(s: Scc) -> bool {
+    if (s.master & 8) == 0 { return false }
+    let wr1_b = s.registers[1].to_u64()
+    let wr1_a = s.registers[17].to_u64()
+    let b_ext = (s.pending & 1) != 0 && (wr1_b & 1) != 0
+    let a_ext = (s.pending & 2) != 0 && (wr1_a & 1) != 0
+    let b_tx = (s.tx_pending & 1) != 0 && (wr1_b & 2) != 0
+    let a_tx = (s.tx_pending & 2) != 0 && (wr1_a & 2) != 0
+    let b_rx = (s.rx_pending & 1) != 0 && (wr1_b & 0x18) != 0
+    let a_rx = (s.rx_pending & 2) != 0 && (wr1_a & 0x18) != 0
+    b_ext || a_ext || b_tx || a_tx || b_rx || a_rx
+}
+
 pub fn scc_push_rx(mut s: Scc, channel_a: bool, byte: u8) {
     if channel_a {
         if s.rx_a.len() < 4096 { s.rx_a.push(byte) }
+        if (s.registers[17].to_u64() & 0x18) != 0 { s.rx_pending |= 2 }
     } else {
         if s.rx_b.len() < 4096 { s.rx_b.push(byte) }
+        if (s.registers[1].to_u64() & 0x18) != 0 { s.rx_pending |= 1 }
     }
 }
 
@@ -55,29 +74,45 @@ pub fn scc_access(mut s: Scc, addr: u64, write: bool, value: u64) -> u64 {
                     if !s.rx_b.is_empty() { 1 } else { 0 }
                 }
                 let dcd_bit: u64 = if (s.dcd & channel) != 0 { 8 } else { 0 }
-                4 | dcd_bit | rx_avail
+                let sdlc = (s.registers[base + 4].to_u64() & 0x30) == 0x20
+                let hunt_bit: u64 = if (s.hunt & channel) != 0 { 0x10 } else { 0 }
+                let underrun_bit: u64 = if sdlc && (s.tx_underrun & channel) != 0 { 0x40 } else { 0 }
+                if sdlc && (s.tx_underrun & channel) == 0 { s.tx_underrun |= channel }
+                4 | dcd_bit | rx_avail | hunt_bit | underrun_bit
             },
             1 => 1, // RR1: all sent
             2 => if base != 0 { s.registers[2].to_u64() }
-                else if (s.pending & 2) != 0 { 10 } else if (s.pending & 1) != 0 { 2 } else { 6 },
-            3 => if base == 0 { 0 } else { (s.pending & 1) | ((s.pending & 2) << 2) },
+                else if (s.rx_pending & 2) != 0 { 12 }
+                else if (s.tx_pending & 2) != 0 { 8 }
+                else if (s.pending & 2) != 0 { 10 }
+                else if (s.rx_pending & 1) != 0 { 4 }
+                else if (s.tx_pending & 1) != 0 { 0 }
+                else if (s.pending & 1) != 0 { 2 }
+                else { 6 },
+            3 => if base == 0 { 0 } else {
+                (s.pending & 1) | ((s.tx_pending & 1) << 1) | ((s.rx_pending & 1) << 2) |
+                ((s.pending & 2) << 2) | ((s.tx_pending & 2) << 3) | ((s.rx_pending & 2) << 4)
+            },
             8 => {
                 if is_a {
-                    if s.rx_a.is_empty() { 0 } else {
+                    if s.rx_a.is_empty() { s.rx_pending &= 1; 0 } else {
                         let b = s.rx_a[0].to_u64()
                         for i in 1..s.rx_a.len() { s.rx_a[i - 1] = s.rx_a[i] }
                         let _ = s.rx_a.pop() ?? 0
+                        if s.rx_a.is_empty() { s.rx_pending &= 1 }
                         b
                     }
                 } else {
-                    if s.rx_b.is_empty() { 0 } else {
+                    if s.rx_b.is_empty() { s.rx_pending &= 2; 0 } else {
                         let b = s.rx_b[0].to_u64()
                         for i in 1..s.rx_b.len() { s.rx_b[i - 1] = s.rx_b[i] }
                         let _ = s.rx_b.pop() ?? 0
+                        if s.rx_b.is_empty() { s.rx_pending &= 2 }
                         b
                     }
                 }
             },
+            10 => 0,
             12 => s.registers[base + 12].to_u64(),
             13 => s.registers[base + 13].to_u64(),
             15 => s.registers[base + 15].to_u64() & 0xfa,
@@ -85,24 +120,40 @@ pub fn scc_access(mut s: Scc, addr: u64, write: bool, value: u64) -> u64 {
         }
     }
     if reg == 0 {
-        if (value & 56) == 16 { s.pending &= 3 ^ channel }
+        let cmd = value & 56
+        if cmd == 16 { s.pending &= 3 ^ channel }
+        else if cmd == 40 { s.tx_pending &= 3 ^ channel }
+        if (value & 0xc0) == 0xc0 { s.tx_underrun &= 3 ^ channel }
         s.pointer = value & 7
-        if (value & 56) == 8 { s.pointer |= 8 }
+        if cmd == 8 { s.pointer |= 8 }
     } else if reg == 8 {
         let b = (value & 255).to_u8()
         let local_loop = s.loopback || (s.registers[base + 14].to_u64() & 16) != 0
         if is_a {
             if s.tx_a.len() < 4096 { s.tx_a.push(b) }
-            if local_loop && s.rx_a.len() < 4096 { s.rx_a.push(b) }
+            if local_loop && s.rx_a.len() < 4096 {
+                s.rx_a.push(b)
+                if (s.registers[17].to_u64() & 0x18) != 0 { s.rx_pending |= 2 }
+            }
         } else {
             if s.tx_b.len() < 4096 { s.tx_b.push(b) }
-            if local_loop && s.rx_b.len() < 4096 { s.rx_b.push(b) }
+            if local_loop && s.rx_b.len() < 4096 {
+                s.rx_b.push(b)
+                if (s.registers[1].to_u64() & 0x18) != 0 { s.rx_pending |= 1 }
+            }
         }
+        s.tx_underrun |= channel
+        if (s.registers[base + 1].to_u64() & 2) != 0 { s.tx_pending |= channel }
     } else if reg == 9 {
         for ch in 0..2 {
             if (value & (64 << ch)) != 0 {
                 for i in 0..16 { s.registers[16 * ch + i] = 0 }
-                s.pending &= 3 ^ (1 << ch)
+                let ch_bit: u64 = 1 << ch
+                s.pending &= 3 ^ ch_bit
+                s.tx_pending &= 3 ^ ch_bit
+                s.rx_pending &= 3 ^ ch_bit
+                s.hunt &= 3 ^ ch_bit
+                s.tx_underrun |= ch_bit
                 if ch == 0 { s.rx_b.clear(); s.tx_b.clear() }
                 else { s.rx_a.clear(); s.tx_a.clear() }
             }
@@ -111,6 +162,11 @@ pub fn scc_access(mut s: Scc, addr: u64, write: bool, value: u64) -> u64 {
     } else {
         let index = if reg == 2 { 2 } else { base + reg }
         s.registers[index] = value.to_u8()
+        if reg == 3 && (value & 0x10) != 0 { s.hunt |= channel }
+        if reg == 4 {
+            if (value & 0x30) == 0x20 { s.hunt |= channel } else { s.hunt &= 3 ^ channel }
+        }
+        if reg == 1 && (value & 2) == 0 { s.tx_pending &= 3 ^ channel }
     }
     0
 }

@@ -92,19 +92,28 @@ sh scripts/build.sh
 
 Optional device flags before any subcommand: `--ram 1m|2m|4m|6m|8m|10m|16m`
 (configurable RAM: 1/2/4m on Plus/SE/Classic, 2/4/6m on Classic II, 2/4/6/8/10m
-on LC II/Color Classic, 4/8/16m on SE/30/Mac II/IIcx/IIx/IIci/IIsi), `--pram PATH` (persistent 256-byte PRAM), `--floppy-overlay PATH`
+on LC II/Color Classic, 4/8/16m on SE/30/Mac II/IIcx/IIx/IIci/IIsi), `--monitor 12|13`
+(12" 512×384 16bpp or 13" 640×480 8bpp display on LC II), `--state PATH` /
+`--save-state PATH` / `--load-state PATH` (instant bit-exact machine snapshots),
+`--pram PATH` (persistent 256-byte PRAM), `--floppy-overlay PATH`
 (non-destructive writable GCR/MFM sector diff overlay), `--swap-floppy PATH`
 (repeatable runtime floppy swap via F12, Cmd+Opt+E, or guest eject),
-`--scsi PATH` (SCSI ID 0 hard disk image up to 256 MiB), `--scsi-overlay PATH`
+`--scsi PATH` (SCSI ID 0 hard disk image up to 256 MiB — raw unpartitioned HFS
+`.dsk`/`.img` volumes are auto-wrapped in memory with an Apple Partition Map and
+clean-room MIT 68000 SCSI boot driver), `--scsi-overlay PATH`
 (non-destructive writable SCSI 512-byte diff overlay), `--scsi-id N:PATH`
 (attach additional SCSI hard disks on IDs 0–6), `--scsi-cd PATH` /
 `--scsi-cd-id N:PATH` (AppleCD SC / Sony CDU-8003A SCSI CD-ROM target, default
 ID 3), `--serial-loopback` / `--serial-pty` / `--serial-tcp PORT` (Z8530 SCC
-Modem port loopback, macOS PTY, or `127.0.0.1` TCP bridge), and `--ethernet` /
-`--eth-udp LOCAL:REMOTE` (NuBus Slot A DP8390 Ethernet card on IIcx/IIci with
-optional `127.0.0.1` UDP packet bridge). Press `F11` or `Cmd+Shift+V` to paste
-host clipboard ASCII text into the guest. Raw and Disk Copy 4.2 (`.image`)
-floppy images are accepted transparently.
+Modem port loopback, macOS PTY, or `127.0.0.1` TCP bridge; Level 4 SCC
+interrupts and SDLC LocalTalk handshaking allow unmodified System 7.1–7.5.5
+disks to boot with AppleTalk active), and `--ethernet` /
+`--eth-udp LOCAL:REMOTE` (NuBus Slot A DP8390 Ethernet card on Mac II/IIx/IIcx/IIci/IIsi
+with optional `127.0.0.1` UDP packet bridge). In the interactive window, press
+`F5` / `F9` to quick-save / quick-restore snapshots, `Cmd+Shift+R` for a hard
+reset (preserving PRAM and mounted disks), `F11` or `Cmd+Shift+V` to paste host
+clipboard ASCII text into the guest, or drag and drop a raw or Disk Copy 4.2
+(`.image`) floppy file onto the window to insert it immediately.
 
 Use Blood 0.0.26 on Apple Silicon with macOS 15+ and Clang 16+.
 `blood pkg fetch` installs the locked dependencies before the frozen build.

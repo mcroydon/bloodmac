@@ -1,0 +1,308 @@
+namespace macplus
+
+// Pure caps: [] machine save-state serializer/deserializer ("BMST" v1).
+// Shared peripheral helpers are public so pkg/mac30/state.blood can reuse them.
+
+pub struct StateWriter {
+    buf: Vec<u8>,
+}
+
+pub fn new_state_writer(cap: u64) -> StateWriter {
+    StateWriter { buf: Vec.with_capacity<u8>(cap) }
+}
+
+pub fn sw_u8(mut w: StateWriter, v: u8) { w.buf.push(v) }
+pub fn sw_bool(mut w: StateWriter, v: bool) { w.buf.push(if v { 1 } else { 0 }) }
+
+pub fn sw_u32(mut w: StateWriter, v: u64) {
+    w.buf.push(((v >> 24) & 255).to_u8())
+    w.buf.push(((v >> 16) & 255).to_u8())
+    w.buf.push(((v >> 8) & 255).to_u8())
+    w.buf.push((v & 255).to_u8())
+}
+
+pub fn sw_u64(mut w: StateWriter, v: u64) {
+    sw_u32(mut w, v >> 32)
+    sw_u32(mut w, v & 0xffffffff)
+}
+
+pub fn sw_i64(mut w: StateWriter, v: i64) {
+    sw_u64(mut w, v.to_u64())
+}
+
+pub fn sw_bytes(mut w: StateWriter, data: [u8]) {
+    sw_u32(mut w, data.len())
+    w.buf.reserve(data.len())
+    for b in data { w.buf.push(b) }
+}
+
+@derive(Copy)
+pub struct StateReader {
+    pos: u64 = 0,
+    ok: bool = true,
+}
+
+pub fn sr_u8(mut r: StateReader, data: [u8]) -> u8 {
+    if !r.ok || r.pos >= data.len() { r.ok = false; return 0 }
+    let v = data[r.pos]
+    r.pos += 1
+    v
+}
+
+pub fn sr_bool(mut r: StateReader, data: [u8]) -> bool {
+    sr_u8(mut r, data) != 0
+}
+
+pub fn sr_u32(mut r: StateReader, data: [u8]) -> u64 {
+    if !r.ok || r.pos + 4 > data.len() { r.ok = false; return 0 }
+    let v = (data[r.pos].to_u64() << 24) | (data[r.pos + 1].to_u64() << 16) |
+        (data[r.pos + 2].to_u64() << 8) | data[r.pos + 3].to_u64()
+    r.pos += 4
+    v
+}
+
+pub fn sr_u64(mut r: StateReader, data: [u8]) -> u64 {
+    let hi = sr_u32(mut r, data)
+    let lo = sr_u32(mut r, data)
+    (hi << 32) | lo
+}
+
+pub fn sr_i64(mut r: StateReader, data: [u8]) -> i64 {
+    sr_u64(mut r, data).to_i64()
+}
+
+pub fn sr_copy_exact(mut r: StateReader, data: [u8], mut dst: Vec<u8>) {
+    let n = sr_u32(mut r, data)
+    if !r.ok || n != dst.len() || r.pos + n > data.len() { r.ok = false; return }
+    for i in 0..n { dst[i] = data[r.pos + i] }
+    r.pos += n
+}
+
+pub fn sr_read_vec(mut r: StateReader, data: [u8], max_len: u64) -> Vec<u8> {
+    let n = sr_u32(mut r, data)
+    if !r.ok || n > max_len || r.pos + n > data.len() { r.ok = false; return [] }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n { out.push(data[r.pos + i]) }
+    r.pos += n
+    out
+}
+
+pub fn save_via_state(mut w: StateWriter, v: Via) {
+    sw_u64(mut w, v.output_a); sw_u64(mut w, v.direction_a)
+    sw_u64(mut w, v.output_b); sw_u64(mut w, v.direction_b); sw_u64(mut w, v.inputs_b)
+    sw_u64(mut w, v.ier); sw_u64(mut w, v.ifr); sw_u64(mut w, v.pcr); sw_u64(mut w, v.acr)
+    sw_u64(mut w, v.shift); sw_u64(mut w, v.t2_low); sw_u64(mut w, v.t2_deadline)
+    sw_bool(mut w, v.t2_armed); sw_u64(mut w, v.t1_latch); sw_u64(mut w, v.t1_deadline)
+    sw_bool(mut w, v.t1_armed); sw_u64(mut w, v.last_cycle)
+}
+
+pub fn load_via_state(mut r: StateReader, data: [u8], mut v: Via) {
+    v.output_a = sr_u64(mut r, data); v.direction_a = sr_u64(mut r, data)
+    v.output_b = sr_u64(mut r, data); v.direction_b = sr_u64(mut r, data); v.inputs_b = sr_u64(mut r, data)
+    v.ier = sr_u64(mut r, data); v.ifr = sr_u64(mut r, data); v.pcr = sr_u64(mut r, data); v.acr = sr_u64(mut r, data)
+    v.shift = sr_u64(mut r, data); v.t2_low = sr_u64(mut r, data); v.t2_deadline = sr_u64(mut r, data)
+    v.t2_armed = sr_bool(mut r, data); v.t1_latch = sr_u64(mut r, data); v.t1_deadline = sr_u64(mut r, data)
+    v.t1_armed = sr_bool(mut r, data); v.last_cycle = sr_u64(mut r, data)
+}
+
+pub fn save_rtc_state(mut w: StateWriter, rtc: Rtc) {
+    sw_bytes(mut w, rtc.pram.view_of())
+    sw_u64(mut w, rtc.seconds); sw_u64(mut w, rtc.epoch_cycle); sw_bool(mut w, rtc.protected)
+    sw_u64(mut w, rtc.pins); sw_u64(mut w, rtc.bit_count); sw_u64(mut w, rtc.shift)
+    sw_u64(mut w, rtc.command); sw_u64(mut w, rtc.address); sw_u64(mut w, rtc.data_out)
+    sw_bool(mut w, rtc.reading); sw_u64(mut w, rtc.transactions)
+}
+
+pub fn load_rtc_state(mut r: StateReader, data: [u8], mut rtc: Rtc) {
+    sr_copy_exact(mut r, data, mut rtc.pram)
+    rtc.seconds = sr_u64(mut r, data); rtc.epoch_cycle = sr_u64(mut r, data); rtc.protected = sr_bool(mut r, data)
+    rtc.pins = sr_u64(mut r, data); rtc.bit_count = sr_u64(mut r, data); rtc.shift = sr_u64(mut r, data)
+    rtc.command = sr_u64(mut r, data); rtc.address = sr_u64(mut r, data); rtc.data_out = sr_u64(mut r, data)
+    rtc.reading = sr_bool(mut r, data); rtc.transactions = sr_u64(mut r, data)
+}
+
+pub fn save_scc_state(mut w: StateWriter, s: Scc) {
+    sw_bytes(mut w, s.registers.view_of())
+    sw_u64(mut w, s.pointer); sw_u64(mut w, s.master); sw_u64(mut w, s.dcd)
+    sw_u64(mut w, s.pending); sw_u64(mut w, s.tx_pending); sw_u64(mut w, s.rx_pending)
+    sw_u64(mut w, s.hunt); sw_u64(mut w, s.tx_underrun)
+}
+
+pub fn load_scc_state(mut r: StateReader, data: [u8], mut s: Scc) {
+    sr_copy_exact(mut r, data, mut s.registers)
+    s.pointer = sr_u64(mut r, data); s.master = sr_u64(mut r, data); s.dcd = sr_u64(mut r, data)
+    s.pending = sr_u64(mut r, data); s.tx_pending = sr_u64(mut r, data); s.rx_pending = sr_u64(mut r, data)
+    s.hunt = sr_u64(mut r, data); s.tx_underrun = sr_u64(mut r, data)
+    s.rx_a.clear(); s.rx_b.clear(); s.tx_a.clear(); s.tx_b.clear()
+}
+
+pub fn save_adb_state(mut w: StateWriter, a: Adb) {
+    sw_u64(mut w, a.state); sw_u64(mut w, a.command); sw_u64(mut w, a.phase)
+    sw_u64(mut w, a.due); sw_u64(mut w, a.bus_due); sw_u64(mut w, a.poll_due); sw_u64(mut w, a.autopoll)
+    sw_bytes(mut w, a.response.view_of())
+    sw_u64(mut w, a.pos); sw_bool(mut w, a.timeout); sw_bool(mut w, a.srq); sw_bool(mut w, a.interrupt)
+    sw_u64(mut w, a.keyboard_address); sw_u64(mut w, a.mouse_address)
+    sw_u64(mut w, a.listen_first); sw_u64(mut w, a.listen_count)
+    sw_i64(mut w, a.dx); sw_i64(mut w, a.dy); sw_bool(mut w, a.button); sw_bool(mut w, a.mouse_pending)
+}
+
+pub fn load_adb_state(mut r: StateReader, data: [u8], mut a: Adb) {
+    a.state = sr_u64(mut r, data); a.command = sr_u64(mut r, data); a.phase = sr_u64(mut r, data)
+    a.due = sr_u64(mut r, data); a.bus_due = sr_u64(mut r, data); a.poll_due = sr_u64(mut r, data); a.autopoll = sr_u64(mut r, data)
+    a.response = sr_read_vec(mut r, data, 64)
+    a.pos = sr_u64(mut r, data); a.timeout = sr_bool(mut r, data); a.srq = sr_bool(mut r, data); a.interrupt = sr_bool(mut r, data)
+    a.keyboard_address = sr_u64(mut r, data); a.mouse_address = sr_u64(mut r, data)
+    a.listen_first = sr_u64(mut r, data); a.listen_count = sr_u64(mut r, data)
+    a.dx = sr_i64(mut r, data); a.dy = sr_i64(mut r, data); a.button = sr_bool(mut r, data); a.mouse_pending = sr_bool(mut r, data)
+}
+
+pub fn save_floppy_state(mut w: StateWriter, iwm: Iwm, swim: Swim, d: Drive) {
+    sw_u64(mut w, iwm.lines); sw_u64(mut w, iwm.mode)
+    sw_u64(mut w, swim.sequence); sw_u64(mut w, swim.mode); sw_u64(mut w, swim.phase)
+    sw_u64(mut w, swim.setup); sw_u64(mut w, swim.error)
+    for i in 0..16 { sw_u8(mut w, swim.params[i]) }
+    sw_u64(mut w, swim.parameter); sw_u64(mut w, swim.hold); sw_u64(mut w, swim.position)
+    sw_bool(mut w, swim.synced); sw_u64(mut w, swim.crc); sw_u64(mut w, swim.first)
+    sw_u64(mut w, swim.second); sw_u64(mut w, swim.count); sw_u64(mut w, swim.last_sector)
+    sw_u64(mut w, d.pwm_sum); sw_u64(mut w, d.pwm_count); sw_u64(mut w, d.rpm)
+    sw_u64(mut w, d.filtered_rpm); sw_u64(mut w, d.tach_phase); sw_u64(mut w, d.tach_at)
+    sw_u64(mut w, d.track); sw_bool(mut w, d.down); sw_bool(mut w, d.motor); sw_bool(mut w, d.switched); sw_bool(mut w, d.mfm)
+    sw_u64(mut w, d.ready); sw_u64(mut w, d.stepped); sw_u64(mut w, d.start)
+    sw_u64(mut w, d.consumed); sw_u64(mut w, d.reads); sw_u64(mut w, d.writes)
+}
+
+pub fn load_floppy_state(mut r: StateReader, data: [u8], mut iwm: Iwm, mut swim: Swim, mut d: Drive) {
+    iwm.lines = sr_u64(mut r, data); iwm.mode = sr_u64(mut r, data)
+    swim.sequence = sr_u64(mut r, data); swim.mode = sr_u64(mut r, data); swim.phase = sr_u64(mut r, data)
+    swim.setup = sr_u64(mut r, data); swim.error = sr_u64(mut r, data)
+    for i in 0..16 { swim.params[i] = sr_u8(mut r, data) }
+    swim.parameter = sr_u64(mut r, data); swim.hold = sr_u64(mut r, data); swim.position = sr_u64(mut r, data)
+    swim.synced = sr_bool(mut r, data); swim.crc = sr_u64(mut r, data); swim.first = sr_u64(mut r, data)
+    swim.second = sr_u64(mut r, data); swim.count = sr_u64(mut r, data); swim.last_sector = sr_u64(mut r, data)
+    swim.wr_state = 0; swim.wr_pos = 0
+    d.pwm_sum = sr_u64(mut r, data); d.pwm_count = sr_u64(mut r, data); d.rpm = sr_u64(mut r, data)
+    d.filtered_rpm = sr_u64(mut r, data); d.tach_phase = sr_u64(mut r, data); d.tach_at = sr_u64(mut r, data)
+    d.track = sr_u64(mut r, data); d.down = sr_bool(mut r, data); d.motor = sr_bool(mut r, data); d.switched = sr_bool(mut r, data); d.mfm = sr_bool(mut r, data)
+    d.ready = sr_u64(mut r, data); d.stepped = sr_u64(mut r, data); d.start = sr_u64(mut r, data)
+    d.consumed = sr_u64(mut r, data); d.reads = sr_u64(mut r, data); d.writes = sr_u64(mut r, data)
+}
+
+priv fn model_id(m: Model) -> u64 {
+    match m {
+        .Plus => 1,
+        .Mac512Ke => 2,
+        .Mac128K => 3,
+        .Mac512K => 4,
+        .SE => 5,
+        .SeFdhd => 6,
+        .Classic => 7,
+    }
+}
+
+pub fn save_state(c: Cpu, b: Bus) -> Vec<u8> {
+    let w = new_state_writer(b.ram.len() + b.raster.len() + 2048)
+    // Header: "BMST", version=1, kind=1 (macplus), model_id
+    sw_u8(mut w, 66); sw_u8(mut w, 77); sw_u8(mut w, 83); sw_u8(mut w, 84)
+    sw_u32(mut w, 1)
+    sw_u32(mut w, 1)
+    sw_u32(mut w, model_id(b.model))
+    for i in 0..8 { sw_u64(mut w, c.d[i]) }
+    for i in 0..8 { sw_u64(mut w, c.a[i]) }
+    sw_u64(mut w, c.sr); sw_u64(mut w, c.inactive_sp); sw_u64(mut w, c.pc)
+    sw_u64(mut w, c.ir); sw_u64(mut w, c.next_word); sw_bool(mut w, c.stopped)
+    sw_bool(mut w, b.overlay); sw_u64(mut w, b.cycles)
+    sw_u64(mut w, b.video_wait); sw_u64(mut w, b.vpa_wait)
+    sw_u64(mut w, b.frame_start); sw_u64(mut w, b.frame_end)
+    sw_u64(mut w, b.line_start); sw_u64(mut w, b.line_end)
+    sw_u64(mut w, b.next_vblank); sw_u64(mut w, b.next_sec); sw_u64(mut w, b.via_next_event)
+    sw_u64(mut w, b.next_fetch); sw_u64(mut w, b.fetch_index)
+    sw_u64(mut w, b.latch); sw_u64(mut w, b.ipl); sw_bool(mut w, b.level7_pending)
+    sw_u64(mut w, b.scc_resets); sw_u64(mut w, b.key_due); sw_u64(mut w, b.key_reply)
+    sw_u64(mut w, b.next_sample)
+    save_via_state(mut w, b.via)
+    save_rtc_state(mut w, b.rtc)
+    save_scc_state(mut w, b.scc)
+    save_adb_state(mut w, b.adb)
+    save_floppy_state(mut w, b.iwm, b.swim, b.drive)
+    sw_bytes(mut w, b.ram.view_of())
+    sw_bytes(mut w, b.raster.view_of())
+    move w.buf
+}
+
+pub fn load_state(mut c: Cpu, mut b: Bus, data: [u8]) -> bool {
+    let r = StateReader {}
+    if data.len() < 16 || data[0] != 66 || data[1] != 77 || data[2] != 83 || data[3] != 84 { return false }
+    r.pos = 4
+    let ver = sr_u32(mut r, data)
+    let kind = sr_u32(mut r, data)
+    let mid = sr_u32(mut r, data)
+    if !r.ok || ver != 1 || kind != 1 || mid != model_id(b.model) { return false }
+    for i in 0..8 { c.d[i] = sr_u64(mut r, data) }
+    for i in 0..8 { c.a[i] = sr_u64(mut r, data) }
+    c.sr = sr_u64(mut r, data); c.inactive_sp = sr_u64(mut r, data); c.pc = sr_u64(mut r, data)
+    c.ir = sr_u64(mut r, data); c.next_word = sr_u64(mut r, data); c.stopped = sr_bool(mut r, data)
+    b.overlay = sr_bool(mut r, data); b.cycles = sr_u64(mut r, data)
+    b.video_wait = sr_u64(mut r, data); b.vpa_wait = sr_u64(mut r, data)
+    b.frame_start = sr_u64(mut r, data); b.frame_end = sr_u64(mut r, data)
+    b.line_start = sr_u64(mut r, data); b.line_end = sr_u64(mut r, data)
+    b.next_vblank = sr_u64(mut r, data); b.next_sec = sr_u64(mut r, data); b.via_next_event = sr_u64(mut r, data)
+    b.next_fetch = sr_u64(mut r, data); b.fetch_index = sr_u64(mut r, data)
+    b.latch = sr_u64(mut r, data); b.ipl = sr_u64(mut r, data); b.level7_pending = sr_bool(mut r, data)
+    b.scc_resets = sr_u64(mut r, data); b.key_due = sr_u64(mut r, data); b.key_reply = sr_u64(mut r, data)
+    b.next_sample = sr_u64(mut r, data)
+    load_via_state(mut r, data, mut b.via)
+    load_rtc_state(mut r, data, mut b.rtc)
+    load_scc_state(mut r, data, mut b.scc)
+    load_adb_state(mut r, data, mut b.adb)
+    load_floppy_state(mut r, data, mut b.iwm, mut b.swim, mut b.drive)
+    sr_copy_exact(mut r, data, mut b.ram)
+    let rn = sr_u32(mut r, data)
+    if !r.ok || r.pos + rn > data.len() { return false }
+    if rn == b.raster.len() {
+        for i in 0..rn { b.raster[i] = data[r.pos + i] }
+    } else if rn != 0 && !b.raster.is_empty() {
+        return false
+    }
+    r.pos += rn
+    if !r.ok { return false }
+    b.keys.clear(); b.key_index = 0
+    scsi_reset_bus(mut b.scsi)
+    true
+}
+
+pub fn hard_reset(mut c: Cpu, mut b: Bus) fails { Fault } {
+    for i in 0..b.ram.len() { b.ram[i] = 0 }
+    for i in 0..b.raster.len() { b.raster[i] = 0 }
+    b.overlay = true
+    b.cycles = 0
+    b.video_wait = 0
+    b.vpa_wait = 0
+    b.frame_start = 0
+    b.frame_end = 130240
+    b.line_start = 0
+    b.line_end = 352
+    b.next_vblank = 130240
+    b.next_sec = 7833600
+    b.via_next_event = 0
+    b.next_fetch = 9856
+    b.fetch_index = 0
+    b.latch = 0
+    b.ipl = 0
+    b.level7_pending = false
+    b.scc_resets = 0
+    let loopback = b.scc.loopback
+    b.scc = new_scc()
+    b.scc.loopback = loopback
+    b.keys.clear()
+    b.key_index = 0
+    b.key_due = 0
+    b.key_reply = 0
+    b.adb = Adb {}
+    b.via = Via {}
+    b.iwm = Iwm {}
+    b.swim = Swim {}
+    b.audio.clear()
+    b.next_sample = 256
+    scsi_reset_bus(mut b.scsi)
+    c = reset(mut b)?
+}

@@ -35,4 +35,7 @@ PY
 check "$dir/sys7-8bpp.ppm" 63edd9308ff548707ad2aee483038118469cdc6d2a02d506ea8cddadcfadbd9c
 ./target/bloodmac --ram 8m --scsi "$hd" --pram "$dir/lc2-16bpp.pram" lc2-probe "$rom" 240000000 "$dir/sys7-16bpp.ppm"
 check "$dir/sys7-16bpp.ppm" b076853b99e867d24462f0036769a0e6f3bb4ab2d4a8015c8a6c64e9a30e3486
-echo 'Verified LC II no-disk prompt, System 6.0.8 Finder, and 8 MiB System 7.0.1 1bpp/8bpp/16bpp Finder (V8/Ariel 512x384 + Egret)'
+./target/bloodmac --monitor 13 --save-state "$dir/lc2-13.state" lc2-probe "$rom" 60000000 "$dir/s6-13-p1.ppm" "$disk"
+./target/bloodmac --monitor 13 --load-state "$dir/lc2-13.state" lc2-probe "$rom" 60000000 "$dir/s6-13-p2.ppm" "$disk"
+check "$dir/s6-13-p2.ppm" 7e526087d8248e054c37ef158d7fc0ca28ae61c3a93c5d9f671fa63358a24fcd
+echo 'Verified LC II no-disk prompt, System 6.0.8 Finder (12" and 13" 640x480 + save-state), and 8 MiB System 7.0.1 1bpp/8bpp/16bpp Finder (V8/Ariel + Egret)'

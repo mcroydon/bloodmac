@@ -485,15 +485,23 @@ pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
 }
 
 priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
-    if ((c.sr >> 8) & 7) < 2 {
-        let pending = if b.model == .IIci || b.model == .IIsi || b.model == .ClassicII || b.model == .LCII || b.model == .ColorClassic {
-            rbv_irq_active(b.rbv) || (b.via1_timers.flags & b.via1_ier) != 0
-        } else {
-            (b.via2_timers.flags & b.via2_ier) != 0 || (b.via1_timers.flags & b.via1_ier) != 0
+    let ipl = (c.sr >> 8) & 7
+    if ipl < 4 {
+        let scc_irq = macplus.scc_irq_active(b.scc)
+        if scc_irq {
+            interrupt(mut c, mut b, 4)?
+            return
         }
-        if pending || b.cycles >= b.next_irq_cycle || b.cycles < b.last_irq_cycle {
-            let level = interrupt_level(mut b)
-            if level > ((c.sr >> 8) & 7) { interrupt(mut c, mut b, level)?; return }
+        if ipl < 2 {
+            let pending = if b.model == .IIci || b.model == .IIsi || b.model == .ClassicII || b.model == .LCII || b.model == .ColorClassic {
+                rbv_irq_active(b.rbv) || (b.via1_timers.flags & b.via1_ier) != 0
+            } else {
+                (b.via2_timers.flags & b.via2_ier) != 0 || (b.via1_timers.flags & b.via1_ier) != 0
+            }
+            if pending || b.cycles >= b.next_irq_cycle || b.cycles < b.last_irq_cycle {
+                let level = interrupt_level(mut b)
+                if level > ipl { interrupt(mut c, mut b, level)?; return }
+            }
         }
     }
     let pc = c.pc

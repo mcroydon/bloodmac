@@ -20,9 +20,9 @@ tools/boot-test.sh tools/cc-test.sh tools/classic-test.sh tools/classic2-test.sh
 """.split())
 ALLOWED.add(README_SCREENSHOT)
 ALLOWED.update(f"pkg/macplus/{name}.blood" for name in """
-    adb bus core_tests cpu device_tests devices diagnostic floppy input mfm model package rtc rtc_tests scsi swim
+    adb bus core_tests cpu device_tests devices diagnostic floppy input mfm model package rtc rtc_tests scsi state swim
 """.split())
-ALLOWED.update(f"pkg/mac30/{name}.blood" for name in "bus bus_tests cpu cpu_tests egret ethernet fpu nubus package rbv sound".split())
+ALLOWED.update(f"pkg/mac30/{name}.blood" for name in "bus bus_tests cpu cpu_tests egret ethernet fpu nubus package rbv sound state".split())
 
 
 def git(*args):
@@ -58,7 +58,7 @@ def checked_files():
 def archive(files):
     if ALLOWED != files.keys():
         raise SystemExit(f"Missing source: {sorted(ALLOWED - files.keys())}")
-    root = "bloodmac-0.1.5"
+    root = "bloodmac-0.1.6"
     path = Path("target") / f"{root}-source.tar.gz"
     path.parent.mkdir(exist_ok=True)
     with path.open("wb") as output:

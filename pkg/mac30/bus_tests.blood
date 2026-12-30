@@ -434,3 +434,40 @@ test "Macintosh LC II and Color Classic V8/Ariel 512x384 video and CUDA sync han
     write(mut cc, 0x50f00000, 1, 0x30)? // TIP=1, BYTEACK=1
     assert (read(cc, 0x50f00000, 1)? & 0x08) != 0 // TREQ high
 }
+
+test "LC II 13-inch monitor mode, SCC Level 4 interrupt, save_state round-trip, and hard_reset" {
+    let lc = lc2(Vec.filled(524288, 0))?
+    assert set_monitor(mut lc, 13)
+    assert display_width(lc) == 640 && display_height(lc) == 480
+    assert set_monitor(mut lc, 12)
+    assert display_width(lc) == 512 && display_height(lc) == 384
+    assert set_monitor(mut lc, 13)
+    // Non-LC II rejects --monitor 13 cleanly.
+    let cc = color_classic(Vec.filled(1048576, 0))?
+    assert !set_monitor(mut cc, 13)
+    // SCC Level 4 interrupt surfaces via interrupt_level(mut lc) == 4.
+    lc.overlay = false
+    let _ = macplus.scc_access(mut lc.scc, 0, true, 9); let _ = macplus.scc_access(mut lc.scc, 0, true, 0x08)
+    let _ = macplus.scc_access(mut lc.scc, 0, true, 1); let _ = macplus.scc_access(mut lc.scc, 0, true, 0x10)
+    macplus.scc_push_rx(mut lc.scc, false, 0x42)
+    assert interrupt_level(mut lc) == 4
+    let _ = macplus.scc_access(mut lc.scc, 4, false, 0)
+    assert interrupt_level(mut lc) == 0
+    // Save-state round-trip preserves CPU, MMU, VRAM, Egret PRAM, monitor sense, and rejects wrong model.
+    let c1 = reset(lc)?
+    c1.d[3] = 0x12345678; c1.a[2] = 0x00004000; lc.cycles = 987654
+    lc.ram[0x100] = 0xca; lc.video_ram[0x200] = 0xfe; lc.egret.pram[0x8a] = 0x05; lc.drive.mfm = true
+    let snap = save_state(c1, lc)
+    let lc2b = lc2(Vec.filled(524288, 0))?
+    let c2 = reset(lc2b)?
+    assert load_state(mut c2, mut lc2b, snap)
+    assert c2.d[3] == 0x12345678 && c2.a[2] == 0x00004000 && lc2b.cycles == 987654
+    assert lc2b.ram[0x100] == 0xca && lc2b.video_ram[0x200] == 0xfe && lc2b.egret.pram[0x8a] == 0x05
+    assert lc2b.drive.mfm && display_width(lc2b) == 640 && display_height(lc2b) == 480
+    let ccc = reset(cc)?
+    assert !load_state(mut ccc, mut cc, snap)
+    // Hard reset clears RAM & cycles while preserving Egret PRAM and monitor sense.
+    hard_reset(mut c2, mut lc2b)?
+    assert lc2b.cycles == 0 && lc2b.overlay && lc2b.ram[0x100] == 0
+    assert lc2b.egret.pram[0x8a] == 0x05 && display_width(lc2b) == 640
+}

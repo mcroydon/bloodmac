@@ -656,3 +656,93 @@ test "host_key_to_adb maps Control and arrow keys and queue_adb_key accepts exte
     assert text_key(13) == 36 && text_key(9) == 48
     assert text_key_shifted(65) && !text_key_shifted(97) && text_key_shifted(33) && !text_key_shifted(49)
 }
+
+test "Z8530 SCC Level 4 TX/RX interrupts and SDLC LocalTalk Sync/Hunt and TX Underrun" {
+    let s = new_scc()
+    // Configure Channel B (addr=0 ctrl, 4 data) for SDLC (WR4=0x20), MIE (WR9=0x08), TX+RX IE (WR1=0x12).
+    let _ = scc_access(mut s, 0, true, 4); let _ = scc_access(mut s, 0, true, 0x20)
+    let _ = scc_access(mut s, 0, true, 9); let _ = scc_access(mut s, 0, true, 0x08)
+    let _ = scc_access(mut s, 0, true, 1); let _ = scc_access(mut s, 0, true, 0x12)
+    // Enter Hunt mode (WR3 bit 4) -> RR0 bit 4 (Sync/Hunt) reads high in SDLC mode.
+    let _ = scc_access(mut s, 0, true, 3); let _ = scc_access(mut s, 0, true, 0x11)
+    assert (scc_access(mut s, 0, false, 0) & 0x10) != 0
+    // Reset TX Underrun/EOM (WR0=0xC0), then RR0 bit 6 asserts on poll in SDLC mode.
+    let _ = scc_access(mut s, 0, true, 0xc0)
+    let _ = scc_access(mut s, 0, false, 0)
+    assert (scc_access(mut s, 0, false, 0) & 0x40) != 0
+    // Writing TX data sets TX pending -> scc_irq_active true, RR3 bit 1 (Ch B TX IP) set (read via Ch A addr=2).
+    let _ = scc_access(mut s, 4, true, 0x55)
+    assert scc_irq_active(s)
+    let _ = scc_access(mut s, 2, true, 3)
+    assert (scc_access(mut s, 2, false, 0) & 0x02) != 0
+    // WR0=0x28 resets TX IP -> scc_irq_active clears.
+    let _ = scc_access(mut s, 0, true, 0x28)
+    assert !scc_irq_active(s)
+    // Pushing RX byte raises Ch B RX IP (RR3 bit 2); reading data clears it.
+    scc_push_rx(mut s, false, 0xaa)
+    assert scc_irq_active(s)
+    let _ = scc_access(mut s, 2, true, 3)
+    assert (scc_access(mut s, 2, false, 0) & 0x04) != 0
+    assert scc_access(mut s, 4, false, 0) == 0xaa
+    assert !scc_irq_active(s)
+}
+
+test "raw HFS SCSI volumes auto-wrap in APM with valid clean-room driver checksum and overlay" {
+    let raw: Vec<u8> = Vec.filled(16384, 0)
+    raw[0] = 0x4c; raw[1] = 0x4b       // "LK" HFS boot blocks
+    raw[1024] = 0x42; raw[1025] = 0x44 // "BD" HFS Master Directory Block
+    raw[2048] = 0x5a
+    assert is_raw_hfs_volume(raw)
+    let wrapped = wrap_raw_hfs_scsi(raw)
+    assert !is_raw_hfs_volume(wrapped)
+    assert wrapped.len() == raw.len() + 4096
+    // Block 0: "ER" DDM; Block 1..3: "PM" APM entries; Block 8: original "LK" HFS volume.
+    assert wrapped[0] == 0x45 && wrapped[1] == 0x52
+    assert wrapped[512] == 0x50 && wrapped[513] == 0x4d
+    assert wrapped[1024] == 0x50 && wrapped[1025] == 0x4d
+    assert wrapped[1536] == 0x50 && wrapped[1537] == 0x4d
+    assert wrapped[4096] == 0x4c && wrapped[4097] == 0x4b && wrapped[4096 + 2048] == 0x5a
+    // Verify Apple driver checksum in Partition 2 (block 2, offset 1024 + 96 = pmBootSize, + 116 = pmBootCksum).
+    let drv_size = (wrapped[1024 + 96].to_u64() << 24) | (wrapped[1024 + 97].to_u64() << 16) |
+        (wrapped[1024 + 98].to_u64() << 8) | wrapped[1024 + 99].to_u64()
+    let stored_csum = (wrapped[1024 + 116].to_u64() << 24) | (wrapped[1024 + 117].to_u64() << 16) |
+        (wrapped[1024 + 118].to_u64() << 8) | wrapped[1024 + 119].to_u64()
+    let sum: u64 = 0
+    for i in 0..drv_size {
+        sum = (sum + wrapped[2048 + i].to_u64()) & 0xffff
+        sum = ((sum << 1) | (sum >> 15)) & 0xffff
+    }
+    if sum == 0 { sum = 0xffff }
+    assert drv_size > 0 && sum == stored_csum
+    // Mount raw HFS with overlay, mutate a sector in the HFS volume, export overlay, and reload!
+    let scsi = Scsi {}
+    mount_scsi_disk_with_overlay(mut scsi, raw, [])
+    assert scsi.targets[0].data.len() == wrapped.len()
+    scsi.targets[0].data[4096 + 512] = 0x77
+    scsi.dirty = true
+    let ov = export_scsi_overlay(scsi, raw)
+    assert ov.len() == 8 + 516
+    let scsi2 = Scsi {}
+    mount_scsi_disk_with_overlay(mut scsi2, raw, ov)
+    assert scsi2.targets[0].data[4096 + 512] == 0x77 && raw[512] == 0
+}
+
+test "macplus save_state and load_state round-trip exact state and reject wrong model" {
+    let b1 = plus(diagnostic())?
+    let c1 = reset(mut b1)?
+    for _ in 0..500 { step(mut c1, mut b1)? }
+    let snap = save_state(c1, b1)
+    let b2 = plus(diagnostic())?
+    let c2 = reset(mut b2)?
+    assert load_state(mut c2, mut b2, snap)
+    for _ in 0..500 { step(mut c1, mut b1)?; step(mut c2, mut b2)? }
+    assert c1.pc == c2.pc && c1.sr == c2.sr && b1.cycles == b2.cycles && c1.d[0] == c2.d[0]
+    // Wrong model rejects snapshot cleanly.
+    let se = machine(Vec.filled(262144, 0), .SE)?
+    let cse = reset(mut se)?
+    assert !load_state(mut cse, mut se, snap)
+    // Hard reset resets cycles (to 40 after reset vector fetch) and re-enables overlay while preserving PRAM.
+    b2.rtc.pram[0] = 0xab
+    hard_reset(mut c2, mut b2)?
+    assert b2.cycles == 40 && b2.overlay && b2.rtc.pram[0] == 0xab
+}

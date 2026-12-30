@@ -66,11 +66,134 @@ pub fn scsi_target_mounted(s: Scsi, id: u64) -> bool {
     id < s.targets.len() && s.targets[id].kind != .None && !s.targets[id].data.is_empty()
 }
 
+priv fn put_be16(mut buf: Vec<u8>, off: u64, val: u64) {
+    buf[off] = ((val >> 8) & 255).to_u8()
+    buf[off + 1] = (val & 255).to_u8()
+}
+
+priv fn put_be32(mut buf: Vec<u8>, off: u64, val: u64) {
+    buf[off] = ((val >> 24) & 255).to_u8()
+    buf[off + 1] = ((val >> 16) & 255).to_u8()
+    buf[off + 2] = ((val >> 8) & 255).to_u8()
+    buf[off + 3] = (val & 255).to_u8()
+}
+
+priv fn put_ascii(mut buf: Vec<u8>, off: u64, s: str) {
+    for i in 0..s.len() { buf[off + i] = s.byte(i) }
+}
+
+pub fn is_raw_hfs_volume(data: [u8]) -> bool {
+    if data.len() < 1536 || (data.len() & 511) != 0 { return false }
+    if data[0] == 0x45 && data[1] == 0x52 { return false } // Already has "ER" DDM
+    (data[0] == 0x4c && data[1] == 0x4b) || (data[1024] == 0x42 && data[1025] == 0x44)
+}
+
+// Wrap a raw HFS volume ("LK" boot blocks / "BD" MDB without an Apple Partition Map)
+// in an 8-sector (4 KiB) synthetic APM with a clean-room MIT 68000 SCSI boot driver
+// using documented Mac OS traps (_NewHandleSysClear, _NewPtrSysClear, _AddDrive, _SCSIDispatch).
+pub fn wrap_raw_hfs_scsi(data: [u8]) -> Vec<u8> {
+    let vol_blocks = data.len() / 512
+    let total_blocks = 8 + vol_blocks
+    let out: Vec<u8> = Vec.filled(4096, 0)
+    // Block 0: Driver Descriptor Map ("ER")
+    put_be16(mut out, 0, 0x4552)
+    put_be16(mut out, 2, 512)
+    put_be32(mut out, 4, total_blocks)
+    put_be16(mut out, 8, 1)
+    put_be16(mut out, 10, 1)
+    put_be16(mut out, 16, 1)   // sbDrvrCount = 1
+    put_be32(mut out, 18, 4)   // ddBlock = 4
+    put_be16(mut out, 22, 1)   // ddSize = 1 block (512 bytes)
+    put_be16(mut out, 24, 1)   // ddType = 1 (Macintosh 68k driver)
+    // Block 1: Partition 1 — Apple_partition_map (blocks 1..3)
+    put_be16(mut out, 512, 0x504d)
+    put_be32(mut out, 516, 3)
+    put_be32(mut out, 520, 1)
+    put_be32(mut out, 524, 3)
+    put_ascii(mut out, 528, "Apple")
+    put_ascii(mut out, 560, "Apple_partition_map")
+    put_be32(mut out, 596, 3)
+    put_be32(mut out, 600, 0x33)
+    // Block 2: Partition 2 — Apple_Driver (blocks 4..7, bootable 68000 driver)
+    put_be16(mut out, 1024, 0x504d)
+    put_be32(mut out, 1028, 3)
+    put_be32(mut out, 1032, 4)
+    put_be32(mut out, 1036, 4)
+    put_ascii(mut out, 1040, "Macintosh")
+    put_ascii(mut out, 1072, "Apple_Driver")
+    put_be32(mut out, 1108, 1)
+    put_be32(mut out, 1112, 0x7f)
+    put_be32(mut out, 1120, 512) // pmBootSize
+    put_ascii(mut out, 1144, "68000")
+    // Block 3: Partition 3 — Apple_HFS (blocks 8..8+vol_blocks-1)
+    put_be16(mut out, 1536, 0x504d)
+    put_be32(mut out, 1540, 3)
+    put_be32(mut out, 1544, 8)
+    put_be32(mut out, 1548, vol_blocks)
+    put_ascii(mut out, 1552, "MacOS")
+    put_ascii(mut out, 1584, "Apple_HFS")
+    put_be32(mut out, 1620, vol_blocks)
+    put_be32(mut out, 1624, 0x4000007f)
+    // Block 4 (offset 2048): Clean-room 68000 SCSI boot driver (504 bytes, vol_blocks at +0x1F4).
+    let words: [u64; 252] = [
+        0x48e7, 0x1f3e, 0x0245, 0x0007, 0x41fa, 0x01e8, 0x3085, 0x3c05,
+        0x0646, 0x0020, 0x3e06, 0x4647, 0x7028, 0xa722, 0x2450, 0x43fa,
+        0x004c, 0x2489, 0x357c, 0x4f20, 0x0004, 0x3547, 0x0018, 0x2278,
+        0x011c, 0x3006, 0xe548, 0x2388, 0x0000, 0x7020, 0xa71e, 0x20bc,
+        0x0008, 0x0000, 0x5888, 0x317c, 0x0001, 0x0004, 0x223a, 0x01a6,
+        0x3141, 0x000c, 0x4841, 0x3141, 0x000e, 0x3005, 0x5040, 0x4840,
+        0x3007, 0xa04e, 0x7000, 0x4cdf, 0x7cf8, 0x4e75, 0x4f00, 0x0000,
+        0x0000, 0x0000, 0x001e, 0x008a, 0x0022, 0x0052, 0x001e, 0x0a2e,
+        0x426c, 0x6f6f, 0x6453, 0x4353, 0x4900, 0x7000, 0x4e75, 0x3028,
+        0x001a, 0x0c40, 0x0001, 0x6722, 0x0c40, 0x0017, 0x6710, 0x0c40,
+        0x0005, 0x6712, 0x0c40, 0x0007, 0x670c, 0x70ef, 0x6038, 0x217c,
+        0x0000, 0x0001, 0x001c, 0x7000, 0x602c, 0x7000, 0x4e75, 0x3028,
+        0x001a, 0x0c40, 0x0008, 0x6704, 0x70ee, 0x601a, 0x45e8, 0x001c,
+        0x720a, 0x425a, 0x51c9, 0xfffc, 0x117c, 0x0001, 0x001f, 0x117c,
+        0x0001, 0x0020, 0x7000, 0x0828, 0x0001, 0x0006, 0x6606, 0x2478,
+        0x08fc, 0x4ed2, 0x4e75, 0x48e7, 0x1e30, 0x2628, 0x0024, 0x42a8,
+        0x0028, 0x2803, 0xe08c, 0xe28c, 0x6700, 0x00d2, 0x2a29, 0x0010,
+        0xe08d, 0xe28d, 0x5085, 0x9efc, 0x0024, 0x244f, 0x7c28, 0x0828,
+        0x0000, 0x0007, 0x6702, 0x7c2a, 0x1486, 0x422a, 0x0001, 0x2545,
+        0x0002, 0x422a, 0x0006, 0x1544, 0x0008, 0xe04c, 0x1544, 0x0007,
+        0x422a, 0x0009, 0x357c, 0x0001, 0x000a, 0x2568, 0x0020, 0x000c,
+        0x2543, 0x0010, 0x357c, 0x0007, 0x0014, 0x42aa, 0x0016, 0x42aa,
+        0x001a, 0x48e7, 0x00c0, 0x4267, 0x3f3c, 0x0001, 0xa815, 0x301f,
+        0x6600, 0x005e, 0x4267, 0x3f3a, 0x007a, 0x3f3c, 0x0002, 0xa815,
+        0x301f, 0x664c, 0x4267, 0x2f0a, 0x3f3c, 0x000a, 0x3f3c, 0x0003,
+        0xa815, 0x301f, 0x661a, 0x4267, 0x486a, 0x000a, 0x303c, 0x0008,
+        0x0c06, 0x002a, 0x6604, 0x303c, 0x0009, 0x3f00, 0xa815, 0x301f,
+        0x3800, 0x4267, 0x486a, 0x001e, 0x486a, 0x0020, 0x2f3c, 0x0000,
+        0x012c, 0x3f3c, 0x0004, 0xa815, 0x301f, 0x4a44, 0x6702, 0x3004,
+        0x4cdf, 0x0300, 0xdefc, 0x0024, 0x4a40, 0x660c, 0x2143, 0x0028,
+        0xd7a9, 0x0010, 0x7000, 0x6002, 0x70dc, 0x4cdf, 0x0c78, 0x6000,
+        0xfef6, 0x0000, 0x0000, 0x0000,
+    ]
+    for i in 0..252 { put_be16(mut out, 2048 + i * 2, words[i]) }
+    put_be32(mut out, 2048 + 0x1f4, vol_blocks)
+    // Compute Apple SCSI driver checksum over 512 bytes and store in pmBootCksum (Block 2 + 0x74).
+    let cksum: u64 = 0
+    for i in 0..512 {
+        cksum = (cksum + out[2048 + i].to_u64()) & 0xffff
+        cksum = ((cksum << 1) | (cksum >> 15)) & 0xffff
+    }
+    if cksum == 0 { cksum = 0xffff }
+    put_be32(mut out, 1024 + 0x74, cksum)
+    out.reserve(data.len())
+    for b in data { out.push(b) }
+    out
+}
+
 pub fn mount_scsi_disk_at(mut s: Scsi, id: u64, data: [u8]) {
     if id >= 7 || data.is_empty() { return }
     ensure_targets(mut s)
-    let copy: Vec<u8> = Vec.with_capacity<u8>(data.len())
-    for b in data { copy.push(b) }
+    let copy: Vec<u8> = if is_raw_hfs_volume(data) {
+        wrap_raw_hfs_scsi(data)
+    } else {
+        let v: Vec<u8> = Vec.with_capacity<u8>(data.len())
+        for b in data { v.push(b) }
+        move v
+    }
     s.targets[id] = ScsiTarget { kind: .Disk, data: move copy, block_size: 512 }
     s.has_targets = true
     if id == 0 {
@@ -118,9 +241,11 @@ pub fn export_scsi_overlay_at(s: Scsi, id: u64, base: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     if id >= s.targets.len() || s.targets[id].kind != .Disk { return out }
     let disk = s.targets[id].data.view_of()
-    if disk.len() != base.len() || (base.len() & 511) != 0 { return out }
+    let wrapped: Vec<u8> = if is_raw_hfs_volume(base) { wrap_raw_hfs_scsi(base) } else { [] }
+    let ref_base: [u8] = if !wrapped.is_empty() { wrapped.view_of() } else { base }
+    if disk.len() != ref_base.len() || (ref_base.len() & 511) != 0 { return out }
     out.push(66); out.push(77); out.push(79); out.push(86) // "BMOV"
-    let n = base.len()
+    let n = ref_base.len()
     out.push(((n >> 24) & 255).to_u8())
     out.push(((n >> 16) & 255).to_u8())
     out.push(((n >> 8) & 255).to_u8())
@@ -129,7 +254,7 @@ pub fn export_scsi_overlay_at(s: Scsi, id: u64, base: [u8]) -> Vec<u8> {
     for sec in 0..sectors {
         let off = sec * 512
         let changed = for i in 0..512 {
-            if disk[off + i] != base[off + i] { break true }
+            if disk[off + i] != ref_base[off + i] { break true }
         } else { false }
         if changed {
             out.push(((sec >> 24) & 255).to_u8())
@@ -155,7 +280,7 @@ pub fn scsi_reset_controller(mut s: Scsi) {
     scsi_reset_bus(mut s)
 }
 
-priv fn scsi_reset_bus(mut s: Scsi) {
+pub fn scsi_reset_bus(mut s: Scsi) {
     s.phase = 0
     s.target_bsy = false
     s.target_req = false

@@ -135,14 +135,25 @@ priv fn rbv_bpp(r: Rbv) -> u64 {
     }
 }
 
+pub fn v8_width(r: Rbv) -> u64 {
+    if r.mon_sense == 6 { 640 } else { 512 }
+}
+
+pub fn v8_height(r: Rbv) -> u64 {
+    if r.mon_sense == 6 { 480 } else { 384 }
+}
+
 pub fn v8_render_rgba(r: Rbv, vram: [u8], mut rgba: Vec<u8>) {
-    if rgba.len() < 512 * 384 * 4 { return }
+    let w = v8_width(r)
+    let h = v8_height(r)
+    if rgba.len() < w * h * 4 { return }
     let bpp = rbv_bpp(r)
     let p: u64 = 0
-    for y in 0..384 {
+    for y in 0..h {
         let row = y * 1024
         if bpp == 1 {
-            for col in 0..64 {
+            let cols = w / 8
+            for col in 0..cols {
                 let addr = row + col
                 let byte: u64 = if addr < vram.len() { vram[addr].to_u64() } else { 0 }
                 for bit in 0..8 {
@@ -156,7 +167,8 @@ pub fn v8_render_rgba(r: Rbv, vram: [u8], mut rgba: Vec<u8>) {
                 }
             }
         } else if bpp == 2 {
-            for col in 0..128 {
+            let cols = w / 4
+            for col in 0..cols {
                 let addr = row + col
                 let byte: u64 = if addr < vram.len() { vram[addr].to_u64() } else { 0 }
                 for sub in 0..4 {
@@ -170,7 +182,8 @@ pub fn v8_render_rgba(r: Rbv, vram: [u8], mut rgba: Vec<u8>) {
                 }
             }
         } else if bpp == 4 {
-            for col in 0..256 {
+            let cols = w / 2
+            for col in 0..cols {
                 let addr = row + col
                 let byte: u64 = if addr < vram.len() { vram[addr].to_u64() } else { 0 }
                 let hi = (((byte >> 4) << 4) | 0x0f) * 3
@@ -180,7 +193,7 @@ pub fn v8_render_rgba(r: Rbv, vram: [u8], mut rgba: Vec<u8>) {
                 p += 8
             }
         } else if bpp == 8 {
-            for col in 0..512 {
+            for col in 0..w {
                 let addr = row + col
                 let px: u64 = if addr < vram.len() { vram[addr].to_u64() } else { 0 }
                 let ci = px * 3
@@ -191,14 +204,14 @@ pub fn v8_render_rgba(r: Rbv, vram: [u8], mut rgba: Vec<u8>) {
                 p += 4
             }
         } else {
-            for col in 0..512 {
+            for col in 0..w {
                 let addr = row + col * 2
-                let w: u64 = if addr + 1 < vram.len() {
+                let w16: u64 = if addr + 1 < vram.len() {
                     (vram[addr].to_u64() << 8) | vram[addr + 1].to_u64()
                 } else { 0 }
-                let r5 = (w >> 10) & 31
-                let g5 = (w >> 5) & 31
-                let b5 = w & 31
+                let r5 = (w16 >> 10) & 31
+                let g5 = (w16 >> 5) & 31
+                let b5 = w16 & 31
                 rgba[p] = ((r5 << 3) | (r5 >> 2)).to_u8()
                 rgba[p + 1] = ((g5 << 3) | (g5 >> 2)).to_u8()
                 rgba[p + 2] = ((b5 << 3) | (b5 >> 2)).to_u8()
@@ -210,12 +223,15 @@ pub fn v8_render_rgba(r: Rbv, vram: [u8], mut rgba: Vec<u8>) {
 }
 
 pub fn v8_screen_ppm(r: Rbv, vram: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(15 + 512 * 384 * 3)
-    out.push_str("P6\n512 384\n255\n")
-    let rgba: Vec<u8> = Vec.filled(512 * 384 * 4, 255)
+    let w = v8_width(r)
+    let h = v8_height(r)
+    let out = std.bytes.Bytes.with_capacity(16 + w * h * 3)
+    if w == 640 { out.push_str("P6\n640 480\n255\n") }
+    else { out.push_str("P6\n512 384\n255\n") }
+    let rgba: Vec<u8> = Vec.filled(w * h * 4, 255)
     v8_render_rgba(r, vram, mut rgba)
     let p: u64 = 0
-    for _ in 0..512 * 384 {
+    for _ in 0..w * h {
         out.push_byte(rgba[p])
         out.push_byte(rgba[p + 1])
         out.push_byte(rgba[p + 2])

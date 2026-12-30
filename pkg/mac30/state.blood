@@ -1,0 +1,245 @@
+namespace mac30
+
+// Pure caps: [] 68020/68030 machine save-state serializer/deserializer ("BMST" v1).
+
+priv fn model_id(m: Model) -> u64 {
+    match m {
+        .Se30 => 1,
+        .MacII => 2,
+        .IIcx => 3,
+        .IIx => 4,
+        .IIci => 5,
+        .IIsi => 6,
+        .ClassicII => 7,
+        .LCII => 8,
+        .ColorClassic => 9,
+    }
+}
+
+priv fn save_via_timers(mut w: macplus.StateWriter, t: ViaTimers) {
+    macplus.sw_u64(mut w, t.t1.latch); macplus.sw_u64(mut w, t.t1.deadline)
+    macplus.sw_bool(mut w, t.t1.armed); macplus.sw_bool(mut w, t.t1.pb7)
+    macplus.sw_u64(mut w, t.t2.latch); macplus.sw_u64(mut w, t.t2.deadline)
+    macplus.sw_bool(mut w, t.t2.armed); macplus.sw_bool(mut w, t.t2.pb7)
+    macplus.sw_u64(mut w, t.flags)
+}
+
+priv fn load_via_timers(mut r: macplus.StateReader, data: [u8], mut t: ViaTimers) {
+    t.t1.latch = macplus.sr_u64(mut r, data); t.t1.deadline = macplus.sr_u64(mut r, data)
+    t.t1.armed = macplus.sr_bool(mut r, data); t.t1.pb7 = macplus.sr_bool(mut r, data)
+    t.t2.latch = macplus.sr_u64(mut r, data); t.t2.deadline = macplus.sr_u64(mut r, data)
+    t.t2.armed = macplus.sr_bool(mut r, data); t.t2.pb7 = macplus.sr_bool(mut r, data)
+    t.flags = macplus.sr_u64(mut r, data)
+}
+
+pub fn save_state(c: Cpu, b: Bus) -> Vec<u8> {
+    let w = macplus.new_state_writer(b.ram.len() + b.video_ram.len() + b.toby.vram.len() + 8192)
+    // Header: "BMST", version=1, kind=2 (mac30), model_id
+    macplus.sw_u8(mut w, 66); macplus.sw_u8(mut w, 77); macplus.sw_u8(mut w, 83); macplus.sw_u8(mut w, 84)
+    macplus.sw_u32(mut w, 1)
+    macplus.sw_u32(mut w, 2)
+    macplus.sw_u32(mut w, model_id(b.model))
+    // CPU
+    for i in 0..8 { macplus.sw_u64(mut w, c.d[i]) }
+    for i in 0..8 { macplus.sw_u64(mut w, c.a[i]) }
+    macplus.sw_u64(mut w, c.pc); macplus.sw_u64(mut w, c.sr)
+    macplus.sw_u64(mut w, c.cacr); macplus.sw_u64(mut w, c.caar)
+    macplus.sw_u64(mut w, c.sfc); macplus.sw_u64(mut w, c.dfc); macplus.sw_u64(mut w, c.vbr)
+    macplus.sw_u64(mut w, c.usp); macplus.sw_u64(mut w, c.isp); macplus.sw_u64(mut w, c.msp)
+    macplus.sw_u64(mut w, c.mmusr); macplus.sw_bool(mut w, c.has_prefetch)
+    macplus.sw_u64(mut w, c.prefetch_pc); macplus.sw_u64(mut w, c.prefetch_word)
+    macplus.sw_bool(mut w, c.fpu_used); macplus.sw_bool(mut w, c.has_fpu)
+    for i in 0..8 {
+        let (hi, lo) = f64_to_d64_hi_lo(c.fp[i])
+        macplus.sw_u32(mut w, hi)
+        macplus.sw_u32(mut w, lo)
+    }
+    macplus.sw_u64(mut w, c.fpcr); macplus.sw_u64(mut w, c.fpsr); macplus.sw_u64(mut w, c.fpiar)
+    // Bus & MMU
+    macplus.sw_bool(mut w, b.overlay); macplus.sw_u64(mut w, b.cycles)
+    macplus.sw_u64(mut w, b.tc); macplus.sw_u64(mut w, b.crp); macplus.sw_u64(mut w, b.srp)
+    macplus.sw_u64(mut w, b.tt0); macplus.sw_u64(mut w, b.tt1)
+    macplus.sw_u64(mut w, b.video_frame); macplus.sw_bool(mut w, b.video_irq); macplus.sw_bool(mut w, b.legacy_vblank)
+    // VIA1 & VIA2
+    macplus.sw_u64(mut w, b.via1_a); macplus.sw_u64(mut w, b.via1_ddra)
+    macplus.sw_u64(mut w, b.via1_ier); macplus.sw_u64(mut w, b.via1_acr); macplus.sw_u64(mut w, b.via1_pcr)
+    save_via_timers(mut w, b.via1_timers)
+    macplus.sw_u64(mut w, b.via2_a); macplus.sw_u64(mut w, b.via2_ddra)
+    macplus.sw_u64(mut w, b.via2_b); macplus.sw_u64(mut w, b.via2_ddrb)
+    macplus.sw_u64(mut w, b.via2_ier); macplus.sw_u64(mut w, b.via2_acr); macplus.sw_u64(mut w, b.via2_pcr)
+    macplus.sw_u64(mut w, b.via2_sr)
+    save_via_timers(mut w, b.via2_timers)
+    macplus.save_via_state(mut w, b.adb_via)
+    macplus.save_adb_state(mut w, b.adb)
+    macplus.save_rtc_state(mut w, b.rtc)
+    macplus.save_scc_state(mut w, b.scc)
+    macplus.save_floppy_state(mut w, b.iwm, b.swim, b.drive)
+    // RBV / V8 / Ariel
+    macplus.sw_u64(mut w, b.rbv.buf_b); macplus.sw_u64(mut w, b.rbv.mon_p); macplus.sw_u64(mut w, b.rbv.mon_sense)
+    macplus.sw_u64(mut w, b.rbv.sier); macplus.sw_u64(mut w, b.rbv.ier); macplus.sw_u64(mut w, b.rbv.ifr)
+    macplus.sw_bool(mut w, b.rbv.vbl_irq); macplus.sw_bool(mut w, b.rbv.slot_a_irq)
+    for i in 0..768 { macplus.sw_u8(mut w, b.rbv.clut[i]) }
+    macplus.sw_u64(mut w, b.rbv.clut_addr); macplus.sw_u64(mut w, b.rbv.clut_comp); macplus.sw_u64(mut w, b.rbv.vdac_ctrl)
+    // Egret / CUDA
+    macplus.sw_bool(mut w, b.egret.is_cuda)
+    for i in 0..256 { macplus.sw_u8(mut w, b.egret.pram[i]) }
+    for i in 0..256 { macplus.sw_u8(mut w, b.egret.ram6805[i]) }
+    macplus.sw_u64(mut w, b.egret.seconds); macplus.sw_u64(mut w, b.egret.last_sec_cycle)
+    for i in 0..32 { macplus.sw_u8(mut w, b.egret.rx[i]) }
+    macplus.sw_u64(mut w, b.egret.rx_len)
+    for i in 0..32 { macplus.sw_u8(mut w, b.egret.tx[i]) }
+    macplus.sw_u64(mut w, b.egret.tx_len); macplus.sw_u64(mut w, b.egret.tx_pos)
+    macplus.sw_u64(mut w, b.egret.phase); macplus.sw_bool(mut w, b.egret.treq)
+    macplus.sw_bool(mut w, b.egret.last_tip); macplus.sw_bool(mut w, b.egret.last_byteack)
+    macplus.sw_bool(mut w, b.egret.autopoll); macplus.sw_u64(mut w, b.egret.auto_rate)
+    macplus.sw_u64(mut w, b.egret.poll_due); macplus.sw_u64(mut w, b.egret.due)
+    macplus.sw_u64(mut w, b.egret.pending_sr); macplus.sw_bool(mut w, b.egret.sr_pending)
+    macplus.sw_bool(mut w, b.egret.pending_treq_high)
+    macplus.sw_u64(mut w, b.egret.kbd_addr); macplus.sw_u64(mut w, b.egret.kbd_handler)
+    macplus.sw_u64(mut w, b.egret.mouse_addr); macplus.sw_u64(mut w, b.egret.mouse_handler)
+    // Sound (ASC)
+    for i in 0..2048 { macplus.sw_u8(mut w, b.sound.table[i]) }
+    for i in 0..8 { macplus.sw_u64(mut w, b.sound.channels[i]) }
+    macplus.sw_u64(mut w, b.sound.mode); macplus.sw_u64(mut w, b.sound.clock)
+    macplus.sw_u64(mut w, b.sound.volume); macplus.sw_u64(mut w, b.sound.control)
+    macplus.sw_u64(mut w, b.sound.fifo_ctrl)
+    macplus.sw_u64(mut w, b.sound.fifo_a_head); macplus.sw_u64(mut w, b.sound.fifo_a_count)
+    macplus.sw_u64(mut w, b.sound.fifo_b_head); macplus.sw_u64(mut w, b.sound.fifo_b_count)
+    macplus.sw_bool(mut w, b.sound.irq); macplus.sw_u64(mut w, b.sound.sampled_at)
+    // Toby NuBus Video
+    for i in 0..16 { macplus.sw_u8(mut w, b.toby.regs[i]) }
+    for i in 0..768 { macplus.sw_u8(mut w, b.toby.clut[i]) }
+    macplus.sw_u64(mut w, b.toby.clut_addr); macplus.sw_u64(mut w, b.toby.clut_comp)
+    macplus.sw_bool(mut w, b.toby.vbl_enabled); macplus.sw_bool(mut w, b.toby.vbl_irq)
+    macplus.sw_bytes(mut w, b.toby.vram.view_of())
+    // RAM & VRAM
+    macplus.sw_bytes(mut w, b.ram.view_of())
+    macplus.sw_bytes(mut w, b.video_ram.view_of())
+    move w.buf
+}
+
+pub fn load_state(mut c: Cpu, mut b: Bus, data: [u8]) -> bool {
+    let r = macplus.StateReader {}
+    if data.len() < 16 || data[0] != 66 || data[1] != 77 || data[2] != 83 || data[3] != 84 { return false }
+    r.pos = 4
+    let ver = macplus.sr_u32(mut r, data)
+    let kind = macplus.sr_u32(mut r, data)
+    let mid = macplus.sr_u32(mut r, data)
+    if !r.ok || ver != 1 || kind != 2 || mid != model_id(b.model) { return false }
+    for i in 0..8 { c.d[i] = macplus.sr_u64(mut r, data) }
+    for i in 0..8 { c.a[i] = macplus.sr_u64(mut r, data) }
+    c.pc = macplus.sr_u64(mut r, data); c.sr = macplus.sr_u64(mut r, data)
+    c.cacr = macplus.sr_u64(mut r, data); c.caar = macplus.sr_u64(mut r, data)
+    c.sfc = macplus.sr_u64(mut r, data); c.dfc = macplus.sr_u64(mut r, data); c.vbr = macplus.sr_u64(mut r, data)
+    c.usp = macplus.sr_u64(mut r, data); c.isp = macplus.sr_u64(mut r, data); c.msp = macplus.sr_u64(mut r, data)
+    c.mmusr = macplus.sr_u64(mut r, data); c.has_prefetch = macplus.sr_bool(mut r, data)
+    c.prefetch_pc = macplus.sr_u64(mut r, data); c.prefetch_word = macplus.sr_u64(mut r, data)
+    c.fpu_used = macplus.sr_bool(mut r, data); c.has_fpu = macplus.sr_bool(mut r, data)
+    for i in 0..8 {
+        let hi = macplus.sr_u32(mut r, data)
+        let lo = macplus.sr_u32(mut r, data)
+        c.fp[i] = f64_from_d64(hi, lo)
+    }
+    c.fpcr = macplus.sr_u64(mut r, data); c.fpsr = macplus.sr_u64(mut r, data); c.fpiar = macplus.sr_u64(mut r, data)
+    b.overlay = macplus.sr_bool(mut r, data); b.cycles = macplus.sr_u64(mut r, data)
+    b.tc = macplus.sr_u64(mut r, data); b.crp = macplus.sr_u64(mut r, data); b.srp = macplus.sr_u64(mut r, data)
+    b.tt0 = macplus.sr_u64(mut r, data); b.tt1 = macplus.sr_u64(mut r, data)
+    b.video_frame = macplus.sr_u64(mut r, data); b.video_irq = macplus.sr_bool(mut r, data); b.legacy_vblank = macplus.sr_bool(mut r, data)
+    b.via1_a = macplus.sr_u64(mut r, data); b.via1_ddra = macplus.sr_u64(mut r, data)
+    b.via1_ier = macplus.sr_u64(mut r, data); b.via1_acr = macplus.sr_u64(mut r, data); b.via1_pcr = macplus.sr_u64(mut r, data)
+    load_via_timers(mut r, data, mut b.via1_timers)
+    b.via2_a = macplus.sr_u64(mut r, data); b.via2_ddra = macplus.sr_u64(mut r, data)
+    b.via2_b = macplus.sr_u64(mut r, data); b.via2_ddrb = macplus.sr_u64(mut r, data)
+    b.via2_ier = macplus.sr_u64(mut r, data); b.via2_acr = macplus.sr_u64(mut r, data); b.via2_pcr = macplus.sr_u64(mut r, data)
+    b.via2_sr = macplus.sr_u64(mut r, data)
+    load_via_timers(mut r, data, mut b.via2_timers)
+    macplus.load_via_state(mut r, data, mut b.adb_via)
+    macplus.load_adb_state(mut r, data, mut b.adb)
+    macplus.load_rtc_state(mut r, data, mut b.rtc)
+    macplus.load_scc_state(mut r, data, mut b.scc)
+    macplus.load_floppy_state(mut r, data, mut b.iwm, mut b.swim, mut b.drive)
+    b.rbv.buf_b = macplus.sr_u64(mut r, data); b.rbv.mon_p = macplus.sr_u64(mut r, data); b.rbv.mon_sense = macplus.sr_u64(mut r, data)
+    b.rbv.sier = macplus.sr_u64(mut r, data); b.rbv.ier = macplus.sr_u64(mut r, data); b.rbv.ifr = macplus.sr_u64(mut r, data)
+    b.rbv.vbl_irq = macplus.sr_bool(mut r, data); b.rbv.slot_a_irq = macplus.sr_bool(mut r, data)
+    for i in 0..768 { b.rbv.clut[i] = macplus.sr_u8(mut r, data) }
+    b.rbv.clut_addr = macplus.sr_u64(mut r, data); b.rbv.clut_comp = macplus.sr_u64(mut r, data); b.rbv.vdac_ctrl = macplus.sr_u64(mut r, data)
+    b.egret.is_cuda = macplus.sr_bool(mut r, data)
+    for i in 0..256 { b.egret.pram[i] = macplus.sr_u8(mut r, data) }
+    for i in 0..256 { b.egret.ram6805[i] = macplus.sr_u8(mut r, data) }
+    b.egret.seconds = macplus.sr_u64(mut r, data); b.egret.last_sec_cycle = macplus.sr_u64(mut r, data)
+    for i in 0..32 { b.egret.rx[i] = macplus.sr_u8(mut r, data) }
+    b.egret.rx_len = macplus.sr_u64(mut r, data)
+    for i in 0..32 { b.egret.tx[i] = macplus.sr_u8(mut r, data) }
+    b.egret.tx_len = macplus.sr_u64(mut r, data); b.egret.tx_pos = macplus.sr_u64(mut r, data)
+    b.egret.phase = macplus.sr_u64(mut r, data); b.egret.treq = macplus.sr_bool(mut r, data)
+    b.egret.last_tip = macplus.sr_bool(mut r, data); b.egret.last_byteack = macplus.sr_bool(mut r, data)
+    b.egret.autopoll = macplus.sr_bool(mut r, data); b.egret.auto_rate = macplus.sr_u64(mut r, data)
+    b.egret.poll_due = macplus.sr_u64(mut r, data); b.egret.due = macplus.sr_u64(mut r, data)
+    b.egret.pending_sr = macplus.sr_u64(mut r, data); b.egret.sr_pending = macplus.sr_bool(mut r, data)
+    b.egret.pending_treq_high = macplus.sr_bool(mut r, data)
+    b.egret.kbd_addr = macplus.sr_u64(mut r, data); b.egret.kbd_handler = macplus.sr_u64(mut r, data)
+    b.egret.mouse_addr = macplus.sr_u64(mut r, data); b.egret.mouse_handler = macplus.sr_u64(mut r, data)
+    for i in 0..2048 { b.sound.table[i] = macplus.sr_u8(mut r, data) }
+    for i in 0..8 { b.sound.channels[i] = macplus.sr_u64(mut r, data) }
+    b.sound.mode = macplus.sr_u64(mut r, data); b.sound.clock = macplus.sr_u64(mut r, data)
+    b.sound.volume = macplus.sr_u64(mut r, data); b.sound.control = macplus.sr_u64(mut r, data)
+    b.sound.fifo_ctrl = macplus.sr_u64(mut r, data)
+    b.sound.fifo_a_head = macplus.sr_u64(mut r, data); b.sound.fifo_a_count = macplus.sr_u64(mut r, data)
+    b.sound.fifo_b_head = macplus.sr_u64(mut r, data); b.sound.fifo_b_count = macplus.sr_u64(mut r, data)
+    b.sound.irq = macplus.sr_bool(mut r, data); b.sound.sampled_at = macplus.sr_u64(mut r, data)
+    for i in 0..16 { b.toby.regs[i] = macplus.sr_u8(mut r, data) }
+    for i in 0..768 { b.toby.clut[i] = macplus.sr_u8(mut r, data) }
+    b.toby.clut_addr = macplus.sr_u64(mut r, data); b.toby.clut_comp = macplus.sr_u64(mut r, data)
+    b.toby.vbl_enabled = macplus.sr_bool(mut r, data); b.toby.vbl_irq = macplus.sr_bool(mut r, data)
+    macplus.sr_copy_exact(mut r, data, mut b.toby.vram)
+    macplus.sr_copy_exact(mut r, data, mut b.ram)
+    macplus.sr_copy_exact(mut r, data, mut b.video_ram)
+    if !r.ok { return false }
+    b.keys.clear(); b.key_index = 0
+    flush_tlb(mut b)
+    b.next_irq_cycle = 0
+    b.last_irq_cycle = b.cycles
+    macplus.scsi_reset_bus(mut b.scsi)
+    true
+}
+
+pub fn hard_reset(mut c: Cpu, mut b: Bus) fails { Fault } {
+    for i in 0..b.ram.len() { b.ram[i] = 0 }
+    for i in 0..b.video_ram.len() { b.video_ram[i] = 0 }
+    for i in 0..b.toby.vram.len() { b.toby.vram[i] = 0 }
+    for i in 0..16 { b.toby.regs[i] = 0 }
+    b.toby.clut_addr = 0; b.toby.clut_comp = 0
+    b.toby.vbl_enabled = false; b.toby.vbl_irq = false
+    let sense = b.rbv.mon_sense
+    b.rbv = new_rbv(sense)
+    let saved_pram = b.egret.pram
+    let is_cuda = b.egret.is_cuda
+    let secs = b.egret.seconds
+    b.egret = if is_cuda { new_cuda() } else { new_egret() }
+    b.egret.pram = saved_pram
+    b.egret.seconds = secs
+    b.overlay = true
+    b.via1_a = 0; b.via1_ddra = 0
+    b.via1_ier = 0; b.via1_acr = 0; b.via1_pcr = 0
+    b.via1_timers = ViaTimers {}
+    b.via2_a = 0; b.via2_ddra = 0; b.via2_b = 0; b.via2_ddrb = 0
+    b.via2_ier = 0; b.via2_acr = 0; b.via2_pcr = 0; b.via2_sr = 0
+    b.via2_timers = ViaTimers {}
+    b.adb_via = macplus.Via {}
+    b.adb = macplus.Adb {}
+    b.keys.clear(); b.key_index = 0
+    let loopback = b.scc.loopback
+    b.scc = macplus.new_scc()
+    b.scc.loopback = loopback
+    let cap_audio = b.sound.capture_audio
+    b.sound = Sound { capture_audio: cap_audio }
+    b.iwm = macplus.Iwm {}
+    b.swim = macplus.Swim {}
+    b.cycles = 0
+    b.tc = 0; b.crp = 0; b.srp = 0; b.tt0 = 0; b.tt1 = 0
+    b.video_frame = 0; b.video_irq = false; b.legacy_vblank = true
+    flush_tlb(mut b)
+    b.next_irq_cycle = 0; b.last_irq_cycle = 0
+    macplus.scsi_reset_bus(mut b.scsi)
+    c = reset(b)?
+}
