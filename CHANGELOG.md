@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.4
+
+- Upgrade NCR 5380 SCSI bus (`pkg/macplus/scsi.blood`) to a multi-ID SCSI-1/2
+  bus (target IDs 0–6 with priority arbitration) and add an AppleCD SC / Sony
+  CDU-8003A SCSI CD-ROM target (`INQUIRY` type 5, `READ CAPACITY(10)`, `READ TOC`
+  LBA/MSF, 2048-byte `READ(10)`, `MODE SELECT(6)` 2048/512 block-size switching,
+  `MODE SENSE(6)/(10)`, write-protect sense), exposed via `--scsi-id N:PATH`,
+  `--scsi-cd PATH`, and `--scsi-cd-id N:PATH`.
+- Add live host serial transport (`--serial-pty`, `--serial-tcp PORT`) bridging
+  Z8530 SCC Channel A TX/RX FIFOs to a macOS PTY or `127.0.0.1` TCP socket in
+  `app/hostio.m`.
+- Add NuBus Slot A DP8390 Ethernet card (`pkg/mac30/ethernet.blood`, `caps: []`)
+  with valid NuBus Declaration ROM + Apple CRC, 16 KiB dual-port shared RAM,
+  DP8390 register pages 0–2, RX/TX rings, Remote DMA, Slot A IRQ wiring into
+  RBV (IIci) and VIA2 (IIcx), and localhost UDP packet bridge (`--ethernet`,
+  `--eth-udp LOCAL:REMOTE`).
+- Add interactive UX polish: live window title-bar RAM & device status and
+  host-to-guest ASCII clipboard paste (`F11` / `Cmd+Shift+V`) with automatic
+  Shift handling.
+- Add 68030 ISA/MMU/FPU conformance tests (`pkg/mac30/cpu_tests.blood`),
+  fixing `TRAPF` condition handling in `pkg/mac30/cpu.blood`.
+- Expand `ROADMAP.md` and `BACKLOG.md` with upcoming Blood `0.0.26` upgrade and
+  additional 68k Mac models (IIx, IIsi, LC/LC II, Color Classic, Mac II,
+  Quadra 700/800/650, IIfx, and PowerBook 100/140/170).
+
 ## 0.1.3
 
 - Add full **System 7.0.1** boot support across **Macintosh Plus (`--ram 4m`)**,

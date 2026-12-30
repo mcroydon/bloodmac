@@ -9,6 +9,21 @@ pub extern service AudioHost {
     fn close() = "bloodmac_audio_close";
 }
 
+pub extern service HostIo {
+    fn serial_open_pty() -> u64 = "bloodmac_serial_open_pty";
+    fn serial_open_tcp(port: u64) -> u64 = "bloodmac_serial_open_tcp";
+    fn serial_tx(byte: u64) = "bloodmac_serial_tx";
+    fn serial_rx() -> u64 = "bloodmac_serial_rx";
+    fn eth_open_udp(local_port: u64, remote_port: u64) -> u64 = "bloodmac_eth_open_udp";
+    fn eth_tx_byte(byte: u64) = "bloodmac_eth_tx_byte";
+    fn eth_tx_send() = "bloodmac_eth_tx_send";
+    fn eth_rx_poll() -> u64 = "bloodmac_eth_rx_poll";
+    fn eth_rx_byte(index: u64) -> u64 = "bloodmac_eth_rx_byte";
+    fn paste_begin() -> u64 = "bloodmac_paste_begin";
+    fn paste_byte(index: u64) -> u64 = "bloodmac_paste_byte";
+    fn close() = "bloodmac_hostio_close";
+}
+
 priv fn stream_audio(samples: [u8]) needs { AudioHost } {
     let i: u64 = 0
     while i < samples.len() {
@@ -191,6 +206,10 @@ priv trait WindowGuest {
     fn drive_empty(g: Self) -> bool;
     fn eject_floppy(mut g: Self);
     fn insert_floppy(mut g: Self, data: [u8]);
+    fn take_serial_tx(mut g: Self) -> Vec<u8>;
+    fn push_serial_rx(mut g: Self, byte: u8);
+    fn take_eth_tx(mut g: Self) -> Vec<Vec<u8>>;
+    fn push_eth_rx(mut g: Self, frame: [u8]);
 }
 
 priv struct CompactGuest {
@@ -230,6 +249,10 @@ impl WindowGuest for CompactGuest {
     fn drive_empty(g: CompactGuest) -> bool { g.bus.drive.media.is_empty() }
     fn eject_floppy(mut g: CompactGuest) { macplus.eject_disk(mut g.bus.drive) }
     fn insert_floppy(mut g: CompactGuest, data: [u8]) { macplus.insert_disk(mut g.bus.drive, data) }
+    fn take_serial_tx(mut g: CompactGuest) -> Vec<u8> { macplus.scc_take_tx(mut g.bus.scc, true) }
+    fn push_serial_rx(mut g: CompactGuest, byte: u8) { macplus.scc_push_rx(mut g.bus.scc, true, byte) }
+    fn take_eth_tx(mut _g: CompactGuest) -> Vec<Vec<u8>> { [] }
+    fn push_eth_rx(mut _g: CompactGuest, _frame: [u8]) {}
 }
 
 priv struct Se30Guest {
@@ -291,6 +314,22 @@ impl WindowGuest for Se30Guest {
     fn drive_empty(g: Se30Guest) -> bool { g.bus.drive.media.is_empty() }
     fn eject_floppy(mut g: Se30Guest) { macplus.eject_disk(mut g.bus.drive) }
     fn insert_floppy(mut g: Se30Guest, data: [u8]) { macplus.insert_disk(mut g.bus.drive, data) }
+    fn take_serial_tx(mut g: Se30Guest) -> Vec<u8> { macplus.scc_take_tx(mut g.bus.scc, true) }
+    fn push_serial_rx(mut g: Se30Guest, byte: u8) { macplus.scc_push_rx(mut g.bus.scc, true, byte) }
+    fn take_eth_tx(mut g: Se30Guest) -> Vec<Vec<u8>> {
+        if g.bus.eth.enabled { mac30.eth_take_tx(mut g.bus.eth) } else { [] }
+    }
+    fn push_eth_rx(mut g: Se30Guest, frame: [u8]) {
+        if g.bus.eth.enabled && mac30.eth_push_rx(mut g.bus.eth, frame) {
+            g.bus.next_irq_cycle = 0
+        }
+    }
+}
+
+pub struct ScsiMount {
+    id: u64 = 0,
+    path: str = "",
+    cdrom: bool = false,
 }
 
 pub struct RunOpts {
@@ -299,8 +338,56 @@ pub struct RunOpts {
     overlay_path: str = "",
     scsi_path: str = "",
     scsi_overlay_path: str = "",
+    scsi_mounts: Vec<ScsiMount> = [],
     serial_loopback: bool = false,
+    serial_pty: bool = false,
+    serial_tcp_port: u64 = 0,
+    ethernet: bool = false,
+    eth_local_port: u64 = 0,
+    eth_remote_port: u64 = 0,
     swap_disks: Vec<str> = [],
+}
+
+priv fn format_window_title(base: str, ram_bytes: u64, has_scsi: bool, has_cd: bool, has_eth: bool, has_serial: bool) -> str {
+    let mem = if ram_bytes >= 1048576 { "${ram_bytes / 1048576} MB" } else { "${ram_bytes / 1024} KB" }
+    let s1 = if has_scsi { ", SCSI" } else { "" }
+    let s2 = if has_cd { ", CD" } else { "" }
+    let s3 = if has_eth { ", Eth" } else { "" }
+    let s4 = if has_serial { ", Serial" } else { "" }
+    "$base ($mem$s1$s2$s3$s4)"
+}
+
+priv fn open_host_io(opts: RunOpts, has_eth: bool) -> (bool, bool) needs { HostIo, std.sys.Stdio } {
+    let serial_live = false
+    if opts.serial_pty {
+        serial_live = HostIo.serial_open_pty() != 0
+        if !serial_live { std.sys.Stdio.eprintln("warning: failed to open serial PTY") }
+    } else if opts.serial_tcp_port != 0 {
+        serial_live = HostIo.serial_open_tcp(opts.serial_tcp_port) != 0
+        if !serial_live { std.sys.Stdio.eprintln("warning: failed to listen on serial TCP port ${opts.serial_tcp_port}") }
+    }
+    let eth_live = false
+    if has_eth && opts.eth_local_port != 0 && opts.eth_remote_port != 0 {
+        eth_live = HostIo.eth_open_udp(opts.eth_local_port, opts.eth_remote_port) != 0
+        if !eth_live { std.sys.Stdio.eprintln("warning: failed to open Ethernet UDP bridge") }
+    }
+    (serial_live, eth_live)
+}
+
+pub fn mount_extra_scsi(mut scsi: macplus.Scsi, mounts: [ScsiMount]) needs { std.sys.Fs, std.sys.Stdio } {
+    for m in mounts {
+        let cap: u64 = if m.cdrom { 734003200 } else { MAX_SCSI_BYTES }
+        let data = read_optional(m.path, cap)
+        if data.is_empty() {
+            std.sys.Stdio.eprintln("ignoring SCSI ID ${m.id} (${m.path}): failed to read image")
+            continue
+        }
+        if m.cdrom {
+            macplus.mount_scsi_cdrom_at(mut scsi, m.id, data)
+        } else {
+            macplus.mount_scsi_disk_at(mut scsi, m.id, data)
+        }
+    }
 }
 
 priv fn read_optional(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } {
@@ -309,7 +396,7 @@ priv fn read_optional(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs }
     if r is .Ok(bytes) { std.bytes.Bytes.into_vec(move bytes) } else { [] }
 }
 
-pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     if opts.ram_bytes != 0 && !model.valid_ram(opts.ram_bytes) {
         std.sys.Stdio.eprintln("RAM size is not valid for selected compact Mac model (use 1m, 2m or 4m on Plus/SE/Classic)")
         return 2
@@ -330,6 +417,7 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
             }
         }
     }
+    mount_extra_scsi(mut b.scsi, opts.scsi_mounts.view_of())
     b.scc.loopback = opts.serial_loopback
     if !opts.overlay_path.is_empty() {
         let ov = read_optional(opts.overlay_path, 2097152)
@@ -339,7 +427,7 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
     }
     b.raster = Vec.filled(21888, 0)
     let c = macplus.reset(mut b)?
-    let title = match model {
+    let base_title = match model {
         .Plus => "Bloodmac — Macintosh Plus",
         .Mac512Ke => "Bloodmac — Macintosh 512Ke",
         .Mac128K => "Bloodmac — Macintosh 128K",
@@ -348,10 +436,13 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
         .SeFdhd => "Bloodmac — Macintosh SE FDHD",
         .Classic => "Bloodmac — Macintosh Classic",
     }
+    let has_cd = for m in opts.scsi_mounts.view_of() { if m.cdrom { break true } } else { false }
+    let (serial_live, _) = if check.is_empty() { open_host_io(opts, false) } else { (false, false) }
+    let title = format_window_title(base_title, b.ram.len(), b.scsi.has_targets, has_cd, false, serial_live)
     let hd = b.drive.high_density
     let guest = CompactGuest { bus: move b, cpu: move c }
     let swaps = load_swap_disks(opts.swap_disks, model.has_superdrive(), model.disk_size())
-    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, 512, 342, swaps)?
+    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, 512, 342, swaps, serial_live, false)?
     if !opts.pram_path.is_empty() { std.sys.Fs.write(opts.pram_path, macplus.save_pram(guest.bus.rtc))? }
     if !opts.overlay_path.is_empty() && guest.bus.drive.dirty {
         std.sys.Fs.write(opts.overlay_path, macplus.export_overlay(guest.bus.drive, disk))?
@@ -362,7 +453,7 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
     rc
 }
 
-pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let b = match model {
         .IIcx => mac30.iicx(move image, move video)?,
         .IIci => mac30.iici(move image)?,
@@ -391,7 +482,11 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
             }
         }
     }
+    mount_extra_scsi(mut b.scsi, opts.scsi_mounts.view_of())
     b.scc.loopback = opts.serial_loopback
+    if (opts.ethernet || opts.eth_local_port != 0) && (model == .IIci || model == .IIcx) {
+        mac30.enable_ethernet(mut b.eth)
+    }
     if !disk.is_empty() {
         if !opts.overlay_path.is_empty() {
             let ov = read_optional(opts.overlay_path, 2097152)
@@ -404,15 +499,18 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
     let hd = b.drive.high_density
     let gw = mac30.display_width(b)
     let gh = mac30.display_height(b)
-    let title = match model {
+    let base_title = match model {
         .IIcx => "Bloodmac — Macintosh IIcx",
         .IIci => "Bloodmac — Macintosh IIci",
         .ClassicII => "Bloodmac — Macintosh Classic II",
         .Se30 => "Bloodmac — Macintosh SE/30",
     }
+    let has_cd = for m in opts.scsi_mounts.view_of() { if m.cdrom { break true } } else { false }
+    let (serial_live, eth_live) = if check.is_empty() { open_host_io(opts, b.eth.enabled) } else { (false, false) }
+    let title = format_window_title(base_title, b.ram.len(), b.scsi.has_targets, has_cd, b.eth.enabled, serial_live)
     let guest = Se30Guest { bus: move b, cpu: move c }
     let swaps = load_swap_disks(opts.swap_disks, true, 819200)
-    let rc = play_window(mut guest, title, check, hd, false, true, gw, gh, swaps)?
+    let rc = play_window(mut guest, title, check, hd, false, true, gw, gh, swaps, serial_live, eth_live)?
     if !opts.pram_path.is_empty() {
         let data = if model == .ClassicII { mac30.egret_save_pram(guest.bus.egret) } else { macplus.save_pram(guest.bus.rtc) }
         std.sys.Fs.write(opts.pram_path, data)?
@@ -443,7 +541,7 @@ priv fn load_swap_disks(paths: [str], superdrive: bool, base_size: u64) -> Vec<V
     out
 }
 
-priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64, swaps: [Vec<u8>]) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64, swaps: [Vec<u8>], serial_live: bool, eth_live: bool) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let init_scale: f32 = if guest_w > 512 { 1.5 } else { 2.0 }
     let init_w = guest_w.to_f32() * init_scale
     let init_h = guest_h.to_f32() * init_scale
@@ -452,6 +550,7 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
     defer sh.close()
     defer CursorHost.update(0.0, 0.0, 0.0, 0.0)
     defer AudioHost.close()
+    defer HostIo.close()
     let scene = ui.Scene.open<u64>(32, init_w, init_h + TITLE_HEIGHT)
     let d = Display { image: ui.ImageId.none(), guest_w, guest_h, w: init_w, h: init_h }
     let rgba: Vec<u8> = Vec.filled(guest_w * guest_h * 4, 255)
@@ -467,6 +566,11 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
     let swap_idx: u64 = 0
     let empty_frames: u64 = 0
     let had_disk = !guest.drive_empty()
+    let paste_queue: Vec<u8> = []
+    let paste_pos: u64 = 0
+    let paste_phase: u64 = 0
+    let paste_code: u64 = 255
+    let paste_shift = false
     loop {
         let now = std.perf.now_ns()
         let wait = if now < deadline { (deadline - now + 999999) / 1000000 } else { 0 }
@@ -505,6 +609,15 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                     swap_idx = (swap_idx + 1) % swaps.len()
                     had_disk = true
                     empty_frames = 0
+                    continue
+                }
+                // F11 (103) or Cmd+Shift+V (9 with mods 3) pastes host clipboard ASCII text into guest.
+                if e.kind == 7 && (e.b == 103 || (e.b == 9 && (e.mods & 3) == 3)) {
+                    let n = HostIo.paste_begin()
+                    paste_queue.clear()
+                    paste_pos = 0
+                    paste_phase = 0
+                    for pi in 0..n { paste_queue.push(HostIo.paste_byte(pi).to_u8()) }
                     continue
                 }
                 guest.key(mut held, 55, (e.mods & 1) != 0)
@@ -595,6 +708,52 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
             } else {
                 had_disk = true
                 empty_frames = 0
+            }
+        }
+        if check.is_empty() && paste_pos < paste_queue.len() {
+            if paste_phase == 0 {
+                let ch = paste_queue[paste_pos].to_u64()
+                paste_code = macplus.text_key(ch)
+                paste_shift = macplus.text_key_shifted(ch)
+                if paste_code < 64 {
+                    if paste_shift { guest.key(mut held, 56, true) }
+                    guest.key(mut held, paste_code, true)
+                    paste_phase = 1
+                } else {
+                    paste_pos += 1
+                }
+            } else {
+                guest.key(mut held, paste_code, false)
+                if paste_shift { guest.key(mut held, 56, false) }
+                paste_phase = 0
+                paste_pos += 1
+                if paste_pos >= paste_queue.len() {
+                    paste_queue.clear()
+                    paste_pos = 0
+                }
+            }
+        }
+        if check.is_empty() && serial_live {
+            let tx = guest.take_serial_tx()
+            for b in tx.view_of() { HostIo.serial_tx(b.to_u64()) }
+            for _ in 0..64 {
+                let rx = HostIo.serial_rx()
+                if rx >= 256 { break }
+                guest.push_serial_rx(rx.to_u8())
+            }
+        }
+        if check.is_empty() && eth_live {
+            let pkts = guest.take_eth_tx()
+            for pkt in pkts.view_of() {
+                for b in pkt.view_of() { HostIo.eth_tx_byte(b.to_u64()) }
+                HostIo.eth_tx_send()
+            }
+            for _ in 0..16 {
+                let n = HostIo.eth_rx_poll()
+                if n == 0 { break }
+                let frame: Vec<u8> = Vec.with_capacity<u8>(n)
+                for i in 0..n { frame.push(HostIo.eth_rx_byte(i).to_u8()) }
+                guest.push_eth_rx(frame)
             }
         }
         guest.tick_frame(mut p, frame)?

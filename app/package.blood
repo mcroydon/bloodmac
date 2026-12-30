@@ -1,11 +1,27 @@
 Package {
     name: "bloodmac"
-    version: "0.1.3"
+    version: "0.1.4"
     entry: "bloodmac.main"
     ffi: .Some { value: Ffi {
-        symbols: ["bloodmac_cursor", "bloodmac_audio_push8", "bloodmac_audio_close"]
+        symbols: [
+            "bloodmac_cursor",
+            "bloodmac_audio_push8",
+            "bloodmac_audio_close",
+            "bloodmac_serial_open_pty",
+            "bloodmac_serial_open_tcp",
+            "bloodmac_serial_tx",
+            "bloodmac_serial_rx",
+            "bloodmac_eth_open_udp",
+            "bloodmac_eth_tx_byte",
+            "bloodmac_eth_tx_send",
+            "bloodmac_eth_rx_poll",
+            "bloodmac_eth_rx_byte",
+            "bloodmac_paste_begin",
+            "bloodmac_paste_byte",
+            "bloodmac_hostio_close",
+        ]
         macos: Link {
-            c_sources: ["cursor.m", "audio.m"]
+            c_sources: ["cursor.m", "audio.m", "hostio.m"]
             c_flags: ["-fobjc-arc"]
             frameworks: ["AppKit", "AudioToolbox"]
         }

@@ -531,13 +531,91 @@ test "NCR 5380 SCSI disk target handles INQUIRY, READ CAPACITY, WRITE(6) and REA
     assert b.scsi.reads == 1
     // Controller reset preserves mounted SCSI disk image.
     scsi_reset_controller(mut b.scsi)
-    assert b.scsi.disk.len() == 16 * 512 && b.scsi.disk[0] == 0x45
+    assert scsi_target_mounted(b.scsi, 0) && b.scsi.targets[0].data.len() == 16 * 512 && b.scsi.targets[0].data[0] == 0x45
     // SCSI diff overlay persists only modified blocks and replays onto base image.
     let ov = export_scsi_overlay(b.scsi, img)
     assert ov.len() == 8 + 516
     let s2 = Scsi {}
     mount_scsi_disk_with_overlay(mut s2, img, ov)
-    assert s2.disk[2 * 512] == 0x5a && s2.disk[2 * 512 + 1] == 0x5b && img[2 * 512] == 0
+    assert s2.targets[0].data[2 * 512] == 0x5a && s2.targets[0].data[2 * 512 + 1] == 0x5b && img[2 * 512] == 0
+}
+
+priv fn scsi_select_id_and_cmd(mut b: Bus, id: u64, cdb: [u8]) fails { Fault } {
+    write_byte(mut b, 0x580001, 0x80 | (1 << id), 5)?
+    write_byte(mut b, 0x580011, 0x05, 5)?
+    assert (read_byte(mut b, 0x580040, 5)? & 0x40) != 0
+    write_byte(mut b, 0x580011, 0x01, 5)?
+    assert (read_byte(mut b, 0x580040, 5)? & 0x3c) == 0x28
+    for i in 0..cdb.len() {
+        write_byte(mut b, 0x580001, cdb[i].to_u64(), 5)?
+        write_byte(mut b, 0x580011, 0x11, 5)?
+        write_byte(mut b, 0x580011, 0x01, 5)?
+    }
+    write_byte(mut b, 0x580011, 0x00, 5)?
+}
+
+test "multi-ID SCSI bus arbitrates IDs 0..6 and serves AppleCD SC CD-ROM target commands" {
+    let b = plus(diagnostic())?
+    let hd0: Vec<u8> = Vec.filled(8 * 512, 0x11)
+    let hd2: Vec<u8> = Vec.filled(8 * 512, 0x22)
+    let iso: Vec<u8> = Vec.filled(4 * 2048, 0)
+    iso[2048] = 0xcd; iso[2048 + 2047] = 0xef
+    mount_scsi_disk_at(mut b.scsi, 0, hd0)
+    mount_scsi_disk_at(mut b.scsi, 2, hd2)
+    mount_scsi_cdrom_at(mut b.scsi, 3, iso)
+    // Unmounted ID 5 must NOT assert BSY during selection.
+    write_byte(mut b, 0x580001, 0x80 | (1 << 5), 5)?
+    write_byte(mut b, 0x580011, 0x05, 5)?
+    assert (read_byte(mut b, 0x580040, 5)? & 0x40) == 0
+    write_byte(mut b, 0x580011, 0x00, 5)?
+    // Read block 0 from ID 2 -> 0x22; from ID 0 -> 0x11.
+    scsi_select_id_and_cmd(mut b, 2, [0x08, 0, 0, 0, 1, 0])?
+    assert read_byte(mut b, 0x580200, 5)? == 0x22
+    for _ in 1..512 { let _ = read_byte(mut b, 0x580200, 5)? }
+    assert scsi_finish_status(mut b)? == 0
+    scsi_select_id_and_cmd(mut b, 0, [0x08, 0, 0, 0, 1, 0])?
+    assert read_byte(mut b, 0x580200, 5)? == 0x11
+    for _ in 1..512 { let _ = read_byte(mut b, 0x580200, 5)? }
+    assert scsi_finish_status(mut b)? == 0
+    // CD-ROM at ID 3: INQUIRY returns type 0x05 + removable 0x80 + "SONY    CD-ROM CDU-8003A".
+    scsi_select_id_and_cmd(mut b, 3, [0x12, 0, 0, 0, 36, 0])?
+    let inq: Vec<u8> = []
+    for _ in 0..36 { inq.push(read_byte(mut b, 0x580200, 5)?.to_u8()) }
+    assert scsi_finish_status(mut b)? == 0
+    assert inq[0] == 5 && inq[1] == 0x80 && inq[8] == 83 && inq[16] == 67
+    // CD-ROM READ CAPACITY(10): 4 sectors -> last LBA=3, block size=2048 (0x0800).
+    scsi_select_id_and_cmd(mut b, 3, [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0])?
+    let cap: Vec<u8> = []
+    for _ in 0..8 { cap.push(read_byte(mut b, 0x580200, 5)?.to_u8()) }
+    assert scsi_finish_status(mut b)? == 0
+    assert cap[3] == 3 && cap[6] == 8 && cap[7] == 0
+    // CD-ROM READ TOC (LBA format, 20 bytes): track 1 at 0, lead-out 0xAA at 4.
+    scsi_select_id_and_cmd(mut b, 3, [0x43, 0, 0, 0, 0, 0, 0, 0, 20, 0])?
+    let toc: Vec<u8> = []
+    for _ in 0..20 { toc.push(read_byte(mut b, 0x580200, 5)?.to_u8()) }
+    assert scsi_finish_status(mut b)? == 0
+    assert toc[2] == 1 && toc[3] == 1 && toc[6] == 1 && toc[14] == 0xaa && toc[19] == 4
+    // CD-ROM READ(10) sector 1 (2048 bytes).
+    scsi_select_id_and_cmd(mut b, 3, [0x28, 0, 0, 0, 0, 1, 0, 0, 1, 0])?
+    let first = read_byte(mut b, 0x580200, 5)?
+    for _ in 1..2047 { let _ = read_byte(mut b, 0x580200, 5)? }
+    let last = read_byte(mut b, 0x580200, 5)?
+    assert scsi_finish_status(mut b)? == 0
+    assert first == 0xcd && last == 0xef
+    // CD-ROM WRITE(6) rejected with CHECK CONDITION (2) and sense key 7 / ASC 0x27 (Write Protected).
+    scsi_select_id_and_cmd(mut b, 3, [0x0a, 0, 0, 0, 1, 0])?
+    assert scsi_finish_status(mut b)? == 2
+    scsi_select_id_and_cmd(mut b, 3, [0x03, 0, 0, 0, 18, 0])?
+    let sense: Vec<u8> = []
+    for _ in 0..18 { sense.push(read_byte(mut b, 0x580200, 5)?.to_u8()) }
+    assert scsi_finish_status(mut b)? == 0
+    assert sense[2] == 7 && sense[12] == 0x27
+    // MODE SELECT(6) switches CD-ROM block size from 2048 to 512 bytes for Apple HFS drivers.
+    scsi_select_id_and_cmd(mut b, 3, [0x15, 0, 0, 0, 12, 0])?
+    let msel: [u8; 12] = [0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 2, 0]
+    for i in 0..12 { write_byte(mut b, 0x580201, msel[i].to_u64(), 5)? }
+    assert scsi_finish_status(mut b)? == 0
+    assert b.scsi.targets[3].block_size == 512
 }
 
 test "floppy eject_disk and insert_disk toggle media presence and disk-switched sense" {
@@ -575,4 +653,6 @@ test "host_key_to_adb maps Control and arrow keys and queue_adb_key accepts exte
     queue_adb_key(mut keys, mut held, 59, true)
     queue_adb_key(mut keys, mut held, 99, true) // unmapped > 63 ignored
     assert keys.len() == 3 && keys[0] == 62 && keys[1] == 190 && keys[2] == 54
+    assert text_key(13) == 36 && text_key(9) == 48
+    assert text_key_shifted(65) && !text_key_shifted(97) && text_key_shifted(33) && !text_key_shifted(49)
 }

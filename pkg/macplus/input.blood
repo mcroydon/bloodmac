@@ -39,6 +39,8 @@ pub fn mouse_button(mut b: Bus, down: bool) {
 // Blood's macOS host sends printable key-downs as Unicode and releases
 // as hardware codes. The M0110 protocol uses the US physical layout.
 pub fn text_key(ch: u64) -> u64 {
+    if ch == 13 || ch == 10 { return 36 } // Return
+    if ch == 9 { return 48 }              // Tab
     let lower = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
     if lower == 32 { return 49 }
     let keys = "asdfhgzxcv bqweryt123465=97-80]ou[ip lj'k;\\,/nm.  `"
@@ -48,6 +50,13 @@ pub fn text_key(ch: u64) -> u64 {
     let punctuation = "\" :|<?  >  ~"
     for i in 0..punctuation.len() { if punctuation.byte(i).to_u64() == lower { return 39 + i } }
     255
+}
+
+pub fn text_key_shifted(ch: u64) -> bool {
+    if ch >= 65 && ch <= 90 { return true }
+    let shifted = "!@#$%^&*()_+{}|:\"<>?~"
+    for i in 0..shifted.len() { if shifted.byte(i).to_u64() == ch { return true } }
+    false
 }
 
 pub fn host_key_to_adb(code: u64) -> u64 {

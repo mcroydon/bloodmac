@@ -74,9 +74,15 @@ SE/30/IIcx/IIci), `--pram PATH` (persistent 256-byte PRAM), `--floppy-overlay PA
 (non-destructive writable GCR/MFM sector diff overlay), `--swap-floppy PATH`
 (repeatable runtime floppy swap via F12, Cmd+Opt+E, or guest eject),
 `--scsi PATH` (SCSI ID 0 hard disk image up to 256 MiB), `--scsi-overlay PATH`
-(non-destructive writable SCSI 512-byte diff overlay), and `--serial-loopback`
-(Z8530 SCC local serial loopback). Raw and Disk Copy 4.2 (`.image`) floppy
-images are accepted transparently.
+(non-destructive writable SCSI 512-byte diff overlay), `--scsi-id N:PATH`
+(attach additional SCSI hard disks on IDs 0–6), `--scsi-cd PATH` /
+`--scsi-cd-id N:PATH` (AppleCD SC / Sony CDU-8003A SCSI CD-ROM target, default
+ID 3), `--serial-loopback` / `--serial-pty` / `--serial-tcp PORT` (Z8530 SCC
+Modem port loopback, macOS PTY, or `127.0.0.1` TCP bridge), and `--ethernet` /
+`--eth-udp LOCAL:REMOTE` (NuBus Slot A DP8390 Ethernet card on IIcx/IIci with
+optional `127.0.0.1` UDP packet bridge). Press `F11` or `Cmd+Shift+V` to paste
+host clipboard ASCII text into the guest. Raw and Disk Copy 4.2 (`.image`)
+floppy images are accepted transparently.
 
 Use Blood 0.0.25 on Apple Silicon with macOS 15+ and Clang 16+.
 `blood pkg fetch` installs the locked dependencies before the frozen build.

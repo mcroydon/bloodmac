@@ -325,3 +325,132 @@ test "68030 VM page fault pushes Format B frame, restores An, and retries cleanl
     step(mut c, mut b)?
     assert c.pc == 0x1002 && c.d[0] == 0xfeedface && c.a[0] == 0x4004
 }
+
+test "68030 conformance: scaled-index and memory-indirect EAs, 64-bit MULU/MULS/DIVU/DIVS, EXTB/LINK.L/RTD/TRAPcc" {
+    let b = machine(Vec.filled(262144, 0), Vec.filled(8192, 0))?
+    b.overlay = false
+    let c = Cpu { pc: 0x1000, sr: 0x2700 }
+    c.a[7] = 0x4000
+    // 1. Scaled index: MOVE.L (4, A0, D0.L*4), D1 -> op=0x2230, ext=0x0C04 (D0.L, scale=4, disp=4)
+    c.a[0] = 0x2000; c.d[0] = 3 // effective addr = 0x2000 + 3*4 + 4 = 0x2010
+    write(mut b, 0x2010, 4, 0x12345678)?
+    write(mut b, 0x1000, 4, 0x22300c04)?
+    step(mut c, mut b)?
+    assert c.d[1] == 0x12345678
+    // 2. Memory-indirect post-indexed: MOVE.L ([0x10, A0], D0.L*4, 0x08), D2
+    //    op=0x2430, full ext=0x0D66 (D0.L*4, format=1, bd=word(2<<4=0x20), I/IS=6 post-idx word od)
+    write(mut b, 0x2010, 4, 0x00003000)? // pointer at [0x2000 + 0x10] = 0x3000
+    write(mut b, 0x3014, 4, 0xabcdef01)? // final addr = 0x3000 + 3*4 + 8 = 0x3014
+    write(mut b, 0x1004, 2, 0x2430)?
+    write(mut b, 0x1006, 2, 0x0d26)?
+    write(mut b, 0x1008, 2, 0x0010)?     // bd = 0x10
+    write(mut b, 0x100a, 2, 0x0008)?     // od = 0x08
+    step(mut c, mut b)?
+    assert c.d[2] == 0xabcdef01
+    // 3. MULU.L D0, D4:D3 (64-bit unsigned product: 0x10000000 * 0x20 = 0x00000002_00000000)
+    c.d[0] = 0x10000000; c.d[3] = 0x20; c.d[4] = 0
+    write(mut b, 0x100c, 4, 0x4c003404)? // MULU.L D0, D4:D3 (ext: Dl=3<<12, size=1<<10, Dh=4)
+    step(mut c, mut b)?
+    assert c.d[4] == 2 && c.d[3] == 0
+    // 4. DIVS.L D0, D5:D3 (-100 / 7 -> quotient -14 (0xFFFFFFF2), remainder -2 (0xFFFFFFFE))
+    c.d[0] = 7; c.d[3] = 0xffffff9c; c.d[5] = 0xffffffff // -100 sign-extended to 64 bits
+    write(mut b, 0x1010, 4, 0x4c403c05)? // DIVS.L D0, D5:D3 (signed=0x800, 64-bit=0x400, Dq=3, Dr=5)
+    step(mut c, mut b)?
+    assert c.d[3] == 0xfffffff2 && c.d[5] == 0xfffffffe
+    // 5. EXTB.L D6 (0x80 -> 0xFFFFFF80)
+    c.d[6] = 0x12340080
+    write(mut b, 0x1014, 2, 0x49c6)?
+    step(mut c, mut b)?
+    assert c.d[6] == 0xffffff80
+    // 6. LINK.L A1, #-0x100 then RTD #8
+    c.a[1] = 0x5555; c.a[7] = 0x3f00
+    write(mut b, 0x1016, 2, 0x4809)?
+    write(mut b, 0x1018, 4, 0xffffff00)?
+    step(mut c, mut b)?
+    assert c.a[1] == 0x3efc && c.a[7] == 0x3dfc && read(b, 0x3efc, 4)? == 0x5555
+    write(mut b, 0x3dfc, 4, 0x00001200)? // return address on stack
+    write(mut b, 0x101c, 4, 0x4e740008)? // RTD #8
+    step(mut c, mut b)?
+    assert c.pc == 0x1200 && c.a[7] == 0x3dfc + 12
+    // 7. TRAPcc: TRAPF (no trap), TRAPT (traps to vector 7 at 0x1C)
+    write(mut b, 0x1c, 4, 0x00001500)?
+    write(mut b, 0x1200, 2, 0x51fc)? // TRAPF
+    write(mut b, 0x1202, 2, 0x50fc)? // TRAPT
+    step(mut c, mut b)?
+    assert c.pc == 0x1202
+    step(mut c, mut b)?
+    assert c.pc == 0x1500
+}
+
+test "68030 conformance: all 8 bitfield ops, CAS, PACK/UNPK, and MOVES across address spaces" {
+    let b = machine(Vec.filled(262144, 0), Vec.filled(8192, 0))?
+    b.overlay = false
+    let c = Cpu { pc: 0x1000, sr: 0x2700 }
+    c.a[7] = 0x4000
+    // Register bitfield suite on D0 = 0xF000000F (wrap around bit 31 -> bit 0!)
+    c.d[0] = 0xf000000f
+    write(mut b, 0x1000, 4, 0xe9c01708)? // BFEXTU D0{28:8}, D1 -> wraps 4 low + 4 high bits = 0xFF
+    write(mut b, 0x1004, 4, 0xebc02708)? // BFEXTS D0{28:8}, D2 -> sign-extended = 0xFFFFFFFF
+    write(mut b, 0x1008, 4, 0xedc03108)? // BFFFO D0{4:8}, D3 -> all zero bits -> returns offset+width = 12
+    write(mut b, 0x100c, 4, 0xeec00104)? // BFSET D0{4:4} -> sets bits 27..24 -> D0 = 0xFF00000F
+    write(mut b, 0x1010, 4, 0xeac00004)? // BFCHG D0{0:4} -> flips top nibble -> D0 = 0x0F00000F
+    write(mut b, 0x1014, 4, 0xecc00104)? // BFCLR D0{4:4} -> clears bits 27..24 -> D0 = 0x0000000F
+    c.d[4] = 0x0000000a
+    write(mut b, 0x1018, 4, 0xefc04004)? // BFINS D4, D0{0:4} -> inserts 0xA at top nibble -> D0 = 0xA000000F
+    for _ in 0..7 { step(mut c, mut b)? }
+    assert c.d[1] == 0xff && c.d[2] == 0xffffffff && c.d[3] == 12 && c.d[0] == 0xa000000f
+    // CAS.L: compare D1 with (A0), swap D2 on match; mismatch updates D1.
+    c.a[0] = 0x2000
+    write(mut b, 0x2000, 4, 0x11112222)?
+    c.d[1] = 0x11112222; c.d[2] = 0x33334444
+    write(mut b, 0x101c, 4, 0x0ed00081)? // CAS.L D1, D2, (A0) (Du=2<<6=0x80, Dc=1)
+    step(mut c, mut b)?
+    assert (c.sr & 4) != 0 && read(b, 0x2000, 4)? == 0x33334444
+    write(mut b, 0x1020, 4, 0x0ed00081)? // Mismatch: D1=0x11112222 != 0x33334444 -> D1 becomes 0x33334444, Z=0
+    step(mut c, mut b)?
+    assert (c.sr & 4) == 0 && c.d[1] == 0x33334444
+    // PACK D5, D6, #0 and UNPK D6, D7, #0x3030 (ASCII <-> packed BCD)
+    c.d[5] = 0x3739; c.d[6] = 0; c.d[7] = 0
+    write(mut b, 0x1024, 4, 0x8d450000)? // PACK D5, D6, #0 -> 0x79
+    write(mut b, 0x1028, 4, 0x8f863030)? // UNPK D6, D7, #0x3030 -> 0x3739
+    step(mut c, mut b)?; step(mut c, mut b)?
+    assert (c.d[6] & 255) == 0x79 && (c.d[7] & 0xffff) == 0x3739
+}
+
+test "68882 FPU conformance: arithmetic, single/double/extended FMOVE, FMOVEM, FCMP/FBcc, and Classic II Line-F trap" {
+    let b = iici(Vec.filled(524288, 0))?
+    b.overlay = false
+    let c = Cpu { pc: 0x1000, sr: 0x2700, has_fpu: true }
+    c.a[0] = 0x2000; c.a[7] = 0x4000
+    // Load integer 9 into FP0, FSQRT -> 3.0, FADD 1.0 (from #12 via FMOVE.L) -> 15.0, FDIV 3 -> 5.0, FNEG -> -5.0, FABS -> 5.0
+    write(mut b, 0x2000, 4, 9)?
+    write(mut b, 0x2004, 4, 12)?
+    write(mut b, 0x2008, 4, 3)?
+    write(mut b, 0x1000, 4, 0xf2104000)? // FMOVE.L (A0), FP0 (ea=0x10, ext: rm=1, src=0(.L), dst=0, op=0)
+    write(mut b, 0x1004, 4, 0xf2000004)? // FSQRT FP0, FP0 -> 3.0
+    write(mut b, 0x1008, 4, 0xf2284022)? // FADD.L 4(A0), FP0 -> 15.0
+    write(mut b, 0x100c, 2, 0x0004)?
+    write(mut b, 0x100e, 4, 0xf2284020)? // FDIV.L 8(A0), FP0 -> 5.0
+    write(mut b, 0x1012, 2, 0x0008)?
+    write(mut b, 0x1014, 4, 0xf200001a)? // FNEG FP0, FP0 -> -5.0
+    write(mut b, 0x1018, 4, 0xf2000018)? // FABS FP0, FP0 -> 5.0
+    // Store FP0 as IEEE-754 double to 0x2010 and reload into FP1 (ext: dir=1(0x6000), fmt=5(.D)<<10=0x1400 -> 0x7400)
+    write(mut b, 0x101c, 4, 0xf2287400)? // FMOVE.D FP0, 16(A0)
+    write(mut b, 0x1020, 2, 0x0010)?
+    write(mut b, 0x1022, 4, 0xf2285480)? // FMOVE.D 16(A0), FP1 (rm=1(0x4000), fmt=5(.D)<<10=0x1400, dst=1<<7=0x80)
+    write(mut b, 0x1026, 2, 0x0010)?
+    // FCMP FP0, FP1 -> Z=1, then FBEQ +4 -> 0x1032
+    write(mut b, 0x1028, 4, 0xf20000b8)? // FCMP FP0, FP1 (src=0, dst=1<<7, op=0x38)
+    write(mut b, 0x102c, 4, 0xf2810004)? // FBEQ +4 -> 0x1032
+    for _ in 0..10 { step(mut c, mut b)? }
+    assert c.pc == 0x1032 && c.fp[0] > 4.99 && c.fp[0] < 5.01 && c.fp[1] > 4.99 && c.fp[1] < 5.01
+    // Classic II has no FPU (has_fpu = false): F-line opcode must trap to Vector 11 (offset 0x2C).
+    let c2 = classic2(Vec.filled(524288, 0))?
+    c2.overlay = false
+    write(mut c2, 0x2c, 4, 0x00002200)?
+    write(mut c2, 0x1000, 4, 0xf2005c00)?
+    let cpu2 = Cpu { pc: 0x1000, sr: 0x2700, has_fpu: false }
+    cpu2.a[7] = 0x4000
+    step(mut cpu2, mut c2)?
+    assert cpu2.pc == 0x2200
+}

@@ -81,12 +81,29 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   across restarts (RTC & Egret 68HC05), ADB Control/arrow keys, and pinned
   System 7 headless & native UI regressions (`tools/sys7-test.sh`).
 
+## 0.1.4 — Multi-ID SCSI & CD-ROM, networking, UX polish and 68030 verification
+
+- [x] Multi-ID SCSI bus (IDs 0–6) and AppleCD SC / Sony CDU-8003A SCSI CD-ROM
+  target (`READ TOC`, 2048-byte `READ(10)`, `MODE SELECT` block-size switching,
+  `INQUIRY` type 5, `--scsi-id`, `--scsi-cd`, `--scsi-cd-id`).
+- [x] Live host serial transport (`--serial-pty`, `--serial-tcp PORT`) bridging
+  Z8530 SCC TX/RX FIFOs to a macOS PTY or `127.0.0.1` TCP socket via `app/hostio.m`.
+- [x] NuBus Slot A DP8390 Ethernet card (`pkg/mac30/ethernet.blood`, valid
+  NuBus Declaration ROM, 16 KiB shared RAM, RX/TX rings, Remote DMA, Slot A IRQ,
+  `--ethernet`, `--eth-udp LOCAL:REMOTE`) for MacTCP and AppleTalk under System 7.
+- [x] Interactive UX polish (window title bar RAM & device status, host
+  clipboard paste into guest via `F11` / `Cmd+Shift+V`) and expanded 68030
+  ISA/MMU/FPU conformance tests (fixing `TRAPF`).
+
 ## Future milestones
 
-- [ ] Multi-ID SCSI bus (IDs 0–6) and SCSI CD-ROM target (System 7.5.x CD boot).
-- [ ] Live host PTY / TCP serial transport on Z8530 SCC and NuBus Ethernet
-  (MacTCP / AppleTalk).
-- [ ] Additional 68k machines (Macintosh LC / LC II, Macintosh IIx, and 68040
-  Quadra family for System 7.5–8.1).
-- [ ] External 68030 instruction/MMU/FPU conformance vectors and hardware-trace
-  timing calibration.
+- [ ] Upgrade workspace toolchain to Blood `0.0.26`.
+- [ ] High-reuse 68020/68030 models: **Macintosh IIx**, **Macintosh IIsi**
+  (RBV + Egret), **Macintosh LC / LC II** & **Color Classic** (V8/Ariel video),
+  and original **Macintosh II**.
+- [ ] Additional 68k architectures: **68040 Quadra family** (Quadra 700 / 800 /
+  650 with DAFB 16/24-bit video, NCR 53C96 SCSI, SONIC Ethernet for System
+  7.5.5–8.1), **Macintosh IIfx** (OSS + dual IOPs), and **PowerBook 100 / 140 /
+  170** (PMU + LCD).
+- [ ] 24-bit NuBus Direct Color video card, VM save-states/snapshots, and
+  physical hardware-trace timing calibration.

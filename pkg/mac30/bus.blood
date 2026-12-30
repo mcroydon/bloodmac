@@ -108,6 +108,7 @@ pub struct Bus {
     toby: Toby = empty_toby(),
     rbv: Rbv = new_rbv(6),
     egret: Egret = new_egret(),
+    eth: Ethernet = Ethernet {},
     overlay: bool = true,
     via1_a: u64 = 0,
     via1_ddra: u64 = 0,
@@ -526,6 +527,11 @@ pub fn interrupt_level(mut b: Bus) -> u64 {
         }
     }
     video_sync(mut b)
+    if b.eth.enabled {
+        let irq = eth_irq_active(b.eth)
+        if b.model == .IIci { b.rbv.slot_a_irq = irq }
+        else if b.model == .IIcx && irq { b.via2_timers.flags |= 2 }
+    }
     schedule_irq(mut b)
     if has_rbv(b.model) {
         if rbv_irq_active(b.rbv) { 2 }
@@ -753,7 +759,8 @@ pub fn read(b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
                 16 => { return b.via2_b | (255 ^ b.via2_ddrb) },
                 17 | 31 => {
                     let slot_irqs: u64 = if b.model == .IIcx {
-                        if b.toby.vbl_irq { 254 } else { 255 }
+                        let s9: u64 = if b.toby.vbl_irq { 254 } else { 255 }
+                        if eth_irq_active(b.eth) { s9 & 253 } else { s9 }
                     } else { if b.video_irq { 223 } else { 255 } }
                     return (b.via2_a & b.via2_ddra) | (slot_irqs & (255 ^ b.via2_ddra))
                 },
@@ -783,6 +790,8 @@ pub fn read(b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
             255 // Empty extension ROM aperture.
         } else if has_rbv(b.model) && is_io(b, a) {
             255
+        } else if (b.model == .IIci || b.model == .IIcx) && b.eth.enabled && (a & 0xff000000) == 0xfa000000 {
+            eth_peek_byte(b.eth, a & 0xffffff)
         } else if has_rbv(b.model) && ((a >= 0x90000000 && a < 0xff000000) && !(a >= 0xf0000000 && a < 0xf1000000)) {
             fail .EmptySlot(a)
         } else if b.model == .IIcx && (a & 0xff000000) == 0xf9000000 {
@@ -805,6 +814,15 @@ pub fn read(b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
 
 pub fn read_data(mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
     check_transfer(addr, size)?
+    if (b.model == .IIci || b.model == .IIcx) && b.eth.enabled && (addr & 0xff000000) == 0xfa000000 {
+        b.cycles += 3
+        let value: u64 = 0
+        for i in 0..size {
+            let byte = eth_read_byte(mut b.eth, (addr + i) & 0xffffff)
+            value = (value << 8) | byte
+        }
+        return value
+    }
     if is_io(b, addr) {
         let value: u64 = 0
         for i in 0..size {
@@ -842,7 +860,7 @@ priv fn read_io(mut b: Bus, addr: u64) -> u64 fails { Fault } {
     if (io & 0x3e000) == 0x04000 {
         return macplus.scc_access(mut b.scc, addr, false, 0)
     }
-    if !b.scsi.disk.is_empty() && ((io & 0x3e000) == 0x06000 || (io & 0x3e000) == 0x12000) {
+    if b.scsi.has_targets && ((io & 0x3e000) == 0x06000 || (io & 0x3e000) == 0x12000) {
         return macplus.scsi_dma_read(mut b.scsi)
     }
     if (io & 0x3e000) == 0x10000 {
@@ -965,7 +983,7 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
             28 => { if !has_rbv(b.model) { b.via2_pcr = value; b.next_irq_cycle = 0; return } },
             _ => {},
         }
-        if !b.scsi.disk.is_empty() && ((io & 0x3e000) == 0x06000 || (io & 0x3e000) == 0x12000) {
+        if b.scsi.has_targets && ((io & 0x3e000) == 0x06000 || (io & 0x3e000) == 0x12000) {
             macplus.scsi_dma_write(mut b.scsi, value & 255)
             return
         }
@@ -1001,6 +1019,14 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
         if b.overlay && b.model != .ClassicII { fail .ReadOnly(addr) }
         if addr + size <= 0x50000000 { return }
         fail .Unmapped(addr)
+    }
+    if (b.model == .IIci || b.model == .IIcx) && b.eth.enabled && (addr & 0xff000000) == 0xfa000000 {
+        for i in 0..size {
+            let byte = (value >> (8 * (size - i - 1))) & 255
+            eth_write_byte(mut b.eth, (addr + i) & 0xffffff, byte)
+        }
+        b.next_irq_cycle = 0
+        return
     }
     if has_rbv(b.model) {
         if b.model == .ClassicII && b.overlay && addr >= 0xff000000 { return }

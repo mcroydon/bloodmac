@@ -10,6 +10,7 @@ pub struct Rbv {
     ier: u64 = 0,
     ifr: u64 = 0,
     vbl_irq: bool = false,
+    slot_a_irq: bool = false,
     clut: [u8; 768] = [0; 768],
     clut_addr: u64 = 0,
     clut_comp: u64 = 0,
@@ -26,7 +27,7 @@ pub fn new_rbv(sense: u64) -> Rbv {
 }
 
 pub fn rbv_irq_active(r: Rbv) -> bool {
-    let slot_active = r.vbl_irq && (r.sier & 0x40) != 0
+    let slot_active = (r.vbl_irq && (r.sier & 0x40) != 0) || (r.slot_a_irq && (r.sier & 0x02) != 0)
     let flags = (r.ifr & 0x7d) | (if slot_active { 2 } else { 0 })
     (flags & r.ier) != 0
 }
@@ -34,9 +35,9 @@ pub fn rbv_irq_active(r: Rbv) -> bool {
 pub fn rbv_read(r: Rbv, addr: u64) -> u64 {
     match addr & 0x1f {
         0x00 => r.buf_b,
-        0x02 => 0x3f | (if r.vbl_irq { 0 } else { 0x40 }),
+        0x02 => (0x3d | (if r.slot_a_irq { 0 } else { 0x02 })) | (if r.vbl_irq { 0 } else { 0x40 }),
         0x03 => {
-            let slot_active = r.vbl_irq && (r.sier & 0x40) != 0
+            let slot_active = (r.vbl_irq && (r.sier & 0x40) != 0) || (r.slot_a_irq && (r.sier & 0x02) != 0)
             let flags = (r.ifr & 0x7d) | (if slot_active { 2 } else { 0 })
             flags | (if (flags & r.ier) != 0 { 0x80 } else { 0 })
         },

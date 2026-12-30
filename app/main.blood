@@ -1,6 +1,6 @@
 namespace bloodmac
 
-priv const VERSION: str = "0.1.3"
+priv const VERSION: str = "0.1.4"
 priv const MAX_ROM_BYTES: u64 = 1048576
 priv const MAX_VIDEO_ROM_BYTES: u64 = 131072
 priv const MAX_FLOPPY_BYTES: u64 = 2097152
@@ -75,6 +75,27 @@ priv fn inspect(move image: Vec<u8>, model: macplus.Model) needs { std.sys.Stdio
     }
 }
 
+priv fn parse_port_pair(spec: str) -> Option<(u64, u64)> {
+    let sep = for i in 0..spec.len() {
+        if spec.byte(i) == 58 { break i }
+    } else { spec.len() }
+    if sep == 0 || sep + 1 >= spec.len() { return .None }
+    let a = std.num.parse_u64(spec[0..sep]) ?? 0
+    let b = std.num.parse_u64(spec[sep + 1..spec.len()]) ?? 0
+    if a == 0 || a > 65535 || b == 0 || b > 65535 { return .None }
+    .Some((a, b))
+}
+
+priv fn parse_scsi_mount(spec: str, cdrom: bool) -> Option<ScsiMount> {
+    if spec.len() < 3 || spec.byte(1) != 58 { return .None }
+    let d = spec.byte(0).to_u64()
+    if d < 48 || d > 54 { return .None } // SCSI ID '0'..'6'
+    let id = d - 48
+    let path = spec[2..spec.len()].clone()
+    if path.is_empty() { return .None }
+    .Some(ScsiMount { id, path, cdrom })
+}
+
 priv fn parse_ram_size(spec: str) -> u64 {
     if spec == "128k" || spec == "128K" { 131072 }
     else if spec == "512k" || spec == "512K" { 524288 }
@@ -107,6 +128,7 @@ priv fn boot(move image: Vec<u8>, model: macplus.Model, limit: u64, prefix: str,
             macplus.mount_scsi_disk(mut b.scsi, scsi_img)
         }
     }
+    mount_extra_scsi(mut b.scsi, opts.scsi_mounts.view_of())
     b.scc.loopback = opts.serial_loopback
     if !disk.is_empty() {
         if !opts.overlay_path.is_empty() {
@@ -188,7 +210,11 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
                 macplus.mount_scsi_disk(mut b.scsi, scsi_img)
             }
         }
+        mount_extra_scsi(mut b.scsi, opts.scsi_mounts.view_of())
         b.scc.loopback = opts.serial_loopback
+        if (opts.ethernet || opts.eth_local_port != 0) && (model == .IIci || model == .IIcx) {
+            mac30.enable_ethernet(mut b.eth)
+        }
         let disk_data: Vec<u8> = []
         if !disk.is_empty() {
             let raw = read_bounded(disk, MAX_FLOPPY_BYTES)?
@@ -266,7 +292,7 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, ui.WindowHost, CursorHost, AudioHost } {
+    provide { std.sys.Host, ui.WindowHost, CursorHost, AudioHost, HostIo } {
         let args = std.os.args()
         let model: macplus.Model = .Plus
         let opts = RunOpts {}
@@ -303,6 +329,28 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 if args.len() < 2 { std.sys.Stdio.eprintln("expected --scsi-overlay PATH"); return 2 }
                 opts.scsi_overlay_path = args[1].clone()
                 args = args.slice(2, args.len())
+            } else if args[0] == "--scsi-id" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --scsi-id N:PATH (N in 0..6)"); return 2 }
+                if parse_scsi_mount(args[1], false) is .Some(m) {
+                    if opts.scsi_mounts.len() < 7 { opts.scsi_mounts.push(move m) }
+                } else {
+                    std.sys.Stdio.eprintln("invalid --scsi-id specification (use N:PATH with N in 0..6)")
+                    return 2
+                }
+                args = args.slice(2, args.len())
+            } else if args[0] == "--scsi-cd" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --scsi-cd PATH"); return 2 }
+                if opts.scsi_mounts.len() < 7 { opts.scsi_mounts.push(ScsiMount { id: 3, path: args[1].clone(), cdrom: true }) }
+                args = args.slice(2, args.len())
+            } else if args[0] == "--scsi-cd-id" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --scsi-cd-id N:PATH (N in 0..6)"); return 2 }
+                if parse_scsi_mount(args[1], true) is .Some(m) {
+                    if opts.scsi_mounts.len() < 7 { opts.scsi_mounts.push(move m) }
+                } else {
+                    std.sys.Stdio.eprintln("invalid --scsi-cd-id specification (use N:PATH with N in 0..6)")
+                    return 2
+                }
+                args = args.slice(2, args.len())
             } else if args[0] == "--swap-floppy" {
                 if args.len() < 2 { std.sys.Stdio.eprintln("expected --swap-floppy PATH"); return 2 }
                 if opts.swap_disks.len() < 16 { opts.swap_disks.push(args[1].clone()) }
@@ -310,6 +358,29 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             } else if args[0] == "--serial-loopback" {
                 opts.serial_loopback = true
                 args = args.slice(1, args.len())
+            } else if args[0] == "--serial-pty" {
+                opts.serial_pty = true
+                args = args.slice(1, args.len())
+            } else if args[0] == "--serial-tcp" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --serial-tcp PORT"); return 2 }
+                let port = std.num.parse_u64(args[1]) ?? 0
+                if port == 0 || port > 65535 { std.sys.Stdio.eprintln("invalid --serial-tcp port (1..65535)"); return 2 }
+                opts.serial_tcp_port = port
+                args = args.slice(2, args.len())
+            } else if args[0] == "--ethernet" {
+                opts.ethernet = true
+                args = args.slice(1, args.len())
+            } else if args[0] == "--eth-udp" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --eth-udp LOCAL_PORT:REMOTE_PORT"); return 2 }
+                if parse_port_pair(args[1]) is .Some((lp, rp)) {
+                    opts.ethernet = true
+                    opts.eth_local_port = lp
+                    opts.eth_remote_port = rp
+                } else {
+                    std.sys.Stdio.eprintln("invalid --eth-udp specification (use LOCAL:REMOTE ports 1..65535)")
+                    return 2
+                }
+                args = args.slice(2, args.len())
             } else { break }
         }
         try {
@@ -318,7 +389,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             } else if args.len() == 1 && args[0] == "--version" {
                 std.sys.Stdio.write_out("bloodmac $VERSION\n")?
             } else if args.len() == 1 && args[0] == "--help" {
-                std.sys.Stdio.write_out("bloodmac $VERSION\nusage: bloodmac [--model plus|512ke|128k|512k|se|se-fdhd|classic] [--ram 1m|2m|4m|6m|8m|16m] [--pram PATH] [--floppy-overlay PATH] [--swap-floppy PATH] [--scsi PATH] [--scsi-overlay PATH] [--serial-loopback] [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH | ui-test ROM IMAGE OUTPUT]\n")?
+                std.sys.Stdio.write_out("bloodmac $VERSION\nusage: bloodmac [--model plus|512ke|128k|512k|se|se-fdhd|classic] [--ram 1m|2m|4m|6m|8m|16m] [--pram PATH] [--floppy-overlay PATH] [--swap-floppy PATH] [--scsi PATH] [--scsi-overlay PATH] [--scsi-id N:PATH] [--scsi-cd PATH] [--scsi-cd-id N:PATH] [--serial-loopback|--serial-pty|--serial-tcp PORT] [--ethernet] [--eth-udp LOCAL:REMOTE] [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH | ui-test ROM IMAGE OUTPUT]\n")?
                 std.sys.Stdio.write_out("       bloodmac se30-probe ROM VIDEO_ROM STEPS [PBM [DISK]]\n")?
                 std.sys.Stdio.write_out("       bloodmac se30-play ROM VIDEO_ROM [DISK]\n")?
                 std.sys.Stdio.write_out("       bloodmac iicx-probe ROM VIDEO_ROM STEPS [PPM [DISK]]\n")?

@@ -949,7 +949,8 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 let mode = op & 7
                 if mode == 2 { let _ = fetch(mut c, mut b, 2)? }
                 else if mode == 3 { let _ = fetch(mut c, mut b, 4)? }
-                if condition_true(c.sr, (op >> 8) & 15) { exception(mut c, mut b, 7)? }
+                let condition = (op >> 8) & 15
+                if condition != 1 && condition_true(c.sr, condition) { exception(mut c, mut b, 7)? }
             } else if (op & 0xf0c0) == 0x50c0 && ea < 58 {
                 let condition = (op >> 8) & 15
                 let value: u64 = if condition != 1 && condition_true(c.sr, condition) { 255 } else { 0 }

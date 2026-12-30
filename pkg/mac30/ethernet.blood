@@ -1,0 +1,385 @@
+namespace mac30
+
+// NuBus Slot A DP8390 Ethernet card (Asante MacCon / Apple Ethernet NB style).
+// Pure caps: [] hardware model with 16 KiB dual-port shared packet RAM, DP8390
+// register pages 0..2, RX/TX ring buffer, Remote DMA, valid NuBus Declaration
+// ROM, and host TX/RX packet queues. Inactive by default (enabled = false).
+
+pub struct Ethernet {
+    enabled: bool = false,
+    mac: [u8; 6] = [0x02, 0x42, 0x4d, 0x00, 0x00, 0x01],
+    ram: Vec<u8> = [],
+    rom: Vec<u8> = [],
+    cr: u64 = 0x21,      // STP=1, RD=4 (abort), PS=0
+    pstart: u64 = 0,
+    pstop: u64 = 0x40,
+    bnry: u64 = 0,
+    curr: u64 = 1,
+    tpsr: u64 = 0,
+    tbcr: u64 = 0,
+    tsr: u64 = 0,
+    isr: u64 = 0x80,     // RST set after reset
+    imr: u64 = 0,
+    rsar: u64 = 0,
+    rbcr: u64 = 0,
+    rcr: u64 = 0,
+    rsr: u64 = 0,
+    tcr: u64 = 0,
+    dcr: u64 = 0,
+    par: [u8; 6] = [0; 6],
+    mar: [u8; 8] = [0; 8],
+    tx_queue: Vec<Vec<u8>> = [],
+    tx_packets: u64 = 0,
+    rx_packets: u64 = 0,
+}
+
+priv fn build_eth_rom(mac: [u8; 6]) -> Vec<u8> {
+    // Minimal valid 4 KiB NuBus Declaration ROM (byte lanes = 0x0F, lane 0).
+    // Format block sits at the top 20 bytes (0x0FEC..0x0FFF) with valid CRC.
+    let rom: Vec<u8> = Vec.filled(4096, 0)
+    // sResource Directory at 0x0F00:
+    //   0x01 -> Board sResource at +0x10 (0x0F10)
+    //   0x80 -> Functional Network/Ethernet sResource at +0x28 (0x0F28)
+    //   0xFF -> End of list
+    rom[0x0f00] = 0x01; rom[0x0f01] = 0x00; rom[0x0f02] = 0x00; rom[0x0f03] = 0x10
+    rom[0x0f04] = 0x80; rom[0x0f05] = 0x00; rom[0x0f06] = 0x00; rom[0x0f07] = 0x24
+    rom[0x0f08] = 0xff; rom[0x0f09] = 0x00; rom[0x0f0a] = 0x00; rom[0x0f0b] = 0x00
+    // Board sResource (0x0F10):
+    //   0x01 sRsrcType -> 0x0F50 (Cat=0x0001 Board, Type=0x0000, DrSW=0x0000, DrHW=0x0000)
+    //   0x02 sRsrcName -> 0x0F60 ("Bloodmac Ethernet\0")
+    //   0x20 BoardId   -> 0x000109 (Apple/Asante NB compatible ID)
+    //   0xFF End
+    rom[0x0f10] = 0x01; rom[0x0f11] = 0x00; rom[0x0f12] = 0x00; rom[0x0f13] = 0x40
+    rom[0x0f14] = 0x02; rom[0x0f15] = 0x00; rom[0x0f16] = 0x00; rom[0x0f17] = 0x4c
+    rom[0x0f18] = 0x20; rom[0x0f19] = 0x00; rom[0x0f1a] = 0x01; rom[0x0f1b] = 0x09
+    rom[0x0f1c] = 0xff; rom[0x0f1d] = 0x00; rom[0x0f1e] = 0x00; rom[0x0f1f] = 0x00
+    // Functional Ethernet sResource (0x0F28):
+    //   0x01 sRsrcType -> 0x0F58 (Cat=0x0004 Network, Type=0x0001 Ethernet, DrSW=0x0109, DrHW=0x0100)
+    //   0x02 sRsrcName -> 0x0F60 ("Bloodmac Ethernet\0")
+    //   0x08 sRsrcHWDevId -> 0x01
+    //   0x80 sRsrcMacAddr -> 0x0F80 (6-byte MAC)
+    //   0xFF End
+    rom[0x0f28] = 0x01; rom[0x0f29] = 0x00; rom[0x0f2a] = 0x00; rom[0x0f2b] = 0x30
+    rom[0x0f2c] = 0x02; rom[0x0f2d] = 0x00; rom[0x0f2e] = 0x00; rom[0x0f2f] = 0x34
+    rom[0x0f30] = 0x08; rom[0x0f31] = 0x00; rom[0x0f32] = 0x00; rom[0x0f33] = 0x01
+    rom[0x0f34] = 0x80; rom[0x0f35] = 0x00; rom[0x0f36] = 0x00; rom[0x0f37] = 0x4c
+    rom[0x0f38] = 0xff; rom[0x0f39] = 0x00; rom[0x0f3a] = 0x00; rom[0x0f3b] = 0x00
+    // Board sRsrcType at 0x0F50: 0001 0000 0000 0000
+    rom[0x0f50] = 0x00; rom[0x0f51] = 0x01
+    // Ethernet sRsrcType at 0x0F58: 0004 0001 0109 0100
+    rom[0x0f58] = 0x00; rom[0x0f59] = 0x04
+    rom[0x0f5a] = 0x00; rom[0x0f5b] = 0x01
+    rom[0x0f5c] = 0x01; rom[0x0f5d] = 0x09
+    rom[0x0f5e] = 0x01; rom[0x0f5f] = 0x00
+    // Name string at 0x0F60: "Bloodmac Ethernet\0"
+    let name = "Bloodmac Ethernet"
+    for i in 0..name.len() { rom[0x0f60 + i] = name.byte(i) }
+    // MAC address at 0x0F80
+    for i in 0..6 { rom[0x0f80 + i] = mac[i] }
+    // NuBus Format Block at 0x0FEC..0x0FFF:
+    //   +0..+3: Directory offset from 0x0FEC -> 0x0F00 - 0x0FEC = -0xEC = 0xFFFFFF14
+    rom[0x0fec] = 0xff; rom[0x0fed] = 0xff; rom[0x0fee] = 0xff; rom[0x0fef] = 0x14
+    //   +4..+7: ROM length = 0x00001000 (4096)
+    rom[0x0ff0] = 0x00; rom[0x0ff1] = 0x00; rom[0x0ff2] = 0x10; rom[0x0ff3] = 0x00
+    //   +8..+11: CRC (computed below over 0x0000..0x0FFF with CRC field zeroed)
+    //   +12: Revision level = 0x01
+    //   +13: Format = 0x01 (Apple NuBus)
+    //   +14..+17: Test pattern = 0x5A932BC7
+    //   +18: Reserved = 0x00
+    //   +19: ByteLanes = 0xE1 (lane 0 active: ~0x01 << 4 | 0x01 -> 0xE1; or 0x0F all lanes)
+    rom[0x0ff8] = 0x01
+    rom[0x0ff9] = 0x01
+    rom[0x0ffa] = 0x5a; rom[0x0ffb] = 0x93; rom[0x0ffc] = 0x2b; rom[0x0ffd] = 0xc7
+    rom[0x0ffe] = 0x00
+    rom[0x0fff] = 0x0f
+    // Apple NuBus ROM CRC: rotate left by 1 then add each byte across the ROM.
+    let crc: u64 = 0
+    for i in 0..4096 {
+        let b: u64 = if i >= 0x0ff4 && i <= 0x0ff7 { 0 } else { rom[i].to_u64() }
+        crc = (((crc << 1) | (crc >> 31)) + b) & 0xffffffff
+    }
+    rom[0x0ff4] = ((crc >> 24) & 255).to_u8()
+    rom[0x0ff5] = ((crc >> 16) & 255).to_u8()
+    rom[0x0ff6] = ((crc >> 8) & 255).to_u8()
+    rom[0x0ff7] = (crc & 255).to_u8()
+    rom
+}
+
+pub fn enable_ethernet(mut e: Ethernet) {
+    e.enabled = true
+    if e.ram.is_empty() { e.ram = Vec.filled(16384, 0) }
+    if e.rom.is_empty() { e.rom = build_eth_rom(e.mac) }
+    e.cr = 0x21
+    e.isr = 0x80
+    e.imr = 0
+    e.pstart = 0
+    e.pstop = 0x40
+    e.bnry = 0
+    e.curr = 1
+    e.tx_queue.clear()
+}
+
+pub fn eth_irq_active(e: Ethernet) -> bool {
+    e.enabled && (e.isr & e.imr) != 0
+}
+
+priv fn eth_accepts_frame(e: Ethernet, frame: [u8]) -> bool {
+    if frame.len() < 14 { return false }
+    if (e.rcr & 0x10) != 0 { return true } // PRO: promiscuous
+    let is_bcast = frame[0] == 255 && frame[1] == 255 && frame[2] == 255 &&
+        frame[3] == 255 && frame[4] == 255 && frame[5] == 255
+    if is_bcast { return (e.rcr & 0x04) != 0 } // AB: accept broadcast
+    if (frame[0] & 1) != 0 { return (e.rcr & 0x08) != 0 } // AM: accept multicast
+    let exact = for i in 0..6 {
+        if frame[i] != e.par[i] { break false }
+    } else { true }
+    exact
+}
+
+pub fn eth_push_rx(mut e: Ethernet, frame: [u8]) -> bool {
+    if !e.enabled || e.ram.is_empty() { return false }
+    if (e.cr & 2) == 0 || (e.cr & 1) != 0 { return false } // stopped
+    if frame.len() < 14 || frame.len() > 1518 { return false }
+    if !eth_accepts_frame(e, frame) { return false }
+    let pstart = e.pstart & 0x3f
+    let pstop = if e.pstop == 0 || e.pstop > 0x40 { 0x40 } else { e.pstop }
+    if pstop <= pstart + 1 { return false }
+    let ring_pages = pstop - pstart
+    let total_bytes = 4 + frame.len() + 4 // 4-byte DP8390 header + frame + 4-byte FCS
+    let pages_needed = (total_bytes + 255) / 256
+    if pages_needed >= ring_pages { return false }
+    let curr = if e.curr < pstart || e.curr >= pstop { pstart } else { e.curr }
+    let bnry = if e.bnry < pstart || e.bnry >= pstop { pstart } else { e.bnry }
+    let used = if curr >= bnry { curr - bnry } else { ring_pages - (bnry - curr) }
+    if used + pages_needed >= ring_pages {
+        e.isr |= 0x10 // OVW: ring overflow
+        return false
+    }
+    let next_page = pstart + ((curr - pstart + pages_needed) % ring_pages)
+    let hdr_len = frame.len() + 4 // frame + 4-byte FCS
+    let base = curr * 256
+    e.ram[base] = 0x01 // RSR: PRX good
+    e.ram[base + 1] = next_page.to_u8()
+    e.ram[base + 2] = (hdr_len & 255).to_u8()
+    e.ram[base + 3] = ((hdr_len >> 8) & 255).to_u8()
+    let p = curr
+    let off: u64 = 4
+    for i in 0..frame.len() {
+        e.ram[p * 256 + off] = frame[i]
+        off += 1
+        if off == 256 {
+            off = 0
+            p += 1
+            if p >= pstop { p = pstart }
+        }
+    }
+    for _ in 0..4 {
+        e.ram[p * 256 + off] = 0
+        off += 1
+        if off == 256 {
+            off = 0
+            p += 1
+            if p >= pstop { p = pstart }
+        }
+    }
+    e.curr = next_page
+    e.rsr = 0x01
+    e.isr |= 0x01 // PRX
+    e.rx_packets += 1
+    true
+}
+
+pub fn eth_take_tx(mut e: Ethernet) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for pkt in e.tx_queue.view_of() {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(pkt.len())
+        for b in pkt.view_of() { copy.push(b) }
+        out.push(move copy)
+    }
+    e.tx_queue.clear()
+    out
+}
+
+priv fn eth_do_tx(mut e: Ethernet) {
+    let len = if e.tbcr < 14 { 14 } else if e.tbcr > 1518 { 1518 } else { e.tbcr }
+    let start = (e.tpsr & 0x3f) * 256
+    let frame: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        frame.push(e.ram[(start + i) & 0x3fff])
+    }
+    e.tsr = 0x01 // PTX
+    e.isr |= 0x02 // PTX
+    e.cr &= 0xfb // clear TXP
+    e.tx_packets += 1
+    if (e.tcr & 6) != 0 {
+        // Internal/external DP8390 loopback mode
+        let _ = eth_push_rx(mut e, frame)
+    } else if e.tx_queue.len() < 64 {
+        e.tx_queue.push(move frame)
+    }
+}
+
+priv fn eth_reg_read(mut e: Ethernet, reg: u64) -> u64 {
+    let page = (e.cr >> 6) & 3
+    if reg == 0 { return e.cr }
+    if page == 0 {
+        match reg {
+            1 => (e.rsar & 255),
+            2 => ((e.rsar >> 8) & 255),
+            3 => e.bnry,
+            4 => e.tsr,
+            5 => 0,
+            6 => 0,
+            7 => e.isr,
+            8 => (e.rsar & 255),
+            9 => ((e.rsar >> 8) & 255),
+            12 => e.rsr,
+            _ => 0,
+        }
+    } else if page == 1 {
+        if reg >= 1 && reg <= 6 { e.par[reg - 1].to_u64() }
+        else if reg == 7 { e.curr }
+        else if reg >= 8 && reg <= 15 { e.mar[reg - 8].to_u64() }
+        else { 0 }
+    } else if page == 2 {
+        match reg {
+            1 => e.pstart,
+            2 => e.pstop,
+            4 => e.tpsr,
+            12 => e.rcr,
+            13 => e.tcr,
+            14 => e.dcr,
+            15 => e.imr,
+            _ => 0,
+        }
+    } else { 0 }
+}
+
+priv fn eth_reg_write(mut e: Ethernet, reg: u64, val: u64) {
+    let byte = val & 255
+    if reg == 0 {
+        let was_stp = (e.cr & 1) != 0
+        e.cr = byte
+        if (byte & 1) != 0 {
+            e.isr |= 0x80 // RST
+            e.rbcr = 0
+        } else if was_stp && (byte & 2) != 0 {
+            e.isr &= 0x7f // clear RST when STA set
+        }
+        if (byte & 4) != 0 && (byte & 2) != 0 && (byte & 1) == 0 {
+            eth_do_tx(mut e)
+        }
+        let rd = (byte >> 3) & 7
+        if rd == 4 { e.rbcr = 0 }
+        return
+    }
+    let page = (e.cr >> 6) & 3
+    if page == 0 {
+        match reg {
+            1 => { e.pstart = byte & 0x3f },
+            2 => { e.pstop = if byte == 0 || byte > 0x40 { 0x40 } else { byte } },
+            3 => { e.bnry = byte & 0x3f },
+            4 => { e.tpsr = byte & 0x3f },
+            5 => { e.tbcr = (e.tbcr & 0xff00) | byte },
+            6 => { e.tbcr = (e.tbcr & 0x00ff) | (byte << 8) },
+            7 => { e.isr &= 255 ^ (byte & 0x7f) }, // write-1-to-clear (RST bit 7 is read-only)
+            8 => { e.rsar = (e.rsar & 0xff00) | byte },
+            9 => { e.rsar = (e.rsar & 0x00ff) | (byte << 8) },
+            10 => { e.rbcr = (e.rbcr & 0xff00) | byte },
+            11 => { e.rbcr = (e.rbcr & 0x00ff) | (byte << 8) },
+            12 => { e.rcr = byte },
+            13 => { e.tcr = byte },
+            14 => { e.dcr = byte },
+            15 => { e.imr = byte & 0x7f },
+            _ => {},
+        }
+    } else if page == 1 {
+        if reg >= 1 && reg <= 6 { e.par[reg - 1] = byte.to_u8() }
+        else if reg == 7 { e.curr = byte & 0x3f }
+        else if reg >= 8 && reg <= 15 { e.mar[reg - 8] = byte.to_u8() }
+    }
+}
+
+pub fn eth_peek_byte(e: Ethernet, offset: u64) -> u64 {
+    if !e.enabled { return 0 }
+    if offset >= 0xfff000 { return e.rom[offset & 0xfff].to_u64() }
+    if offset >= 0x0f0000 && offset < 0x0f0020 {
+        let idx = (offset & 0x1f) / 4
+        return if idx < 6 { e.mac[idx].to_u64() } else { 0 }
+    }
+    if offset >= 0x0e0040 && offset < 0x0e0080 { return e.ram[e.rsar & 0x3fff].to_u64() }
+    if offset >= 0x0e0000 && offset < 0x0e0040 {
+        let reg = (offset >> 2) & 15
+        let page = (e.cr >> 6) & 3
+        if reg == 0 { return e.cr }
+        if page == 0 {
+            return match reg {
+                1 => (e.rsar & 255), 2 => ((e.rsar >> 8) & 255), 3 => e.bnry,
+                4 => e.tsr, 7 => e.isr, 8 => (e.rsar & 255), 9 => ((e.rsar >> 8) & 255),
+                12 => e.rsr, _ => 0,
+            }
+        } else if page == 1 {
+            if reg >= 1 && reg <= 6 { return e.par[reg - 1].to_u64() }
+            if reg == 7 { return e.curr }
+            if reg >= 8 && reg <= 15 { return e.mar[reg - 8].to_u64() }
+        } else if page == 2 {
+            return match reg {
+                1 => e.pstart, 2 => e.pstop, 4 => e.tpsr,
+                12 => e.rcr, 13 => e.tcr, 14 => e.dcr, 15 => e.imr, _ => 0,
+            }
+        }
+        return 0
+    }
+    if offset < 0x0e0000 { return e.ram[offset & 0x3fff].to_u64() }
+    0
+}
+
+pub fn eth_read_byte(mut e: Ethernet, offset: u64) -> u64 {
+    if !e.enabled { return 0 }
+    if offset >= 0xfff000 {
+        return e.rom[offset & 0xfff].to_u64()
+    }
+    if offset >= 0x0f0000 && offset < 0x0f0020 {
+        let idx = (offset & 0x1f) / 4
+        return if idx < 6 { e.mac[idx].to_u64() } else { 0 }
+    }
+    if offset >= 0x0e0040 && offset < 0x0e0080 {
+        // Remote DMA read data port
+        let b = e.ram[e.rsar & 0x3fff].to_u64()
+        e.rsar = (e.rsar + 1) & 0xffff
+        if e.rbcr > 0 {
+            e.rbcr -= 1
+            if e.rbcr == 0 { e.isr |= 0x40 } // RDC
+        }
+        return b
+    }
+    if offset >= 0x0e0000 && offset < 0x0e0040 {
+        return eth_reg_read(mut e, (offset >> 2) & 15)
+    }
+    if offset < 0x0e0000 {
+        return e.ram[offset & 0x3fff].to_u64()
+    }
+    0
+}
+
+pub fn eth_write_byte(mut e: Ethernet, offset: u64, value: u64) {
+    if !e.enabled { return }
+    let byte = value & 255
+    if offset >= 0x0e0040 && offset < 0x0e0080 {
+        // Remote DMA write data port
+        e.ram[e.rsar & 0x3fff] = byte.to_u8()
+        e.rsar = (e.rsar + 1) & 0xffff
+        if e.rbcr > 0 {
+            e.rbcr -= 1
+            if e.rbcr == 0 { e.isr |= 0x40 } // RDC
+        }
+        return
+    }
+    if offset >= 0x0e0000 && offset < 0x0e0040 {
+        eth_reg_write(mut e, (offset >> 2) & 15, byte)
+        return
+    }
+    if offset < 0x0e0000 {
+        e.ram[offset & 0x3fff] = byte.to_u8()
+    }
+}

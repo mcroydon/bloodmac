@@ -294,3 +294,63 @@ test "configurable 68030 RAM validates model bounds and mirrors SE/30 8 MiB bank
     let c2 = classic2(Vec.filled(524288, 0))?
     assert set_ram(mut c2, 2097152) && set_ram(mut c2, 6291456) && !set_ram(mut c2, 16777216)
 }
+
+test "NuBus Slot A DP8390 Ethernet card serves declaration ROM, loopback/host TX-RX rings, Remote DMA and Slot A IRQ" {
+    let b = iici(Vec.filled(524288, 0))?
+    b.overlay = false
+    enable_ethernet(mut b.eth)
+    // Verify NuBus Declaration ROM format block test pattern 0x5A932BC7 at 0xFAFFFFFA and MAC PROM.
+    assert read(b, 0xfafffffa, 4)? == 0x5a932bc7
+    assert read(b, 0xfaffffff, 1)? == 0x0f
+    assert read(b, 0xfa0f0000, 1)? == 0x02 && read(b, 0xfa0f0004, 1)? == 0x42 && read(b, 0xfa0f0008, 1)? == 0x4d
+    // Configure DP8390: PSTART=0x06, PSTOP=0x0A (4-page ring for wrap test), BNRY=0x06, RCR=AB|PRO (0x14), IMR=PRX|PTX (0x03).
+    write(mut b, 0xfa0e0000, 1, 0x21)? // CR: Page 0, STP
+    write(mut b, 0xfa0e0004, 1, 0x06)? // PSTART
+    write(mut b, 0xfa0e0008, 1, 0x0a)? // PSTOP
+    write(mut b, 0xfa0e000c, 1, 0x06)? // BNRY
+    write(mut b, 0xfa0e0030, 1, 0x04)? // RCR: AB (accept broadcast + exact PAR)
+    write(mut b, 0xfa0e0034, 1, 0x02)? // TCR: internal loopback
+    write(mut b, 0xfa0e003c, 1, 0x03)? // IMR: PRX | PTX
+    // Page 1: program PAR0..5 = MAC and CURR = 0x06.
+    write(mut b, 0xfa0e0000, 1, 0x61)? // CR: Page 1, STP
+    for i in 0..6 { write(mut b, 0xfa0e0004 + i * 4, 1, b.eth.mac[i].to_u64())? }
+    write(mut b, 0xfa0e001c, 1, 0x06)? // CURR
+    // Page 0: start NIC (STA=1) and load a 60-byte broadcast Ethernet frame into page 0x00 via Remote DMA!
+    write(mut b, 0xfa0e0000, 1, 0x22)? // CR: Page 0, STA
+    write(mut b, 0xfa0e0020, 1, 0x00)? // RSAR0
+    write(mut b, 0xfa0e0024, 1, 0x00)? // RSAR1
+    write(mut b, 0xfa0e0028, 1, 60)?   // RBCR0
+    write(mut b, 0xfa0e002c, 1, 0x00)? // RBCR1
+    write(mut b, 0xfa0e0000, 1, 0x12)? // CR: Remote Write + STA
+    for i in 0..60 {
+        let v: u64 = if i < 6 { 0xff } else if i == 12 { 0x08 } else if i == 13 { 0x06 } else { (i & 255) }
+        write(mut b, 0xfa0e0040, 1, v)?
+    }
+    assert (read_data(mut b, 0xfa0e001c, 1)? & 0x40) != 0 // ISR RDC set!
+    write(mut b, 0xfa0e001c, 1, 0x40)?                    // Ack RDC
+    // Transmit frame from TPSR=0x00, TBCR=60 -> loopback places it in RX ring at page 0x06 and raises Slot A IRQ!
+    write(mut b, 0xfa0e0010, 1, 0x00)? // TPSR
+    write(mut b, 0xfa0e0014, 1, 60)?   // TBCR0
+    write(mut b, 0xfa0e0018, 1, 0x00)? // TBCR1
+    write(mut b, 0xfa0e0000, 1, 0x26)? // CR: TXP | STA
+    assert (read_data(mut b, 0xfa0e001c, 1)? & 0x03) == 0x03 // PRX + PTX set
+    assert read(b, 0xfa000600, 1)? == 0x01 && read(b, 0xfa000601, 1)? == 0x07 // RSR=1, next=0x07
+    assert read(b, 0xfa000602, 1)? == 64 && read(b, 0xfa000604, 1)? == 0xff   // len=60+4, dst=FF
+    // Enable RBV Slot A IRQ (SIER bit 1 + IER bit 1) and verify Level 2 IRQ fires!
+    write(mut b, 0x50f26012, 1, 0x82)? // RBV SIER |= 0x02 (Slot A)
+    write(mut b, 0x50f26013, 1, 0x82)? // RBV IER |= 0x02 (slot IRQs)
+    assert interrupt_level(mut b) == 2 && (read_data(mut b, 0x50f26002, 1)? & 0x02) == 0
+    // Disable loopback (TCR=0), send external packet, verify host eth_take_tx receives it!
+    write(mut b, 0xfa0e001c, 1, 0x03)? // Ack PRX + PTX
+    assert interrupt_level(mut b) == 0
+    write(mut b, 0xfa0e0034, 1, 0x00)? // TCR = normal
+    write(mut b, 0xfa0e0000, 1, 0x26)? // TXP
+    let sent = eth_take_tx(mut b.eth)
+    assert sent.len() == 1 && sent[0].len() == 60 && sent[0][12] == 0x08 && sent[0][13] == 0x06
+    // Push non-matching unicast frame -> filtered out; push matching unicast frame -> accepted!
+    let other: Vec<u8> = Vec.filled(60, 0x33)
+    assert !eth_push_rx(mut b.eth, other)
+    let mine: Vec<u8> = Vec.filled(60, 0x44)
+    for i in 0..6 { mine[i] = b.eth.mac[i] }
+    assert eth_push_rx(mut b.eth, mine) && b.eth.rx_packets == 2
+}
