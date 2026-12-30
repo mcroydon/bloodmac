@@ -13,6 +13,8 @@ priv fn model_id(m: Model) -> u64 {
         .ClassicII => 7,
         .LCII => 8,
         .ColorClassic => 9,
+        .LCIII => 10,
+        .ColorClassicII => 11,
     }
 }
 
@@ -80,6 +82,8 @@ pub fn save_state(c: Cpu, b: Bus) -> Vec<u8> {
     macplus.sw_bool(mut w, b.rbv.vbl_irq); macplus.sw_bool(mut w, b.rbv.slot_a_irq)
     for i in 0..768 { macplus.sw_u8(mut w, b.rbv.clut[i]) }
     macplus.sw_u64(mut w, b.rbv.clut_addr); macplus.sw_u64(mut w, b.rbv.clut_comp); macplus.sw_u64(mut w, b.rbv.vdac_ctrl)
+    macplus.sw_u64(mut w, b.rbv.sonora_mode); macplus.sw_u64(mut w, b.rbv.sonora_depth)
+    macplus.sw_u64(mut w, b.rbv.sonora_mon_id); macplus.sw_u64(mut w, b.rbv.sonora_vtest)
     // Egret / CUDA
     macplus.sw_bool(mut w, b.egret.is_cuda)
     for i in 0..256 { macplus.sw_u8(mut w, b.egret.pram[i]) }
@@ -111,6 +115,11 @@ pub fn save_state(c: Cpu, b: Bus) -> Vec<u8> {
     for i in 0..768 { macplus.sw_u8(mut w, b.toby.clut[i]) }
     macplus.sw_u64(mut w, b.toby.clut_addr); macplus.sw_u64(mut w, b.toby.clut_comp)
     macplus.sw_bool(mut w, b.toby.vbl_enabled); macplus.sw_bool(mut w, b.toby.vbl_irq)
+    macplus.sw_bool(mut w, b.toby.is_jmfb); macplus.sw_u64(mut w, b.toby.jmfb_monitor)
+    macplus.sw_u64(mut w, b.toby.jmfb_ctrl); macplus.sw_u64(mut w, b.toby.jmfb_preload)
+    macplus.sw_u64(mut w, b.toby.jmfb_base); macplus.sw_u64(mut w, b.toby.jmfb_stride)
+    macplus.sw_u64(mut w, b.toby.jmfb_ramdac_mode)
+    for i in 0..16 { macplus.sw_u64(mut w, b.toby.jmfb_crtc[i]) }
     macplus.sw_bytes(mut w, b.toby.vram.view_of())
     // RAM & VRAM
     macplus.sw_bytes(mut w, b.ram.view_of())
@@ -163,6 +172,8 @@ pub fn load_state(mut c: Cpu, mut b: Bus, data: [u8]) -> bool {
     b.rbv.vbl_irq = macplus.sr_bool(mut r, data); b.rbv.slot_a_irq = macplus.sr_bool(mut r, data)
     for i in 0..768 { b.rbv.clut[i] = macplus.sr_u8(mut r, data) }
     b.rbv.clut_addr = macplus.sr_u64(mut r, data); b.rbv.clut_comp = macplus.sr_u64(mut r, data); b.rbv.vdac_ctrl = macplus.sr_u64(mut r, data)
+    b.rbv.sonora_mode = macplus.sr_u64(mut r, data); b.rbv.sonora_depth = macplus.sr_u64(mut r, data)
+    b.rbv.sonora_mon_id = macplus.sr_u64(mut r, data); b.rbv.sonora_vtest = macplus.sr_u64(mut r, data)
     b.egret.is_cuda = macplus.sr_bool(mut r, data)
     for i in 0..256 { b.egret.pram[i] = macplus.sr_u8(mut r, data) }
     for i in 0..256 { b.egret.ram6805[i] = macplus.sr_u8(mut r, data) }
@@ -191,6 +202,11 @@ pub fn load_state(mut c: Cpu, mut b: Bus, data: [u8]) -> bool {
     for i in 0..768 { b.toby.clut[i] = macplus.sr_u8(mut r, data) }
     b.toby.clut_addr = macplus.sr_u64(mut r, data); b.toby.clut_comp = macplus.sr_u64(mut r, data)
     b.toby.vbl_enabled = macplus.sr_bool(mut r, data); b.toby.vbl_irq = macplus.sr_bool(mut r, data)
+    b.toby.is_jmfb = macplus.sr_bool(mut r, data); b.toby.jmfb_monitor = macplus.sr_u64(mut r, data)
+    b.toby.jmfb_ctrl = macplus.sr_u64(mut r, data); b.toby.jmfb_preload = macplus.sr_u64(mut r, data)
+    b.toby.jmfb_base = macplus.sr_u64(mut r, data); b.toby.jmfb_stride = macplus.sr_u64(mut r, data)
+    b.toby.jmfb_ramdac_mode = macplus.sr_u64(mut r, data)
+    for i in 0..16 { b.toby.jmfb_crtc[i] = macplus.sr_u64(mut r, data) }
     macplus.sr_copy_exact(mut r, data, mut b.toby.vram)
     macplus.sr_copy_exact(mut r, data, mut b.ram)
     macplus.sr_copy_exact(mut r, data, mut b.video_ram)
@@ -210,6 +226,9 @@ pub fn hard_reset(mut c: Cpu, mut b: Bus) fails { Fault } {
     for i in 0..16 { b.toby.regs[i] = 0 }
     b.toby.clut_addr = 0; b.toby.clut_comp = 0
     b.toby.vbl_enabled = false; b.toby.vbl_irq = false
+    b.toby.jmfb_ctrl = 0x0002; b.toby.jmfb_preload = 248; b.toby.jmfb_base = 0
+    b.toby.jmfb_stride = 20; b.toby.jmfb_ramdac_mode = 0
+    for i in 0..16 { b.toby.jmfb_crtc[i] = 0 }
     let sense = b.rbv.mon_sense
     b.rbv = new_rbv(sense)
     let saved_pram = b.egret.pram

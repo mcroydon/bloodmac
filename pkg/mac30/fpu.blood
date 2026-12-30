@@ -496,8 +496,9 @@ pub fn fpu_step(mut c: Cpu, mut b: Bus, op: u64, pc: u64) fails { Fault } {
                     if predec && to_mem {
                         let sp = c.a[reg]
                         for i in 0..8 {
-                            if (mask & (1 << i)) != 0 {
-                                let fp_idx = if (mode_bits & 2) == 0 { i } else { 7 - i }
+                            let bit = 7 - i
+                            if (mask & (1 << bit)) != 0 {
+                                let fp_idx = if (mode_bits & 2) == 0 { bit } else { 7 - bit }
                                 sp = offset(sp, -12)
                                 let (w0, w1, w2) = f64_to_ext96(c.fp[fp_idx])
                                 store(c, mut b, sp, 4, w0)?

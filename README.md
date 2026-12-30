@@ -19,7 +19,7 @@ System 6.0.5 disk to Finder, with ADB mouse and keyboard input.
 The SE FDHD and Macintosh Classic (`--model classic`, 512 KiB ROM) boot both
 the 800K disk and a 1.44MB System 6.0.8 Startup disk through SWIM and pass
 the TeachText mouse and keyboard checks.
-The `pkg/mac30` 68020/68030 core boots unmodified ROMs for nine desktop and compact
+The `pkg/mac30` 68020/68030 core boots unmodified ROMs for eleven desktop and compact
 Macs:
 - **Macintosh SE/30** (`se30-play` / `se30-probe`): 512×342 slot-E monochrome,
   800K System 6.0.5 and 1.44MB System 6.0.8 Finder, and native ADB UI check.
@@ -49,6 +49,19 @@ Macs:
   without FPU on the Spice/V8 bus with 512 KiB VRAM + Ariel RAMDAC (512×384
   1/2/4/8/16bpp), CUDA 3-wire ADB/RTC/PRAM controller, up to 10 MiB RAM,
   **Mac OS 7.5.3** (8/16bpp Finder), and native CUDA UI check (`tools/cc-test.sh`).
+- **Macintosh LC III** (`lc3-play` / `lc3-probe`): 1 MiB ROM, 32-bit clean
+  Sonora ASIC with up to **36 MiB RAM**, 768 KiB VRAM + Ariel II RAMDAC
+  (`512×384` / `640×480` 1/2/4/8/16bpp Thousands of Colors), Egret ADB/PRAM,
+  and 36 MiB **Mac OS 7.5.3** Finder (`tools/lc3-test.sh`).
+- **Macintosh Color Classic II** (`cc2-play` / `cc2-probe`): 1 MiB ROM, 32-bit
+  clean Sonora/Ardbeg ASIC with up to **36 MiB RAM**, 768 KiB VRAM + Ariel II
+  RAMDAC (`512×384` 1/2/4/8/16bpp), CUDA controller, and 36 MiB **Mac OS 7.5.3**
+  Finder (`tools/cc2-test.sh`).
+- **Apple Macintosh Display Card 8•24** (`--video-rom PATH` / 32 KiB JMFB ROM
+  `341-0868.BIN` in NuBus Slot 9 on Mac II / IIx / IIcx / IIci / IIsi): 1 MiB
+  VRAM, **24-bit Millions of Colors** Direct Color (`640×480` on IIci 32-bit
+  mode with System 7.0.1 and Mac OS 7.5.3), plus 16" (`832×624`) and 21"
+  (`1152×870`) displays via `--monitor 12|13|16|21` (`tools/video824-test.sh`).
 
 Both Macintosh Plus and Macintosh SE/30 also boot directly to Finder from an
 emulated NCR 5380 SCSI-1 hard disk (`--scsi`, no floppy inserted; verified by
@@ -88,12 +101,18 @@ sh scripts/build.sh
 ./target/bloodmac classic2-play "/path/to/Macintosh Classic II.rom"
 ./target/bloodmac lc2-play "/path/to/Macintosh LC II.rom" "/path/to/System 6.0.8 HD 1440K.img"
 ./target/bloodmac --ram 10m --scsi "/path/to/System 7.5.3 SCSI.img" cc-play "/path/to/Macintosh Color Classic.rom"
+./target/bloodmac --ram 36m --scsi "/path/to/System 7.5.3 HD.img" lc3-play "/path/to/Macintosh LC III.rom"
+./target/bloodmac --ram 36m --scsi "/path/to/System 7.5.3 HD.img" cc2-play "/path/to/Macintosh Color Classic II.rom"
+./target/bloodmac --ram 16m --video-rom /path/to/Display-Card-8-24.rom --monitor 13 --scsi "/path/to/System 7.5.3 HD.img" iici-play "/path/to/Macintosh IIci.rom"
 ```
 
-Optional device flags before any subcommand: `--ram 1m|2m|4m|6m|8m|10m|16m`
+Optional device flags before any subcommand: `--ram 1m|2m|4m|6m|8m|10m|16m|36m`
 (configurable RAM: 1/2/4m on Plus/SE/Classic, 2/4/6m on Classic II, 2/4/6/8/10m
-on LC II/Color Classic, 4/8/16m on SE/30/Mac II/IIcx/IIx/IIci/IIsi), `--monitor 12|13`
-(12" 512×384 16bpp or 13" 640×480 8bpp display on LC II), `--state PATH` /
+on LC II/Color Classic, 4/8/16m/36m on LC III/Color Classic II, 4/8/16m on
+SE/30/Mac II/IIcx/IIx/IIci/IIsi), `--video-rom PATH` (plug a 4 KiB Toby or
+32 KiB Apple Display Card 8•24 ROM into NuBus Slot 9 on Mac II/IIx/IIcx/IIci/IIsi),
+`--monitor 12|13|16|21` (12" 512×384 or 13" 640×480 on LC II/LC III; 12"/13"/16"
+832×624/21" 1152×870 on Display Card 8•24), `--state PATH` /
 `--save-state PATH` / `--load-state PATH` (instant bit-exact machine snapshots),
 `--pram PATH` (persistent 256-byte PRAM), `--floppy-overlay PATH`
 (non-destructive writable GCR/MFM sector diff overlay), `--swap-floppy PATH`
@@ -173,6 +192,9 @@ sh tools/iisi-test.sh "/path/to/Macintosh IIsi.rom" "/path/to/System 6.0.8 HD 14
 sh tools/classic2-test.sh "/path/to/Macintosh Classic II.rom" "/path/to/System 6.0.8 HD 1440K.img"
 sh tools/lc2-test.sh "/path/to/Macintosh LC II.rom" "/path/to/System 6.0.8 HD 1440K.img" "/path/to/MacOS 7.0.1 Compilation HD1.img"
 sh tools/cc-test.sh "/path/to/Macintosh Color Classic.rom" "/path/to/System 7.5.3 SCSI.img"
+sh tools/lc3-test.sh "/path/to/Macintosh LC III.rom" "/path/to/System 7.5.3 HD.img"
+sh tools/cc2-test.sh "/path/to/Macintosh Color Classic II.rom" "/path/to/System 7.5.3 HD.img"
+sh tools/video824-test.sh "/path/to/Macintosh IIci.rom" /path/to/SE30.rom /path/to/Display-Card-8-24.rom "/path/to/MacOS 7.0.1 Compilation HD1.img" "/path/to/System 7.5.3 HD.img"
 sh tools/scsi-test.sh /path/to/plus-v3.rom /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System Tools.img"
 sh tools/sys7-test.sh "/path/to/MacOS 7.0.1 Compilation HD1.img"
 BLOODMAC_MODEL=se sh tools/ui-test.sh /path/to/Macintosh-SE.rom "/path/to/System Tools.img"

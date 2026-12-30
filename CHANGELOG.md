@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.1.7
+
+- Optimize `pkg/mac30` 68030 interpreter hot paths with a 1-entry instruction
+  fetch page cache, inline TLB + direct RAM/ROM fast-paths in `load`/`store`,
+  streamlined IRQ gating, and in-package `run_steps`/`run_until_cycle` loops
+  (~1.5–2.0× faster, reaching 53.6 MIPS on IIci System 7.0.1 while remaining
+  100% bit-exact).
+- Expand 68020/68030 ISA, MMU & 68882 FPU conformance tests
+  (`pkg/mac30/cpu_tests.blood`), catching and fixing 68882 `FMOVEM.X -(An)`
+  register-push ordering, `PMOVEFD TT0/TT1` flush-disable bit masking
+  (`0xf8ff`), and `PMOVE TC` ATC/TLB prefetch across `PMOVEFD CRP` + `PMOVE TC`.
+- Add **Sonora ASIC** (`0x5FFFFFFC` machine ID register, `0x50F28000` video
+  control & monitor sense, 768 KiB VRAM at `0x60000000`, packed 1/2/4/8/16bpp
+  Ariel II rendering, up to **36 MiB RAM**) and **Macintosh LC III** (`lc3-play`
+  / `lc3-probe` / `lc3-ui-test`, 1 MiB ROM `ECBBC41C`, Egret, `640×480` &
+  `512×384` via `--monitor 12|13`, 36 MiB Mac OS 7.5.3 Finder in
+  `tools/lc3-test.sh`).
+- Add **Macintosh Color Classic II** (`cc2-play` / `cc2-probe` / `cc2-ui-test`,
+  1 MiB ROM `EDE66CBD`, CUDA, up to 36 MiB RAM, `512×384` 8/16bpp, 36 MiB
+  Mac OS 7.5.3 Finder in `tools/cc2-test.sh`).
+- Add **Apple Macintosh Display Card 8•24** (`341-0868.BIN` / JMFB, 1 MiB VRAM,
+  24-bit packed RGB mode, `--video-rom PATH` in NuBus Slot 9 on Mac II / IIx /
+  IIcx / IIci / IIsi, `--monitor 12|13|16|21`), verified in **24-bit Millions
+  of Colors** (`640×480` 24bpp on IIci 32-bit mode on System 7.0.1 & Mac OS
+  7.5.3), `16"` (`832×624`), and `21"` (`1152×870` 8bpp Finder on IIcx) in
+  `tools/video824-test.sh`.
+
 ## 0.1.6
 
 - Wire Z8530 SCC Level 4 interrupts (TX/RX/External-Status, `RR3`/`RR2`, `WR0`

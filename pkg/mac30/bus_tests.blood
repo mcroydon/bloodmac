@@ -471,3 +471,58 @@ test "LC II 13-inch monitor mode, SCC Level 4 interrupt, save_state round-trip, 
     assert lc2b.cycles == 0 && lc2b.overlay && lc2b.ram[0x100] == 0
     assert lc2b.egret.pram[0x8a] == 0x05 && display_width(lc2b) == 640
 }
+
+test "Macintosh LC III and Color Classic II Sonora ASIC IDs, 36 MiB RAM, VRAM, and packed 16bpp video" {
+    let l3 = lc3(Vec.filled(1048576, 0))?
+    l3.overlay = false
+    assert read(l3, 0x5ffffffc, 4)? == 0xa55a0001
+    write(mut l3, 0x5ffffffc, 4, 0)? // read-only machine ID register
+    assert read(l3, 0x5ffffffc, 4)? == 0xa55a0001
+    assert set_ram(mut l3, 37748736) && l3.ram.len() == 37748736
+    assert display_width(l3) == 640 && display_height(l3) == 480 && !l3.egret.is_cuda
+    assert (read(l3, 0x50f28002, 1)? & 0x70) == 0x60 // 13" RGB sense = 6
+    assert set_monitor(mut l3, 12) && display_width(l3) == 512 && display_height(l3) == 384
+    assert set_monitor(mut l3, 13) && display_width(l3) == 640 && display_height(l3) == 480
+    // Sonora 768 KiB VRAM at 0x60000000 (mirrored at 0x60B00000) and packed 16bpp RGB555 rendering.
+    write(mut l3, 0x50f28001, 1, 4)? // 16bpp depth
+    write(mut l3, 0x60000000, 2, 0x03e0)? // pure green (g=31)
+    assert read(l3, 0x60b00000, 2)? == 0x03e0
+    let rgba: Vec<u8> = Vec.filled(640 * 480 * 4, 0)
+    render_rgba(l3, mut rgba)
+    assert rgba[0] == 0x00 && rgba[1] == 0xff && rgba[2] == 0x00
+
+    let cc2 = color_classic2(Vec.filled(1048576, 0))?
+    cc2.overlay = false
+    assert read(cc2, 0x5ffffffc, 4)? == 0xa55a0101
+    assert cc2.egret.is_cuda && display_width(cc2) == 512 && display_height(cc2) == 384
+    assert (read(cc2, 0x50f28002, 1)? & 0x70) == 0x20 // 12" built-in Trinitron sense = 2
+    assert set_ram(mut cc2, 37748736)
+}
+
+test "Apple Display Card 8-24 JMFB 24-bit direct color pack/unpack, extended sense, and IIci slot 9" {
+    let vrom: Vec<u8> = Vec.filled(32768, 0)
+    vrom[0x7fff] = 0x78 // NuBus ByteLanes = lane 3
+    vrom[0x7ffa] = 0x5a; vrom[0x7ffb] = 0x93; vrom[0x7ffc] = 0x2b; vrom[0x7ffd] = 0xc7
+    let b = iici(Vec.filled(524288, 0))?
+    b.overlay = false
+    assert install_nubus_video(mut b, move vrom)
+    assert b.toby.present && b.toby.is_jmfb && b.toby.vram.len() == 1048576
+    assert read(b, 0xf9ffffff, 1)? == 0x78 && read(b, 0xf9ffffeb, 1)? == 0x5a
+    // Extended 16" (832x624) and 21" (1152x870) monitor sense verification.
+    assert set_monitor(mut b, 16) && display_width(b) == 832 && display_height(b) == 624
+    assert ((read(b, 0xf9200000, 4)? >> 9) & 7) == 7 // extended sense trigger
+    write(mut b, 0xf9200000, 2, 0x0800)? // drive sense2
+    assert ((read(b, 0xf9200000, 2)? >> 9) & 7) == 2
+    assert set_monitor(mut b, 21) && display_width(b) == 1152 && display_height(b) == 870
+    assert set_monitor(mut b, 13) && display_width(b) == 640 && display_height(b) == 480
+    // Enable 24-bit direct color RGB pack/unpack (ctrl bit 2 + RAMDAC mode 0x0D -> 0x1A).
+    write(mut b, 0xf9200000, 4, 0x0046)? // transfer + RGB + 1MB
+    write(mut b, 0xf9200008, 4, 0)?      // base = 0
+    write(mut b, 0xf920000c, 4, 240)?    // stride = 240 * 8 = 1920 bytes/row (640 * 3)
+    write(mut b, 0xf9200208, 1, 0x1a)?   // RAMDAC mode = 0x0D (24bpp)
+    write(mut b, 0xf9000000, 4, 0x00123456)? // pixel 0 = RGB(0x12, 0x34, 0x56)
+    assert read(b, 0xf9000000, 4)? == 0x00123456
+    let rgba: Vec<u8> = Vec.filled(640 * 480 * 4, 0)
+    render_rgba(b, mut rgba)
+    assert rgba[0] == 0x12 && rgba[1] == 0x34 && rgba[2] == 0x56 && rgba[3] == 255
+}

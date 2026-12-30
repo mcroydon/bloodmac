@@ -133,13 +133,38 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   hard-reset hotkey (`Cmd+Shift+R`), and runtime drag-and-drop floppy insertion
   in the macOS window.
 
+## 0.1.7 — 2× 68030 speedup, ISA verification, LC III, Color Classic II & 24-bit Direct Color
+
+- [x] **68030 interpreter hot-path optimizations**: 1-entry instruction fetch
+  page cache, inline TLB + direct RAM/ROM fast-paths in `load`/`store`,
+  streamlined IRQ gating, and in-package `run_steps`/`run_until_cycle` loops
+  (~1.5–2.0× faster, reaching 53+ MIPS on IIci System 7.0.1 with 100% bit-exact
+  hashes).
+- [x] **Expanded 68020/68030 ISA, MMU & FPU conformance**: added tests for
+  memory bitfields, `CAS2`, `CHK2`/`CMP2`, pre-indexed EAs, 64-bit `MULS.L` /
+  `DIVU.L` / `DIVSL.L`, `MOVEC`/stack banking, and 68882 FPU, fixing
+  `FMOVEM.X -(An)` register order, `PMOVEFD TT0/TT1`, and `PMOVE TC` ATC
+  prefetch.
+- [x] Add **Sonora ASIC** and **Macintosh LC III** (`lc3-play` / `lc3-probe` /
+  `lc3-ui-test`): 1 MiB ROM (`ECBBC41C`), Egret ADB/PRAM, up to **36 MiB RAM**,
+  768 KiB VRAM, `--monitor 12|13` (`512×384` / `640×480` up to 16bpp Thousands
+  of Colors), verified on 36 MiB Mac OS 7.5.3 (`tools/lc3-test.sh`).
+- [x] Add **Macintosh Color Classic II** (`cc2-play` / `cc2-probe` /
+  `cc2-ui-test`): 1 MiB ROM (`EDE66CBD`), CUDA ADB/PRAM, up to **36 MiB RAM**,
+  768 KiB VRAM, `512×384` up to 16bpp Thousands of Colors, verified on 36 MiB
+  Mac OS 7.5.3 (`tools/cc2-test.sh`).
+- [x] Add **Apple Macintosh Display Card 8•24** (`341-0868.BIN` / JMFB, 1 MiB
+  VRAM, `--video-rom PATH`, `--monitor 12|13|16|21`): true **24-bit Millions of
+  Colors** Direct Color (`640×480` on IIci 32-bit mode with System 7.0.1 &
+  Mac OS 7.5.3) plus `16"` (`832×624`) and `21"` (`1152×870`) displays on
+  Mac II / IIx / IIcx / IIci / IIsi (`tools/video824-test.sh`).
+
 ## Future milestones
 
+- [ ] **Remaining Track 3 & Track 4**: **PowerBook 100 / 140 / 170** (M50753
+  PMU + 640×400 LCD), **Macintosh IIfx** (OSS + dual 65C02 IOPs), external
+  68020/68030 SingleStepTests corpus, and physical hardware-trace timing
+  calibration.
 - [ ] **0.2.0 — 68040 Quadra family** (**Quadra 700 / 800 / 650** with 68040
   CPU/MMU/FPU, DAFB 16/24-bit video, NCR 53C96 ESP SCSI, SONIC Ethernet for
   Mac OS 7.5.5–8.1).
-- [ ] **High-reuse 68030 & 24-bit color**: **Macintosh LC III / Color Classic II**
-  (36 MiB RAM), 24-bit NuBus Direct Color card, **PowerBook 100 / 140 / 170**,
-  and **Macintosh IIfx** (OSS + dual IOPs).
-- [ ] **Engine speed & verification**: 68030 interpreter hot-path speedups,
-  68020/68030 SingleStepTests, and physical hardware-trace timing calibration.

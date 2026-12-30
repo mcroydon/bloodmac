@@ -454,3 +454,137 @@ test "68882 FPU conformance: arithmetic, single/double/extended FMOVE, FMOVEM, F
     step(mut cpu2, mut c2)?
     assert cpu2.pc == 0x2200
 }
+
+test "68020/68030 ISA: memory bitfields with negative/cross-byte offsets, CAS2, CHK2/CMP2, and pre-indexed/PC-indirect EAs" {
+    let b = machine(Vec.filled(262144, 0), Vec.filled(8192, 0))?
+    b.overlay = false
+    let c = Cpu { pc: 0x1000, sr: 0x2700 }
+    c.a[7] = 0x4000
+    // 1. Memory bitfields with cross-byte positive and negative dynamic offsets:
+    //    Put 0x12345678 at 0x2000 and 0x9ABCDEF0 at 0x2004; A0 = 0x2004.
+    write(mut b, 0x2000, 4, 0x12345678)?
+    write(mut b, 0x2004, 4, 0x9abcdef0)?
+    c.a[0] = 0x2004
+    c.d[0] = 0xfffffff4 // -12 bits from 0x2004 -> starts at 0x2002 bit 4 (nibble '6' of 0x5678, then '7','8','9')
+    // BFEXTU (A0){D0:16}, D1 -> op=0xE9D0, ext: reg=1<<12, Do=1<<11, off=D0(0<<6), Dw=0, w=16 -> 0x1810
+    write(mut b, 0x1000, 4, 0xe9d01810)?
+    step(mut c, mut b)?
+    assert c.d[1] == 0x6789
+    // BFINS D2, (A0){D0:16} -> write 0xBEEF across 0x2002..0x2004 boundary
+    c.d[2] = 0x0000beef
+    write(mut b, 0x1004, 4, 0xefd02810)?
+    step(mut c, mut b)?
+    assert read(b, 0x2000, 4)? == 0x12345bee && (read(b, 0x2004, 4)? >> 28) == 0xf
+    // 2. CAS2.L D0:D1, D2:D3, (A1):(A2) -> match swaps both; mismatch updates both compare regs.
+    write(mut b, 0x2100, 4, 0xaaaaaaaa)?
+    write(mut b, 0x2104, 4, 0xbbbbbbbb)?
+    c.a[1] = 0x2100; c.a[2] = 0x2104
+    c.d[0] = 0xaaaaaaaa; c.d[1] = 0xbbbbbbbb
+    c.d[2] = 0x11111111; c.d[3] = 0x22222222
+    // op=0x0EFC, ext1: A1(1<<15|1<<12=0x9000) | Du=D2(2<<6=0x80) | Dc=D0(0) = 0x9080
+    //            ext2: A2(1<<15|2<<12=0xA000) | Du=D3(3<<6=0xC0) | Dc=D1(1) = 0xA0C1
+    write(mut b, 0x1008, 2, 0x0efc)?
+    write(mut b, 0x100a, 2, 0x9080)?
+    write(mut b, 0x100c, 2, 0xa0c1)?
+    step(mut c, mut b)?
+    assert (c.sr & 4) != 0 && read(b, 0x2100, 4)? == 0x11111111 && read(b, 0x2104, 4)? == 0x22222222
+    // Mismatch on second operand leaves memory unchanged and loads current values into D0/D1.
+    c.d[0] = 0x11111111; c.d[1] = 0x99999999
+    write(mut b, 0x100e, 2, 0x0efc)?
+    write(mut b, 0x1010, 2, 0x9080)?
+    write(mut b, 0x1012, 2, 0xa0c1)?
+    step(mut c, mut b)?
+    assert (c.sr & 4) == 0 && c.d[0] == 0x11111111 && c.d[1] == 0x22222222
+    // 3. CMP2.W / CHK2.W bounds check: bounds [-10, 20] at 0x2200
+    write(mut b, 0x2200, 2, 0xfff6)? // -10
+    write(mut b, 0x2202, 2, 0x0014)? // +20
+    write(mut b, 0x18, 4, 0x00001800)? // Vector 6 (CHK/CHK2) handler
+    c.a[3] = 0x2200
+    c.d[4] = 0x0014 // equals upper bound -> Z=1, C=0
+    write(mut b, 0x1014, 4, 0x02d34000)? // CMP2.W (A3), D4 (size=1(.W)<<9=0x200, ea=0x13, ext: D4=0x4000, check=0)
+    step(mut c, mut b)?
+    assert (c.sr & 5) == 4
+    c.d[4] = 0x0015 // +21 out of bounds -> CHK2 traps to Vector 6!
+    write(mut b, 0x1018, 4, 0x02d34800)? // CHK2.W (A3), D4 (check=0x0800)
+    step(mut c, mut b)?
+    assert c.pc == 0x1800 && (c.sr & 1) == 1
+    // 4. Pre-indexed memory indirect: MOVE.L ([0x10, A0, D5.W*2], 0x04), D6
+    //    A0 = 0x2300, D5 = 4 -> ptr addr = 0x2300 + 0x10 + 4*2 = 0x2318 -> holds 0x2400 -> + 4 = 0x2404
+    c.pc = 0x1100; c.a[0] = 0x2300; c.d[5] = 4
+    write(mut b, 0x2318, 4, 0x00002400)?
+    write(mut b, 0x2404, 4, 0xcafebabe)?
+    // op=0x2C30 (MOVE.L (d,A0,Xn), D6), full ext: D5.W*2 (5<<12 | 1<<9 = 0x5200), full=0x0100, bd=word(0x0020), I/IS=2(pre-idx word od) -> 0x5322
+    write(mut b, 0x1100, 2, 0x2c30)?
+    write(mut b, 0x1102, 2, 0x5322)?
+    write(mut b, 0x1104, 2, 0x0010)?
+    write(mut b, 0x1106, 2, 0x0004)?
+    step(mut c, mut b)?
+    assert c.d[6] == 0xcafebabe
+}
+
+test "68020/68030 ISA: signed 64-bit MULS.L, DIVU.L/DIVSL.L, MOVEC all regs, and MSP/ISP/USP stack switching" {
+    let b = machine(Vec.filled(262144, 0), Vec.filled(8192, 0))?
+    b.overlay = false
+    let c = Cpu { pc: 0x1000, sr: 0x2700 }
+    c.a[7] = 0x4000
+    // 1. MULS.L D0, D2:D1 (-0x20000000 * 0x10 = -0x2_00000000 = 0xFFFFFFFE_00000000)
+    c.d[0] = 0xe0000000; c.d[1] = 0x10; c.d[2] = 0
+    write(mut b, 0x1000, 4, 0x4c001c02)? // MULS.L D0, D2:D1 (Dl=1<<12, signed=0x800, 64=0x400, Dh=2)
+    step(mut c, mut b)?
+    assert c.d[2] == 0xfffffffe && c.d[1] == 0 && (c.sr & 8) != 0 && (c.sr & 2) == 0
+    // 2. DIVU.L D0, D4:D3 (0x00000001_00000007 / 0x10000 -> q=0x10000, r=7)
+    c.d[0] = 0x00010000; c.d[3] = 0x00000007; c.d[4] = 0x00000001
+    write(mut b, 0x1004, 4, 0x4c403404)? // DIVU.L D0, D4:D3 (Dq=3, 64-bit=0x400, Dr=4)
+    step(mut c, mut b)?
+    assert c.d[3] == 0x00010000 && c.d[4] == 7
+    // 3. DIVSL.L D0, D6:D5 (32-bit signed -100 / 7 -> q=-14, r=-2 without using D6 high bits)
+    c.d[0] = 7; c.d[5] = 0xffffff9c; c.d[6] = 0x12345678
+    write(mut b, 0x1008, 4, 0x4c405806)? // DIVSL.L D0, D6:D5 (Dq=5, signed=0x800, 32-bit=0, Dr=6)
+    step(mut c, mut b)?
+    assert c.d[5] == 0xfffffff2 && c.d[6] == 0xfffffffe
+    // 4. MOVEC VBR/CACR/SFC/DFC/MSP/ISP/USP round-trip and M-bit stack bank switching
+    c.d[0] = 0x00003000; c.d[1] = 0x00003800; c.d[2] = 0x00003c00
+    write(mut b, 0x100c, 4, 0x4e7b0801)? // MOVEC D0, VBR (0x801)
+    write(mut b, 0x1010, 4, 0x4e7b1803)? // MOVEC D1, MSP (0x803)
+    write(mut b, 0x1014, 4, 0x4e7b2800)? // MOVEC D2, USP (0x800)
+    write(mut b, 0x1018, 4, 0x007c1000)? // ORI.W #$1000, SR -> switch to Master Stack (M=1, S=1)!
+    write(mut b, 0x101c, 4, 0x4e7a3804)? // MOVEC ISP, D3 -> reads saved ISP (0x4000)!
+    for _ in 0..5 { step(mut c, mut b)? }
+    assert c.vbr == 0x3000 && c.a[7] == 0x3800 && c.d[3] == 0x4000 && c.usp == 0x3c00
+}
+
+test "68882 FPU conformance: FMOVE.S/FMOVE.X 96-bit extended, FMOVECR, FMOVEM, FSAVE/FRESTORE, and FScc" {
+    let b = iici(Vec.filled(524288, 0))?
+    b.overlay = false
+    let c = Cpu { pc: 0x1000, sr: 0x2700, has_fpu: true }
+    c.a[0] = 0x2000; c.a[7] = 0x4000
+    // 1. FMOVECR #0 (Pi = 3.14159265...) -> FP0 (op=0xF200, ext=0x5C00)
+    write(mut b, 0x1000, 4, 0xf2005c00)?
+    // 2. FMOVE.S FP0, (A0) (fmt=1(.S)<<10=0x0400, dir=1->0x6400) -> reload FMOVE.S (A0), FP1 (0x4480)
+    write(mut b, 0x1004, 4, 0xf2106400)?
+    write(mut b, 0x1008, 4, 0xf2104480)?
+    // 3. FMOVE.X FP0, 16(A0) (fmt=2(.X)<<10=0x0800, dir=1->0x6800) -> reload FMOVE.X 16(A0), FP2 (0x4900)
+    write(mut b, 0x100c, 4, 0xf2286800)?
+    write(mut b, 0x1010, 2, 0x0010)?
+    write(mut b, 0x1012, 4, 0xf2284900)?
+    write(mut b, 0x1016, 2, 0x0010)?
+    // 4. FTST FP2 (ext: src=2<<10=0x0800, op=0x3A -> 0x083A) + FSGT D0 (op=0xF240, cond=0x12)
+    write(mut b, 0x1018, 4, 0xf200083a)?
+    write(mut b, 0x101c, 4, 0xf2400012)?
+    // 5. FMOVEM.X FP0/FP2, -(A7) (static predec: mode=0, bit0=FP0, bit2=FP2 -> 0xE005)
+    //    Put distinct value in FP2 (10.0 via FMOVECR #$33) so register order is verified!
+    write(mut b, 0x1020, 4, 0xf2005d33)? // FMOVECR #$33 (10.0) -> FP2 (dst=2<<7=0x100 -> 0x5D33)
+    write(mut b, 0x1024, 4, 0xf227e005)? // FMOVEM.X FP0/FP2, -(A7)
+    write(mut b, 0x1028, 4, 0xf2005c0f)? // FMOVECR #$0F (0.0) -> FP0 (clobber FP0)
+    write(mut b, 0x102c, 4, 0xf2005d0f)? // FMOVECR #$0F (0.0) -> FP2 (clobber FP2)
+    write(mut b, 0x1030, 4, 0xf21fd0a0)? // FMOVEM.X (A7)+, FP0/FP2 (postinc: bit7=FP0, bit5=FP2 -> 0xD0A0)
+    // 6. FSAVE -(A7) (0xF327) and FRESTORE (A7)+ (0xF35F)
+    write(mut b, 0x1034, 2, 0xf327)?
+    write(mut b, 0x1036, 2, 0xf35f)?
+    for _ in 0..14 { step(mut c, mut b)? }
+    assert c.fp[0] > 3.14159 && c.fp[0] < 3.14160
+    assert c.fp[1] > 3.1415 && c.fp[1] < 3.1417
+    assert c.fp[2] > 9.99 && c.fp[2] < 10.01
+    assert (c.d[0] & 255) == 0xff
+    assert c.a[7] == 0x4000
+}

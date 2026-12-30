@@ -5,6 +5,7 @@ namespace mac30
 // Data bus to the card's declaration ROM, TFB registers, and CLUT is inverted.
 pub struct Toby {
     present: bool = false,
+    is_jmfb: bool = false,
     rom: Vec<u8> = [],
     vram: Vec<u8> = [],
     regs: [u8; 16] = [0; 16],
@@ -13,6 +14,13 @@ pub struct Toby {
     clut_comp: u64 = 0,
     vbl_enabled: bool = false,
     vbl_irq: bool = false,
+    jmfb_monitor: u64 = 6,
+    jmfb_ctrl: u64 = 0x0002,
+    jmfb_preload: u64 = 248,
+    jmfb_base: u64 = 0,
+    jmfb_stride: u64 = 20,
+    jmfb_ramdac_mode: u64 = 0,
+    jmfb_crtc: [u64; 16] = [0; 16],
 }
 
 pub fn empty_toby() -> Toby {
@@ -20,10 +28,13 @@ pub fn empty_toby() -> Toby {
 }
 
 pub fn new_toby(move rom: Vec<u8>) -> Toby {
+    let is_jmfb = rom.len() == 32768
+    let vram_size: u64 = if is_jmfb { 1048576 } else { 524288 }
     let t = Toby {
         present: true,
+        is_jmfb,
         rom: move rom,
-        vram: Vec.filled(524288, 0),
+        vram: Vec.filled(vram_size, 0),
     }
     t.regs[0] = 0x20
     t.regs[3] = 0x08
@@ -31,7 +42,199 @@ pub fn new_toby(move rom: Vec<u8>) -> Toby {
     t.clut[255 * 3] = 255
     t.clut[255 * 3 + 1] = 255
     t.clut[255 * 3 + 2] = 255
+    t.clut[0] = 255; t.clut[1] = 255; t.clut[2] = 255
     t
+}
+
+pub fn jmfb_width(t: Toby) -> u64 {
+    match t.jmfb_monitor {
+        2 => 512,
+        13 => 832,
+        0 => 1152,
+        _ => 640,
+    }
+}
+
+pub fn jmfb_height(t: Toby) -> u64 {
+    match t.jmfb_monitor {
+        2 => 384,
+        13 => 624,
+        0 => 870,
+        _ => 480,
+    }
+}
+
+priv fn jmfb_sense(mon: u64, ctrl: u64) -> u64 {
+    let s0: u64 = match mon { 0 => 0, 2 => 2, 13 => 7, _ => 6 }
+    let s1: u64 = match mon { 0 => 0, 2 => 2, 13 => 2, _ => 2 }
+    let s2: u64 = match mon { 0 => 0, 2 => 0, 13 => 5, _ => 4 }
+    let s3: u64 = match mon { 0 => 0, 2 => 2, 13 => 2, _ => 6 }
+    let sense = s0
+    if (ctrl & 0x0800) != 0 { sense &= s1 }
+    if (ctrl & 0x0400) != 0 { sense &= s2 }
+    if (ctrl & 0x0200) != 0 { sense &= s3 }
+    sense
+}
+
+pub fn jmfb_read(t: Toby, raw_off: u64, size: u64, cycles: u64) -> u64 {
+    if raw_off >= 0xfe0000 {
+        let out: u64 = 0
+        for i in 0..size {
+            let a = raw_off + i
+            let b: u64 = if (a & 3) == 3 && ((a - 0xfe0000) >> 2) < t.rom.len() {
+                t.rom[(a - 0xfe0000) >> 2].to_u64()
+            } else { 0 }
+            out = (out << 8) | b
+        }
+        return out
+    }
+    if raw_off < 0x200000 {
+        if (t.jmfb_ctrl & 4) != 0 {
+            if size == 4 && (raw_off & 3) == 0 {
+                let vi = (raw_off >> 2) * 3
+                if vi + 2 < t.vram.len() {
+                    return (t.vram[vi].to_u64() << 16) | (t.vram[vi + 1].to_u64() << 8) | t.vram[vi + 2].to_u64()
+                }
+                return 0
+            }
+            let out: u64 = 0
+            for i in 0..size {
+                let a = raw_off + i
+                let lane = a & 3
+                let b: u64 = if lane != 0 {
+                    let vi = (a >> 2) * 3 + lane - 1
+                    if vi < t.vram.len() { t.vram[vi].to_u64() } else { 0 }
+                } else { 0 }
+                out = (out << 8) | b
+            }
+            return out
+        }
+        if raw_off + size <= t.vram.len() {
+            if size == 4 {
+                return (t.vram[raw_off].to_u64() << 24) | (t.vram[raw_off + 1].to_u64() << 16) |
+                    (t.vram[raw_off + 2].to_u64() << 8) | t.vram[raw_off + 3].to_u64()
+            } else if size == 2 {
+                return (t.vram[raw_off].to_u64() << 8) | t.vram[raw_off + 1].to_u64()
+            }
+            return t.vram[raw_off].to_u64()
+        }
+        return 0
+    }
+    let reg_val: u64 = if raw_off >= 0x200000 && raw_off < 0x200010 {
+        match (raw_off >> 2) & 3 {
+            0 => (t.jmfb_ctrl & 0xf1ff) | (jmfb_sense(t.jmfb_monitor, t.jmfb_ctrl) << 9),
+            1 => t.jmfb_preload,
+            2 => t.jmfb_base,
+            _ => t.jmfb_stride,
+        }
+    } else if raw_off >= 0x200100 && raw_off < 0x200200 {
+        let off = (raw_off - 0x200100) & 0xfc
+        if off == 0xc0 {
+            // Vertical/horizontal beam status (active low: bit 0=active, 1=back porch, 2=sync, 3=front porch).
+            let phase = cycles % 260480
+            if phase < 20000 { 0x2b } else { 0x0e }
+        } else if off == 0xcc { 0 }
+        else if off < 0x40 { t.jmfb_crtc[off >> 2] }
+        else { 0 }
+    } else { 0 }
+    if size == 4 { reg_val }
+    else if size == 2 { reg_val & 0xffff }
+    else if (raw_off & 1) == 0 { (reg_val >> 8) & 255 }
+    else { reg_val & 255 }
+}
+
+pub fn jmfb_write(mut t: Toby, raw_off: u64, size: u64, value: u64) -> bool {
+    if raw_off >= 0xfe0000 { return false }
+    if raw_off < 0x200000 {
+        if (t.jmfb_ctrl & 4) != 0 {
+            if size == 4 && (raw_off & 3) == 0 {
+                let vi = (raw_off >> 2) * 3
+                if vi + 2 < t.vram.len() {
+                    t.vram[vi] = ((value >> 16) & 255).to_u8()
+                    t.vram[vi + 1] = ((value >> 8) & 255).to_u8()
+                    t.vram[vi + 2] = (value & 255).to_u8()
+                }
+                return false
+            }
+            for i in 0..size {
+                let a = raw_off + i
+                let lane = a & 3
+                if lane != 0 {
+                    let vi = (a >> 2) * 3 + lane - 1
+                    if vi < t.vram.len() {
+                        t.vram[vi] = ((value >> (8 * (size - i - 1))) & 255).to_u8()
+                    }
+                }
+            }
+            return false
+        }
+        if raw_off + size <= t.vram.len() {
+            if size == 1 {
+                t.vram[raw_off] = (value & 255).to_u8()
+            } else if size == 2 {
+                t.vram[raw_off] = ((value >> 8) & 255).to_u8()
+                t.vram[raw_off + 1] = (value & 255).to_u8()
+            } else {
+                t.vram[raw_off] = ((value >> 24) & 255).to_u8()
+                t.vram[raw_off + 1] = ((value >> 16) & 255).to_u8()
+                t.vram[raw_off + 2] = ((value >> 8) & 255).to_u8()
+                t.vram[raw_off + 3] = (value & 255).to_u8()
+            }
+        }
+        return false
+    }
+    if raw_off >= 0x200000 && raw_off < 0x200010 {
+        let reg = (raw_off >> 2) & 3
+        let cur: u64 = match reg {
+            0 => t.jmfb_ctrl,
+            1 => t.jmfb_preload,
+            2 => t.jmfb_base,
+            _ => t.jmfb_stride,
+        }
+        let d: u64 = if size == 1 {
+            if (raw_off & 1) == 0 { (cur & 0x00ff) | ((value & 255) << 8) }
+            else { (cur & 0xff00) | (value & 255) }
+        } else { value & 0xffff }
+        match reg {
+            0 => { t.jmfb_ctrl = d & 0x7fff },
+            1 => { t.jmfb_preload = d & 0xff },
+            2 => { t.jmfb_base = d },
+            _ => { t.jmfb_stride = d },
+        }
+        return false
+    }
+    if raw_off >= 0x200100 && raw_off < 0x200200 {
+        let off = (raw_off - 0x200100) & 0xfc
+        let d = value & 0xffff
+        if off == 0x3c {
+            t.vbl_enabled = (d & 2) == 0
+            return true
+        }
+        if off == 0x48 {
+            t.vbl_irq = false
+            return true
+        }
+        if off < 0x40 { t.jmfb_crtc[off >> 2] = d & 0x0fff }
+        return false
+    }
+    if raw_off >= 0x200200 && raw_off < 0x200210 {
+        let b = value & 255
+        match (raw_off >> 2) & 3 {
+            0 => { t.clut_addr = b; t.clut_comp = 0 },
+            1 => {
+                t.clut[t.clut_addr * 3 + t.clut_comp] = b.to_u8()
+                t.clut_comp += 1
+                if t.clut_comp == 3 {
+                    t.clut_comp = 0
+                    t.clut_addr = (t.clut_addr + 1) & 255
+                }
+            },
+            2 => { t.jmfb_ramdac_mode = (b >> 1) & 0x0f },
+            _ => {},
+        }
+        return false
+    }
+    false
 }
 
 pub fn toby_read_byte(t: Toby, raw_offset: u64, cycles: u64) -> u64 {
@@ -102,7 +305,12 @@ priv fn toby_base(t: Toby) -> u64 {
 }
 
 pub fn toby_render_rgba(t: Toby, mut rgba: Vec<u8>) {
-    if !t.present || rgba.len() < 640 * 480 * 4 { return }
+    if !t.present { return }
+    if t.is_jmfb {
+        jmfb_render_rgba(t, mut rgba)
+        return
+    }
+    if rgba.len() < 640 * 480 * 4 { return }
     let bpp = toby_bpp(t)
     let stride: u64 = 128 * bpp
     let base = toby_base(t)
@@ -163,16 +371,85 @@ pub fn toby_render_rgba(t: Toby, mut rgba: Vec<u8>) {
 }
 
 pub fn toby_screen_ppm(t: Toby) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(15 + 640 * 480 * 3)
-    out.push_str("P6\n640 480\n255\n")
-    let rgba: Vec<u8> = Vec.filled(640 * 480 * 4, 255)
+    let w: u64 = if t.is_jmfb { jmfb_width(t) } else { 640 }
+    let h: u64 = if t.is_jmfb { jmfb_height(t) } else { 480 }
+    let out = std.bytes.Bytes.with_capacity(20 + w * h * 3)
+    out.push_str("P6\n$w $h\n255\n")
+    let rgba: Vec<u8> = Vec.filled(w * h * 4, 255)
     toby_render_rgba(t, mut rgba)
     let p: u64 = 0
-    for _ in 0..640 * 480 {
+    for _ in 0..w * h {
         out.push_byte(rgba[p])
         out.push_byte(rgba[p + 1])
         out.push_byte(rgba[p + 2])
         p += 4
     }
     std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn jmfb_render_rgba(t: Toby, mut rgba: Vec<u8>) {
+    let w = jmfb_width(t)
+    let h = jmfb_height(t)
+    if rgba.len() < w * h * 4 { return }
+    let direct = t.jmfb_ramdac_mode == 0x0d
+    let base = t.jmfb_base << (if direct { 6 } else { 5 })
+    let stride = t.jmfb_stride << (if direct { 3 } else { 2 })
+    let p: u64 = 0
+    for y in 0..h {
+        let row = base + y * stride
+        if direct {
+            for col in 0..w {
+                let addr = row + col * 3
+                if addr + 2 < t.vram.len() {
+                    rgba[p] = t.vram[addr]
+                    rgba[p + 1] = t.vram[addr + 1]
+                    rgba[p + 2] = t.vram[addr + 2]
+                } else {
+                    rgba[p] = 0; rgba[p + 1] = 0; rgba[p + 2] = 0
+                }
+                rgba[p + 3] = 255
+                p += 4
+            }
+        } else if t.jmfb_ramdac_mode == 0x00 {
+            let cols = w / 8
+            for col in 0..cols {
+                let addr = row + col
+                let byte: u64 = if addr < t.vram.len() { t.vram[addr].to_u64() } else { 0 }
+                for bit in 0..8 {
+                    let ci = ((byte >> (7 - bit)) & 1) * 3
+                    rgba[p] = t.clut[ci]; rgba[p + 1] = t.clut[ci + 1]; rgba[p + 2] = t.clut[ci + 2]; rgba[p + 3] = 255
+                    p += 4
+                }
+            }
+        } else if t.jmfb_ramdac_mode == 0x04 {
+            let cols = w / 4
+            for col in 0..cols {
+                let addr = row + col
+                let byte: u64 = if addr < t.vram.len() { t.vram[addr].to_u64() } else { 0 }
+                for sub in 0..4 {
+                    let ci = ((byte >> (6 - sub * 2)) & 3) * 3
+                    rgba[p] = t.clut[ci]; rgba[p + 1] = t.clut[ci + 1]; rgba[p + 2] = t.clut[ci + 2]; rgba[p + 3] = 255
+                    p += 4
+                }
+            }
+        } else if t.jmfb_ramdac_mode == 0x08 {
+            let cols = w / 2
+            for col in 0..cols {
+                let addr = row + col
+                let byte: u64 = if addr < t.vram.len() { t.vram[addr].to_u64() } else { 0 }
+                let hi = (byte >> 4) * 3
+                let lo = (byte & 15) * 3
+                rgba[p] = t.clut[hi]; rgba[p + 1] = t.clut[hi + 1]; rgba[p + 2] = t.clut[hi + 2]; rgba[p + 3] = 255
+                rgba[p + 4] = t.clut[lo]; rgba[p + 5] = t.clut[lo + 1]; rgba[p + 6] = t.clut[lo + 2]; rgba[p + 7] = 255
+                p += 8
+            }
+        } else {
+            for col in 0..w {
+                let addr = row + col
+                let ci = (if addr < t.vram.len() { t.vram[addr].to_u64() } else { 0 }) * 3
+                rgba[p] = t.clut[ci]; rgba[p + 1] = t.clut[ci + 1]; rgba[p + 2] = t.clut[ci + 2]; rgba[p + 3] = 255
+                p += 4
+            }
+        }
+    }
 }

@@ -10,11 +10,16 @@ pub struct Rbv {
     ier: u64 = 0,
     ifr: u64 = 0,
     vbl_irq: bool = false,
+    slot_9_irq: bool = false,
     slot_a_irq: bool = false,
     clut: [u8; 768] = [0; 768],
     clut_addr: u64 = 0,
     clut_comp: u64 = 0,
     vdac_ctrl: u64 = 0,
+    sonora_mode: u64 = 0x9f,
+    sonora_depth: u64 = 0,
+    sonora_mon_id: u64 = 8,
+    sonora_vtest: u64 = 0,
 }
 
 pub fn new_rbv(sense: u64) -> Rbv {
@@ -27,7 +32,9 @@ pub fn new_rbv(sense: u64) -> Rbv {
 }
 
 pub fn rbv_irq_active(r: Rbv) -> bool {
-    let slot_active = (r.vbl_irq && (r.sier & 0x40) != 0) || (r.slot_a_irq && (r.sier & 0x02) != 0)
+    let slot_active = (r.vbl_irq && (r.sier & 0x40) != 0) ||
+        (r.slot_a_irq && (r.sier & 0x02) != 0) ||
+        (r.slot_9_irq && (r.sier & 0x01) != 0)
     let flags = (r.ifr & 0x7d) | (if slot_active { 2 } else { 0 })
     (flags & r.ier) != 0
 }
@@ -35,9 +42,11 @@ pub fn rbv_irq_active(r: Rbv) -> bool {
 pub fn rbv_read(r: Rbv, addr: u64) -> u64 {
     match addr & 0x1f {
         0x00 => r.buf_b,
-        0x02 => (0x3d | (if r.slot_a_irq { 0 } else { 0x02 })) | (if r.vbl_irq { 0 } else { 0x40 }),
+        0x02 => (0x3c | (if r.slot_9_irq { 0 } else { 0x01 }) | (if r.slot_a_irq { 0 } else { 0x02 })) | (if r.vbl_irq { 0 } else { 0x40 }),
         0x03 => {
-            let slot_active = (r.vbl_irq && (r.sier & 0x40) != 0) || (r.slot_a_irq && (r.sier & 0x02) != 0)
+            let slot_active = (r.vbl_irq && (r.sier & 0x40) != 0) ||
+                (r.slot_a_irq && (r.sier & 0x02) != 0) ||
+                (r.slot_9_irq && (r.sier & 0x01) != 0)
             let flags = (r.ifr & 0x7d) | (if slot_active { 2 } else { 0 })
             flags | (if (flags & r.ier) != 0 { 0x80 } else { 0 })
         },
@@ -144,13 +153,73 @@ pub fn v8_height(r: Rbv) -> u64 {
 }
 
 pub fn v8_render_rgba(r: Rbv, vram: [u8], mut rgba: Vec<u8>) {
+    render_ariel_rgba(r, vram, mut rgba, rbv_bpp(r), true)
+}
+
+pub fn sonora_read(r: Rbv, addr: u64) -> u64 {
+    match addr & 7 {
+        0 => r.sonora_mode,
+        1 => r.sonora_depth,
+        2 => {
+            let res = if (r.sonora_mon_id & 8) == 0 { r.mon_sense & (r.sonora_mon_id & 7) } else { r.mon_sense }
+            r.sonora_mon_id | ((res & 7) << 4)
+        },
+        3 => r.sonora_vtest,
+        _ => 0,
+    }
+}
+
+pub fn sonora_write(mut r: Rbv, addr: u64, byte: u64) {
+    match addr & 7 {
+        0 => { r.sonora_mode = byte & 0x9f },
+        1 => { r.sonora_depth = byte & 7 },
+        2 => { r.sonora_mon_id = byte & 0x0f },
+        3 => { r.sonora_vtest = byte & 1 },
+        _ => {},
+    }
+}
+
+priv fn sonora_bpp(r: Rbv) -> u64 {
+    match r.sonora_depth {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        4 => 16,
+        _ => 1,
+    }
+}
+
+pub fn sonora_render_rgba(r: Rbv, vram: [u8], mut rgba: Vec<u8>) {
+    render_ariel_rgba(r, vram, mut rgba, sonora_bpp(r), false)
+}
+
+pub fn sonora_screen_ppm(r: Rbv, vram: [u8]) -> Vec<u8> {
+    let w = v8_width(r)
+    let h = v8_height(r)
+    let out = std.bytes.Bytes.with_capacity(16 + w * h * 3)
+    if w == 640 { out.push_str("P6\n640 480\n255\n") }
+    else { out.push_str("P6\n512 384\n255\n") }
+    let rgba: Vec<u8> = Vec.filled(w * h * 4, 255)
+    sonora_render_rgba(r, vram, mut rgba)
+    let p: u64 = 0
+    for _ in 0..w * h {
+        out.push_byte(rgba[p])
+        out.push_byte(rgba[p + 1])
+        out.push_byte(rgba[p + 2])
+        p += 4
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn render_ariel_rgba(r: Rbv, vram: [u8], mut rgba: Vec<u8>, bpp: u64, fixed_stride: bool) {
     let w = v8_width(r)
     let h = v8_height(r)
     if rgba.len() < w * h * 4 { return }
-    let bpp = rbv_bpp(r)
+    let stride: u64 = if fixed_stride { 1024 } else { w * bpp / 8 }
     let p: u64 = 0
     for y in 0..h {
-        let row = y * 1024
+        let row = y * stride
         if bpp == 1 {
             let cols = w / 8
             for col in 0..cols {

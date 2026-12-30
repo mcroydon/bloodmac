@@ -1,6 +1,6 @@
 namespace bloodmac
 
-priv const VERSION: str = "0.1.6"
+priv const VERSION: str = "0.1.7"
 priv const MAX_ROM_BYTES: u64 = 1048576
 priv const MAX_VIDEO_ROM_BYTES: u64 = 131072
 priv const MAX_FLOPPY_BYTES: u64 = 2097152
@@ -106,6 +106,7 @@ priv fn parse_ram_size(spec: str) -> u64 {
     else if spec == "8m" || spec == "8M" { 8388608 }
     else if spec == "10m" || spec == "10M" { 10485760 }
     else if spec == "16m" || spec == "16M" { 16777216 }
+    else if spec == "36m" || spec == "36M" { 37748736 }
     else { 0 }
 }
 
@@ -203,19 +204,28 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
             .ClassicII => mac30.classic2(move image)?,
             .LCII => mac30.lc2(move image)?,
             .ColorClassic => mac30.color_classic(move image)?,
+            .LCIII => mac30.lc3(move image)?,
+            .ColorClassicII => mac30.color_classic2(move image)?,
             .Se30 => mac30.machine(move image, move video_image)?,
         }
         if !mac30.set_ram(mut b, opts.ram_bytes) {
-            std.sys.Stdio.eprintln("RAM size is not valid for selected 68030 model (use 2m/4m/6m on Classic II; 2m/4m/6m/8m/10m on LC II/Color Classic; 4m/8m/16m on SE/30, Mac II, IIcx, IIx, IIci, IIsi)")
+            std.sys.Stdio.eprintln("RAM size is not valid for selected 68030 model (use 2m/4m/6m on Classic II; 2m/4m/6m/8m/10m on LC II/Color Classic; 4m/8m/16m/36m on LC III/Color Classic II; 4m/8m/16m on SE/30, Mac II, IIcx, IIx, IIci, IIsi)")
             return 2
         }
+        if !opts.video_rom_path.is_empty() {
+            let vrom = read_bounded(opts.video_rom_path, MAX_VIDEO_ROM_BYTES)?
+            if !mac30.install_nubus_video(mut b, move vrom) {
+                std.sys.Stdio.eprintln("invalid --video-rom for selected model (use 4 KiB Toby or 32 KiB Display Card 8-24 ROM on NuBus Mac II/IIx/IIcx/IIci/IIsi)")
+                return 2
+            }
+        }
         if !mac30.set_monitor(mut b, opts.monitor_inches) {
-            std.sys.Stdio.eprintln("invalid --monitor option for selected model (use --monitor 12 or --monitor 13 on LC II)")
+            std.sys.Stdio.eprintln("invalid --monitor option for selected model (use --monitor 12 or --monitor 13 on LC II or LC III)")
             return 2
         }
         let pram_in = read_optional(opts.pram_path, 4096)
         if !pram_in.is_empty() {
-            if model == .ClassicII || model == .IIsi || model == .LCII || model == .ColorClassic { mac30.egret_load_pram(mut b.egret, pram_in) }
+            if model == .ClassicII || model == .IIsi || model == .LCII || model == .ColorClassic || model == .LCIII || model == .ColorClassicII { mac30.egret_load_pram(mut b.egret, pram_in) }
             else { macplus.load_pram(mut b.rtc, pram_in) }
         }
         let scsi_base: Vec<u8> = []
@@ -261,24 +271,23 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
                 return 2
             }
         }
-        for n in 0..limit {
+        let done: u64 = 0
+        let outcome = try mac30.run_steps(mut c, mut b, mut done, limit)
+        if outcome is .Err(error) {
             let pc = c.pc
-            let outcome = try mac30.step(mut c, mut b)
-            if outcome is .Err(error) {
-                let op = mac30.instruction_word(c, b, pc, 2) ?? 0
-                let detail = match error {
-                    mac30.Fault.Unmapped(addr) => "unmapped address ${hex(addr,8)}",
-                    mac30.Fault.Alignment(addr) => "misaligned fetch ${hex(addr,8)}",
-                    mac30.Fault.ReadOnly(addr) => "read-only address ${hex(addr,8)}",
-                    mac30.Fault.Unsupported(bad_op) => "unsupported instruction ${hex(bad_op,4)}",
-                    mac30.Fault.InvalidRom => "invalid ROM",
-                    mac30.Fault.EmptySlot(addr) => "empty expansion slot at ${hex(addr,8)}",
-                    mac30.Fault.AccessError { address, .. } => "bus fault at ${hex(address,8)}",
-                }
-                std.sys.Stdio.write_out("stopped after $n instructions: PC=${hex(pc,8)} opcode=${hex(op,4)} overlay=${b.overlay} tc=${hex(b.tc,8)} crp=${hex(b.crp,16)}: $detail\n")?
-                if !capture.is_empty() { std.sys.Fs.write(capture, mac30.screen(b))? }
-                return 1
+            let op = mac30.instruction_word(c, b, pc, 2) ?? 0
+            let detail = match error {
+                mac30.Fault.Unmapped(addr) => "unmapped address ${hex(addr,8)}",
+                mac30.Fault.Alignment(addr) => "misaligned fetch ${hex(addr,8)}",
+                mac30.Fault.ReadOnly(addr) => "read-only address ${hex(addr,8)}",
+                mac30.Fault.Unsupported(bad_op) => "unsupported instruction ${hex(bad_op,4)}",
+                mac30.Fault.InvalidRom => "invalid ROM",
+                mac30.Fault.EmptySlot(addr) => "empty expansion slot at ${hex(addr,8)}",
+                mac30.Fault.AccessError { address, .. } => "bus fault at ${hex(address,8)}",
             }
+            std.sys.Stdio.write_out("stopped after $done instructions: PC=${hex(pc,8)} opcode=${hex(op,4)} overlay=${b.overlay} tc=${hex(b.tc,8)} crp=${hex(b.crp,16)}: $detail\n")?
+            if !capture.is_empty() { std.sys.Fs.write(capture, mac30.screen(b))? }
+            return 1
         }
         if !capture.is_empty() {
             std.sys.Fs.write(capture, mac30.screen(b))?
@@ -288,7 +297,7 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
             std.sys.Fs.write(opts.state_save_path, mac30.save_state(c, b))?
         }
         if !opts.pram_path.is_empty() {
-            let data = if model == .ClassicII || model == .IIsi || model == .LCII || model == .ColorClassic { mac30.egret_save_pram(b.egret) } else { macplus.save_pram(b.rtc) }
+            let data = if model == .ClassicII || model == .IIsi || model == .LCII || model == .ColorClassic || model == .LCIII || model == .ColorClassicII { mac30.egret_save_pram(b.egret) } else { macplus.save_pram(b.rtc) }
             std.sys.Fs.write(opts.pram_path, data)?
         }
         if !opts.overlay_path.is_empty() && !disk_data.is_empty() && b.drive.dirty {
@@ -398,10 +407,14 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 if port == 0 || port > 65535 { std.sys.Stdio.eprintln("invalid --serial-tcp port (1..65535)"); return 2 }
                 opts.serial_tcp_port = port
                 args = args.slice(2, args.len())
+            } else if args[0] == "--video-rom" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --video-rom PATH"); return 2 }
+                opts.video_rom_path = args[1].clone()
+                args = args.slice(2, args.len())
             } else if args[0] == "--monitor" {
-                if args.len() < 2 { std.sys.Stdio.eprintln("expected --monitor 12|13"); return 2 }
+                if args.len() < 2 { std.sys.Stdio.eprintln("expected --monitor 12|13|16|21"); return 2 }
                 let m = std.num.parse_u64(args[1]) ?? 0
-                if m != 12 && m != 13 { std.sys.Stdio.eprintln("invalid --monitor size (use 12 for 512x384 or 13 for 640x480)"); return 2 }
+                if m != 12 && m != 13 && m != 16 && m != 21 { std.sys.Stdio.eprintln("invalid --monitor size (use 12, 13, 16, or 21)"); return 2 }
                 opts.monitor_inches = m
                 args = args.slice(2, args.len())
             } else if args[0] == "--state" {
@@ -458,7 +471,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 std.sys.Stdio.write_out("       bloodmac lc2-play ROM [DISK]\n")?
                 std.sys.Stdio.write_out("       bloodmac cc-probe ROM STEPS [PPM [DISK]]\n")?
                 std.sys.Stdio.write_out("       bloodmac cc-play ROM [DISK]\n")?
-            } else if args.len() >= 3 && args.len() <= 5 && (args[0] == "iici-probe" || args[0] == "iisi-probe" || args[0] == "classic2-probe" || args[0] == "lc2-probe" || args[0] == "cc-probe") {
+                std.sys.Stdio.write_out("       bloodmac lc3-probe ROM STEPS [PPM [DISK]]\n")?
+                std.sys.Stdio.write_out("       bloodmac lc3-play ROM [DISK]\n")?
+                std.sys.Stdio.write_out("       bloodmac cc2-probe ROM STEPS [PPM [DISK]]\n")?
+                std.sys.Stdio.write_out("       bloodmac cc2-play ROM [DISK]\n")?
+            } else if args.len() >= 3 && args.len() <= 5 && (args[0] == "iici-probe" || args[0] == "iisi-probe" || args[0] == "classic2-probe" || args[0] == "lc2-probe" || args[0] == "cc-probe" || args[0] == "lc3-probe" || args[0] == "cc2-probe") {
                 let limit = std.num.parse_u64(args[2]) ?? 0
                 if limit == 0 || limit > MAX_STEPS { return 2 }
                 let capture = if args.len() >= 4 { args[3] } else { "" }
@@ -467,11 +484,13 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     else if args[0] == "iisi-probe" { .IIsi }
                     else if args[0] == "lc2-probe" { .LCII }
                     else if args[0] == "cc-probe" { .ColorClassic }
+                    else if args[0] == "lc3-probe" { .LCIII }
+                    else if args[0] == "cc2-probe" { .ColorClassicII }
                     else { .IIci }
                 return probe_mac30(m30, args[1], "", limit, capture, disk, opts)?
-            } else if ((args.len() == 2 || args.len() == 3) && (args[0] == "iici-play" || args[0] == "iisi-play" || args[0] == "classic2-play" || args[0] == "lc2-play" || args[0] == "cc-play")) ||
-                ((args.len() == 3 || args.len() == 4) && (args[0] == "iici-ui-test" || args[0] == "iisi-ui-test" || args[0] == "classic2-ui-test" || args[0] == "lc2-ui-test" || args[0] == "cc-ui-test")) {
-                let is_ui = args[0] == "iici-ui-test" || args[0] == "iisi-ui-test" || args[0] == "classic2-ui-test" || args[0] == "lc2-ui-test" || args[0] == "cc-ui-test"
+            } else if ((args.len() == 2 || args.len() == 3) && (args[0] == "iici-play" || args[0] == "iisi-play" || args[0] == "classic2-play" || args[0] == "lc2-play" || args[0] == "cc-play" || args[0] == "lc3-play" || args[0] == "cc2-play")) ||
+                ((args.len() == 3 || args.len() == 4) && (args[0] == "iici-ui-test" || args[0] == "iisi-ui-test" || args[0] == "classic2-ui-test" || args[0] == "lc2-ui-test" || args[0] == "cc-ui-test" || args[0] == "lc3-ui-test" || args[0] == "cc2-ui-test")) {
+                let is_ui = args[0] == "iici-ui-test" || args[0] == "iisi-ui-test" || args[0] == "classic2-ui-test" || args[0] == "lc2-ui-test" || args[0] == "cc-ui-test" || args[0] == "lc3-ui-test" || args[0] == "cc2-ui-test"
                 let has_disk = (!is_ui && args.len() == 3) || (is_ui && args.len() == 4)
                 let disk: Vec<u8> = if has_disk { read_floppy(args[2])? } else { [] }
                 if has_disk && disk.len() != 1474560 && disk.len() != 819200 {
@@ -483,6 +502,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     else if args[0] == "iisi-play" || args[0] == "iisi-ui-test" { .IIsi }
                     else if args[0] == "lc2-play" || args[0] == "lc2-ui-test" { .LCII }
                     else if args[0] == "cc-play" || args[0] == "cc-ui-test" { .ColorClassic }
+                    else if args[0] == "lc3-play" || args[0] == "lc3-ui-test" { .LCIII }
+                    else if args[0] == "cc2-play" || args[0] == "cc2-ui-test" { .ColorClassicII }
                     else { .IIci }
                 return play_mac30(m30, read_bounded(args[1], MAX_ROM_BYTES)?, [], disk, capture, opts)?
             } else if args.len() >= 4 && args.len() <= 6 && (args[0] == "se30-probe" || args[0] == "mac2-probe" || args[0] == "iicx-probe" || args[0] == "iix-probe") {

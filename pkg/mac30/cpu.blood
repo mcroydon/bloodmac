@@ -29,34 +29,74 @@ pub struct Cpu {
 
 pub fn reset(b: Bus) -> Cpu fails { Fault } {
     let c = Cpu { pc: read(b, 4, 4)?,
-        has_fpu: b.model != .ClassicII && b.model != .IIsi && b.model != .LCII && b.model != .ColorClassic }
+        has_fpu: b.model != .ClassicII && b.model != .IIsi && b.model != .LCII && b.model != .ColorClassic && b.model != .LCIII && b.model != .ColorClassicII }
     c.a[7] = read(b, 0, 4)?
     c
 }
 
 priv fn fetch(mut c: Cpu, mut b: Bus, size: u64) -> u64 fails { Fault } {
-    if (c.pc & 1) != 0 { fail .Alignment(c.pc) }
-    if c.has_prefetch {
-        c.has_prefetch = false
-        if size == 2 && c.pc == c.prefetch_pc {
+    let pc = c.pc
+    if (pc & 1) != 0 { fail .Alignment(pc) }
+    if !c.has_prefetch {
+        let ftag = ((pc >> 12) << 1) | ((c.sr >> 13) & 1)
+        if b.fetch_tag == ftag && (size == 2 || (pc & 0xfff) <= 0xffc) {
+            let off = b.fetch_base | (pc & 0xfff)
             b.cycles += 3
-            c.pc = (c.pc + 2) & 0xffffffff
+            c.pc = (pc + size) & 0xffffffff
+            if size == 2 {
+                return if b.fetch_is_rom {
+                    (b.rom[off].to_u64() << 8) | b.rom[off + 1].to_u64()
+                } else {
+                    (b.ram[off].to_u64() << 8) | b.ram[off + 1].to_u64()
+                }
+            }
+            return if b.fetch_is_rom {
+                (b.rom[off].to_u64() << 24) | (b.rom[off + 1].to_u64() << 16) |
+                    (b.rom[off + 2].to_u64() << 8) | b.rom[off + 3].to_u64()
+            } else {
+                (b.ram[off].to_u64() << 24) | (b.ram[off + 1].to_u64() << 16) |
+                    (b.ram[off + 2].to_u64() << 8) | b.ram[off + 3].to_u64()
+            }
+        }
+    } else {
+        c.has_prefetch = false
+        if size == 2 && pc == c.prefetch_pc {
+            b.cycles += 3
+            c.pc = (pc + 2) & 0xffffffff
             return c.prefetch_word
         }
     }
-    let phys = if (b.tc & 0x80000000) == 0 { c.pc }
-        else { translate(mut b, c.pc, Translation { supervisor: (c.sr & 0x2000) != 0 })? }
+    let phys = if (b.tc & 0x80000000) == 0 { pc }
+        else { translate(mut b, pc, Translation { supervisor: (c.sr & 0x2000) != 0 })? }
     if b.overlay {
         if (b.model == .ClassicII || b.model == .LCII || b.model == .ColorClassic) &&
             ((phys >= 0x00a00000 && phys < 0x00b00000) || (phys >= 0x40a00000 && phys < 0x40b00000)) {
             b.overlay = false
-        } else if (b.model == .IIci || b.model == .IIsi) && phys >= 0x40000000 && phys < 0x50000000 {
+            b.fetch_tag = 0xffffffffffffffff
+        } else if (b.model == .IIci || b.model == .IIsi || has_sonora(b.model)) && phys >= 0x40000000 && phys < 0x50000000 {
             b.overlay = false
+            b.fetch_tag = 0xffffffffffffffff
         }
     }
     let value = read(b, phys, size)?
+    if !b.overlay && ((b.tt0 | b.tt1) & 0x8000) == 0 {
+        let ftag = ((pc >> 12) << 1) | ((c.sr >> 13) & 1)
+        if (b.tc & 0x80000000) == 0 || b.tlb_r_tag[(pc >> 12) & 255] == ftag {
+            let page_phys = phys & 0xfffff000
+            if page_phys + 4096 <= b.ram.len() {
+                b.fetch_tag = ftag
+                b.fetch_base = page_phys
+                b.fetch_is_rom = false
+            } else if (phys >= 0x40000000 && phys < 0x50000000) ||
+                (has_v8(b.model) && phys >= 0x00a00000 && phys < 0x00b00000) {
+                b.fetch_tag = ftag
+                b.fetch_base = (phys & (b.rom.len() - 1)) & 0xfffff000
+                b.fetch_is_rom = true
+            }
+        }
+    }
     b.cycles += 3
-    c.pc = (c.pc + size) & 0xffffffff
+    c.pc = (pc + size) & 0xffffffff
     value
 }
 
@@ -65,6 +105,40 @@ pub fn instruction_word(c: Cpu, b: Bus, pc: u64, size: u64) -> u64 fails { Fault
 }
 
 priv fn load(c: Cpu, mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
+    if !b.overlay && ((b.tt0 | b.tt1) & 0x8000) == 0 {
+        let fast_phys: u64 = if (b.tc & 0x80000000) == 0 { addr } else {
+            let vpn = addr >> 12
+            let slot = vpn & 255
+            let tag = (vpn << 1) | ((c.sr >> 13) & 1)
+            if b.tlb_r_tag[slot] == tag { b.tlb_phys[slot] | (addr & 0xfff) }
+            else { 0xffffffffffffffff }
+        }
+        if fast_phys < 0x40000000 && fast_phys + size <= b.ram.len() {
+            b.cycles += 3
+            if size == 4 {
+                return (b.ram[fast_phys].to_u64() << 24) | (b.ram[fast_phys + 1].to_u64() << 16) |
+                    (b.ram[fast_phys + 2].to_u64() << 8) | b.ram[fast_phys + 3].to_u64()
+            } else if size == 2 {
+                return (b.ram[fast_phys].to_u64() << 8) | b.ram[fast_phys + 1].to_u64()
+            } else {
+                return b.ram[fast_phys].to_u64()
+            }
+        }
+        if fast_phys >= 0x40000000 && fast_phys < 0x50000000 {
+            let off = fast_phys & (b.rom.len() - 1)
+            if off + size <= b.rom.len() {
+                b.cycles += 3
+                if size == 4 {
+                    return (b.rom[off].to_u64() << 24) | (b.rom[off + 1].to_u64() << 16) |
+                        (b.rom[off + 2].to_u64() << 8) | b.rom[off + 3].to_u64()
+                } else if size == 2 {
+                    return (b.rom[off].to_u64() << 8) | b.rom[off + 1].to_u64()
+                } else {
+                    return b.rom[off].to_u64()
+                }
+            }
+        }
+    }
     let translated = if (b.tc & 0x80000000) == 0 { addr }
         else {
             try { translate(mut b, addr, Translation { supervisor: (c.sr & 0x2000) != 0 })? } catch {
@@ -79,6 +153,31 @@ priv fn load(c: Cpu, mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
 }
 
 priv fn store(c: Cpu, mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
+    if !b.overlay && ((b.tt0 | b.tt1) & 0x8000) == 0 {
+        let fast_phys: u64 = if (b.tc & 0x80000000) == 0 { addr } else {
+            let vpn = addr >> 12
+            let slot = vpn & 255
+            let tag = (vpn << 1) | ((c.sr >> 13) & 1)
+            if b.tlb_w_tag[slot] == tag { b.tlb_phys[slot] | (addr & 0xfff) }
+            else { 0xffffffffffffffff }
+        }
+        if fast_phys < 0x40000000 && fast_phys + size <= b.ram.len() {
+            b.cycles += 3
+            if b.pt_hi != 0 && fast_phys < b.pt_hi && fast_phys + size > b.pt_lo { flush_tlb(mut b) }
+            if size == 1 {
+                b.ram[fast_phys] = (value & 255).to_u8()
+            } else if size == 2 {
+                b.ram[fast_phys] = ((value >> 8) & 255).to_u8()
+                b.ram[fast_phys + 1] = (value & 255).to_u8()
+            } else {
+                b.ram[fast_phys] = ((value >> 24) & 255).to_u8()
+                b.ram[fast_phys + 1] = ((value >> 16) & 255).to_u8()
+                b.ram[fast_phys + 2] = ((value >> 8) & 255).to_u8()
+                b.ram[fast_phys + 3] = (value & 255).to_u8()
+            }
+            return
+        }
+    }
     let translated = if (b.tc & 0x80000000) == 0 { addr }
         else {
             try { translate(mut b, addr, Translation { supervisor: (c.sr & 0x2000) != 0, writing: true })? } catch {
@@ -226,9 +325,10 @@ priv fn push(mut c: Cpu, mut b: Bus, value: u64) fails { Fault } {
     c.a[7] = sp
 }
 
-priv fn set_sr(mut c: Cpu, value: u64) {
+priv fn set_sr(mut c: Cpu, mut b: Bus, value: u64) {
     let old = c.sr & 0x3000
     let next = value & 0xb71f
+    if (next & 0x0700) < (c.sr & 0x0700) { b.next_irq_cycle = 0 }
     let bank = next & 0x3000
     if old != bank {
         match old {
@@ -255,10 +355,10 @@ priv fn interrupt(mut c: Cpu, mut b: Bus, level: u64) fails { Fault } {
     let new_sr = 0x2000 | (level << 8) | (saved & 31)
     if (saved & 0x3000) == 0x3000 {
         frame(mut c, mut b, saved, vector)?
-        set_sr(mut c, new_sr)
+        set_sr(mut c, mut b, new_sr)
         frame(mut c, mut b, saved, 0x1000 | vector)?
     } else {
-        set_sr(mut c, new_sr)
+        set_sr(mut c, mut b, new_sr)
         frame(mut c, mut b, saved, vector)?
     }
     c.pc = load(c, mut b, offset(c.vbr, vector.to_i64()), 4)?
@@ -266,7 +366,7 @@ priv fn interrupt(mut c: Cpu, mut b: Bus, level: u64) fails { Fault } {
 
 priv fn exception(mut c: Cpu, mut b: Bus, vector: u64) fails { Fault } {
     let saved = c.sr
-    set_sr(mut c, (saved & 0x371f) | 0x2000)
+    set_sr(mut c, mut b, (saved & 0x371f) | 0x2000)
     frame(mut c, mut b, saved, vector * 4)?
     c.pc = load(c, mut b, offset(c.vbr, (vector * 4).to_i64()), 4)?
 }
@@ -296,7 +396,7 @@ priv fn pmove(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
         if (ext & 0x0100) != 0 { c.a[(ext >> 5) & 7] = res.desc_addr }
         return
     }
-    if (ext & 0xf9ff) == 0x0800 || (ext & 0xf9ff) == 0x0c00 {
+    if (ext & 0xf8ff) == 0x0800 || (ext & 0xf8ff) == 0x0c00 {
         let is_tt1 = (ext & 0x0400) != 0
         let regaddr = operand_address(mut c, mut b, ea, 4, op)?
         if (ext & 0x200) != 0 {
@@ -329,7 +429,14 @@ priv fn pmove(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
         } else {
             let value = if ea < 8 { c.d[ea] } else { c.a[ea - 8] }
             if value != b.tc {
-                let next_word = try instruction_word(c, b, c.pc, 2)
+                let pf_phys = if (b.tc & 0x80000000) == 0 { c.pc } else {
+                    let vpn = c.pc >> 12
+                    let slot = vpn & 255
+                    let tag = (vpn << 1) | ((c.sr >> 13) & 1)
+                    if b.tlb_r_tag[slot] == tag { b.tlb_phys[slot] | (c.pc & 0xfff) }
+                    else { physical(b, c.pc, Translation { supervisor: (c.sr & 0x2000) != 0 }) ?? 0xffffffffffffffff }
+                }
+                let next_word = try read(b, pf_phys, 2)
                 if next_word is .Ok(w) {
                     c.has_prefetch = true
                     c.prefetch_pc = c.pc
@@ -350,7 +457,14 @@ priv fn pmove(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
         let hi = load(c, mut b, regaddr, 4)?
         let value = if wide { (hi << 32) | load(c, mut b, offset(regaddr, 4), 4)? } else { hi }
         if reg == 0 && value != b.tc {
-            let next_word = try instruction_word(c, b, c.pc, 2)
+            let pf_phys = if (b.tc & 0x80000000) == 0 { c.pc } else {
+                let vpn = c.pc >> 12
+                let slot = vpn & 255
+                let tag = (vpn << 1) | ((c.sr >> 13) & 1)
+                if b.tlb_r_tag[slot] == tag { b.tlb_phys[slot] | (c.pc & 0xfff) }
+                else { physical(b, c.pc, Translation { supervisor: (c.sr & 0x2000) != 0 }) ?? 0xffffffffffffffff }
+            }
+            let next_word = try read(b, pf_phys, 2)
             if next_word is .Ok(w) && w != 0xffff {
                 c.has_prefetch = true
                 c.prefetch_pc = c.pc
@@ -453,7 +567,7 @@ priv fn bitfield(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
 
 priv fn access_error(mut c: Cpu, mut b: Bus, pc: u64, address: u64, size: u64, reading: bool, data: u64) fails { Fault } {
     let saved = c.sr
-    set_sr(mut c, (saved & 0x371f) | 0x2000)
+    set_sr(mut c, mut b, (saved & 0x371f) | 0x2000)
     // A data cycle fault during an instruction uses the 68030 format-B
     // frame. Slot discovery abandons the faulting cycle in its handler.
     c.a[7] = offset(c.a[7], -92)
@@ -484,24 +598,45 @@ pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
     }
 }
 
+pub fn run_steps(mut c: Cpu, mut b: Bus, mut done: u64, limit: u64) fails { Fault } {
+    while done < limit {
+        let pc = c.pc
+        let saved_a = c.a
+        try { execute(mut c, mut b)? } catch {
+            Fault.AccessError { address, size, reading, data } => {
+                c.a = saved_a
+                access_error(mut c, mut b, pc, address, size, reading, data)?
+            },
+            _ => ?,
+        }
+        done += 1
+    }
+}
+
+pub fn run_until_cycle(mut c: Cpu, mut b: Bus, end: u64) fails { Fault } {
+    while b.cycles < end {
+        let pc = c.pc
+        let saved_a = c.a
+        try { execute(mut c, mut b)? } catch {
+            Fault.AccessError { address, size, reading, data } => {
+                c.a = saved_a
+                access_error(mut c, mut b, pc, address, size, reading, data)?
+            },
+            _ => ?,
+        }
+    }
+}
+
 priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
     let ipl = (c.sr >> 8) & 7
     if ipl < 4 {
-        let scc_irq = macplus.scc_irq_active(b.scc)
-        if scc_irq {
+        if (b.scc.pending | b.scc.tx_pending | b.scc.rx_pending) != 0 && macplus.scc_irq_active(b.scc) {
             interrupt(mut c, mut b, 4)?
             return
         }
-        if ipl < 2 {
-            let pending = if b.model == .IIci || b.model == .IIsi || b.model == .ClassicII || b.model == .LCII || b.model == .ColorClassic {
-                rbv_irq_active(b.rbv) || (b.via1_timers.flags & b.via1_ier) != 0
-            } else {
-                (b.via2_timers.flags & b.via2_ier) != 0 || (b.via1_timers.flags & b.via1_ier) != 0
-            }
-            if pending || b.cycles >= b.next_irq_cycle || b.cycles < b.last_irq_cycle {
-                let level = interrupt_level(mut b)
-                if level > ipl { interrupt(mut c, mut b, level)?; return }
-            }
+        if ipl < 2 && b.cycles >= b.next_irq_cycle {
+            let level = interrupt_level(mut b)
+            if level > ipl { interrupt(mut c, mut b, level)?; return }
         }
     }
     let pc = c.pc
@@ -530,7 +665,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
                 let mask = fetch(mut c, mut b, 2)?
                 let next = if op == 0x007c { c.sr | mask } else if op == 0x027c { c.sr & mask } else { c.sr ^ mask }
-                set_sr(mut c, next)
+                set_sr(mut c, mut b, next)
             } else if op == 0x003c || op == 0x023c || op == 0x0a3c {
                 let mask = fetch(mut c, mut b, 2)? & 31
                 if op == 0x003c { c.sr |= mask }
@@ -741,7 +876,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                     let format = load(c, mut b, offset(sp, 6), 2)? >> 12
                     let length: i64 = match format { 0 | 1 => 8, 2 => 12, 10 => 32, 11 => 92, _ => fail .Unsupported(op) }
                     c.a[7] = offset(sp, length)
-                    set_sr(mut c, sr)
+                    set_sr(mut c, mut b, sr)
                     if format != 1 { c.pc = ret_pc; break }
                     frames += 1
                     if frames >= 2 { fail .Unsupported(op) }
@@ -805,7 +940,8 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 c.sr = (c.sr & 0xffe0) | (value & 31)
             } else if (op & 0xffc0) == 0x46c0 {
                 if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
-                set_sr(mut c, source(mut c, mut b, ea, 2, op)?)
+                let next_sr = source(mut c, mut b, ea, 2, op)?
+                set_sr(mut c, mut b, next_sr)
             } else if (op & 0xf1c0) == 0x4180 || (op & 0xf1c0) == 0x4100 {
                 // CHK.W / CHK.L
                 let size: u64 = if (op & 0x80) != 0 { 2 } else { 4 }
@@ -834,7 +970,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
             } else if op == 0x4e72 {
                 if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
                 let imm = fetch(mut c, mut b, 2)?
-                set_sr(mut c, imm)
+                set_sr(mut c, mut b, imm)
             } else if op == 0x4e71 {
                 return
             } else if op == 0x4e70 {
