@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.3.0
+
+- Add clean-room **`pkg/macppc` PowerPC 601 CPU, FPU & MMU (`caps: []`)**:
+  - Full 32-bit PowerPC integer ISA plus POWER/601 legacy extensions (`MQ`,
+    `RTCU`/`RTCL`, SPR 6/22 `DEC`, `PVR = 0x00010001`, `mul`/`div`/`divs`/
+    `abs`/`nabs`/`doz`/`dozi`/`maskg`/`maskir`/`rlmi`/`lscbx`/`clcs`/`rrib`,
+    `slq`..`sraiq`, `lwarx`/`stwcx.`, `dcbz`), exceptions with `MSR[EP]`, and
+    `rfi` (`pkg/macppc/cpu.blood`).
+  - Bit-exact IEEE-754 FPU storing exact `u64` bits for single/double ops,
+    FMA, compares, `frsp`, `fctiw`/`fctiwz` across all 4 `FPSCR[RN]` rounding
+    modes, and `fsel` (`pkg/macppc/fpu.blood`).
+  - MPC601 MMU with 4 unified BAT pairs, 16 segment registers (`T=1`
+    direct-store & `N=1` no-execute), primary/secondary HTAB walker with `R`/`C`
+    updates, read-only host `peek_read8`/`peek_read16`, and O(1)
+    generation-tagged software TLB (`pkg/macppc/mmu.blood`).
+- Add **Power Macintosh 6100, 7100 & 8100 (PDM)** (`pm6100-play`/`pm6100-probe`,
+  `pm7100-play`/`pm7100-probe`, `pm8100-play`/`pm8100-probe`):
+  - Clean-room PDM motherboard (`pkg/macppc/pdm.blood`, `pkg/macppc/bus.blood`):
+    HMC 35-bit serial configuration, AMIC Mode 1 dual-edge CPU IRQ controller
+    (`0x50F2A000`), VIA1 + CUDA, VIA2/Slot IFR with 60 Hz video VBL
+    (`JCrsrTask`), Ariel II RAMDAC + DRAM framebuffer at physical `0x00000000`
+    (`640×480` & `832×624`, 1/2/4/8/16bpp), SWIM3 floppy controller, NCR 53C96
+    ESP SCSI + AMIC SCSI DMA, and Power Mac 8100 dual-SCSI (`esp1` internal
+    Fast SCSI-2 on VIA2 IRQ bit 6 / DREQ bit 2).
+  - Runs the unmodified 4 MiB Apple PDM ROM (`9FEB69B3`) through PowerPC 601
+    POST, Apple's Nanokernel, and Apple's built-in 68LC040 emulator to both
+    blinking `?` floppy and full-color **Mac OS 7.5.3** Finder (~80+ PPC MIPS,
+    `tools/pm6100-test.sh`).
+  - Add `"BMST"` v1 kind=3 save/load state (`pkg/macppc/state.blood`,
+    bit-exact round-trip across 600M+400M boot), interactive `PpcGuest` window
+    with CUDA/ADB keyboard & smooth 30 Hz `MTemp`-tracked mouse
+    (`app/window.blood`), and Native Launcher presets with `9FEB69B3` ROM
+    checksum auto-matching across **32 classic Macs** (`app/launcher.blood`).
+
 ## 0.2.3
 
 - Add **Macintosh Quadra 900 & Quadra 950** (`q900-*`, `q950-*`): dual-channel

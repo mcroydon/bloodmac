@@ -521,6 +521,74 @@ impl WindowGuest for Se30Guest {
     fn display_size(g: Se30Guest) -> (u64, u64) { (mac30.display_width(g.bus), mac30.display_height(g.bus)) }
 }
 
+priv struct PpcGuest {
+    bus: macppc.Bus,
+    cpu: macppc.Cpu,
+}
+
+impl WindowGuest for PpcGuest {
+    fn key(mut g: PpcGuest, mut held: u64, code: u64, down: bool) {
+        macplus.queue_adb_key(mut g.bus.pdm.keys, mut held, code, down)
+    }
+    fn release_mouse(mut g: PpcGuest) {
+        if g.bus.pdm.adb.button {
+            g.bus.pdm.adb.button = false
+            g.bus.pdm.adb.mouse_pending = true
+        }
+    }
+    fn tick_frame(mut g: PpcGuest, mut pointer: Pointer, _frame: u64) fails { macplus.Fault, mac30.Fault } {
+        if pointer.active {
+            let mx_raw = macppc.peek_read16(g.cpu, g.bus, 0x82a)
+            let my_raw = macppc.peek_read16(g.cpu, g.bus, 0x828)
+            let mx: u64 = if mx_raw >= 32768 { 0 } else { mx_raw }
+            let my: u64 = if my_raw >= 32768 { 0 } else { my_raw }
+            let tx = if pointer.buttons.is_empty() { pointer.x } else { pointer.buttons[0].x }
+            let ty = if pointer.buttons.is_empty() { pointer.y } else { pointer.buttons[0].y }
+            let ex = if tx > mx { tx - mx } else { mx - tx }
+            let ey = if ty > my { ty - my } else { my - ty }
+            let eff_mx = if ex <= 1 { tx } else { mx }
+            let eff_my = if ey <= 1 { ty } else { my }
+            let motion = pointer_motion(mut pointer, eff_mx, eff_my, 3)
+            if motion.button is .Some(down) {
+                g.bus.pdm.adb.button = down
+                g.bus.pdm.adb.mouse_pending = true
+            }
+            if pointer.wait_frames > 0 {
+                pointer.wait_frames -= 1
+            } else if g.bus.pdm.adb.dx == 0 && g.bus.pdm.adb.dy == 0 {
+                let sx: u64 = if ex <= 1 { 0 } else if ex <= 3 { 1 } else if ex <= 10 { 2 } else if ex / 4 > 24 { 24 } else { ex / 4 }
+                let sy: u64 = if ey <= 1 { 0 } else if ey <= 3 { 1 } else if ey <= 10 { 2 } else if ey / 4 > 24 { 24 } else { ey / 4 }
+                if sx != 0 || sy != 0 {
+                    g.bus.pdm.adb.dx = if tx > mx { sx.to_i64() } else { 0 - sx.to_i64() }
+                    g.bus.pdm.adb.dy = if ty > my { sy.to_i64() } else { 0 - sy.to_i64() }
+                    g.bus.pdm.adb.mouse_pending = true
+                    pointer.wait_frames = 1
+                }
+            }
+        }
+        macppc.run(mut g.cpu, mut g.bus, 250000)
+    }
+    fn pixels(mut g: PpcGuest, mut rgba: Vec<u8>) { macppc.pdm_render_rgba(g.bus, mut rgba) }
+    fn capture(g: PpcGuest) -> Vec<u8> { macppc.pdm_screen_ppm(g.bus) }
+    fn keymap(g: PpcGuest, index: u64) -> u8 { macppc.peek_read8(g.cpu, g.bus, 0x174 + index.to_u32()) }
+    fn set_audio_capture(mut _g: PpcGuest, _on: bool) {}
+    fn drain_audio(mut _g: PpcGuest, mut _out: Vec<u8>) {}
+    fn drive_empty(g: PpcGuest) -> bool { g.bus.pdm.drive.media.is_empty() }
+    fn eject_floppy(mut g: PpcGuest) { macplus.eject_disk(mut g.bus.pdm.drive) }
+    fn insert_floppy(mut g: PpcGuest, data: [u8]) { macplus.insert_disk(mut g.bus.pdm.drive, data) }
+    fn take_serial_tx(mut g: PpcGuest) -> Vec<u8> { macplus.scc_take_tx(mut g.bus.pdm.scc, true) }
+    fn push_serial_rx(mut g: PpcGuest, byte: u8) { macplus.scc_push_rx(mut g.bus.pdm.scc, true, byte) }
+    fn take_eth_tx(mut _g: PpcGuest) -> Vec<Vec<u8>> { [] }
+    fn push_eth_rx(mut _g: PpcGuest, _frame: [u8]) {}
+    fn save_snapshot(g: PpcGuest) -> Vec<u8> { macppc.save_state(g.cpu, g.bus) }
+    fn load_snapshot(mut g: PpcGuest, data: [u8]) -> bool { macppc.load_state(mut g.cpu, mut g.bus, data) }
+    fn hard_reset(mut g: PpcGuest) fails { macplus.Fault, mac30.Fault } {
+        macppc.pdm_hard_reset(mut g.cpu, mut g.bus)
+    }
+    fn current_frame(g: PpcGuest) -> u64 { g.bus.cycles / 250000 }
+    fn display_size(g: PpcGuest) -> (u64, u64) { (macppc.pdm_video_width(g.bus.pdm), macppc.pdm_video_height(g.bus.pdm)) }
+}
+
 pub struct ScsiMount {
     id: u64 = 0,
     path: str = "",
@@ -862,6 +930,76 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
     }
     if !opts.scsi_overlay_path.is_empty() && !scsi_base.is_empty() && guest.bus.scsi.dirty {
         std.sys.Fs.write(opts.scsi_overlay_path, macplus.export_scsi_overlay(guest.bus.scsi, scsi_base))?
+    }
+    rc
+}
+
+pub fn play_macppc(model: macppc.Model, move rom: Vec<u8>, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+    if rom.len() != 4194304 {
+        std.sys.Stdio.eprintln("expected 4 MiB Power Macintosh PDM ROM")
+        return 2
+    }
+    let ram_bytes: u64 = if opts.ram_bytes != 0 { opts.ram_bytes } else { 16777216 }
+    let b = macppc.new_pdm_bus(model, ram_bytes, move rom)
+    if opts.monitor_inches == 16 { b.pdm.monitor_inches = 16 }
+    if !opts.pram_path.is_empty() {
+        let pram_in = read_optional(opts.pram_path, 4096)
+        if !pram_in.is_empty() { mac30.egret_load_pram(mut b.pdm.cuda, pram_in) }
+    }
+    let scsi_base: Vec<u8> = []
+    if !opts.scsi_path.is_empty() {
+        let scsi_img = read_optional(opts.scsi_path, MAX_SCSI_BYTES)
+        if !scsi_img.is_empty() {
+            if !opts.scsi_overlay_path.is_empty() {
+                let ov = read_optional(opts.scsi_overlay_path, MAX_SCSI_OVERLAY_BYTES)
+                macplus.mount_scsi_disk_with_overlay(mut b.pdm.scsi, scsi_img, ov)
+                scsi_base = move scsi_img
+            } else {
+                macplus.mount_scsi_disk(mut b.pdm.scsi, scsi_img)
+            }
+        }
+    }
+    mount_extra_scsi(mut b.pdm.scsi, opts.scsi_mounts.view_of())
+    mount_share_dir(mut b.pdm.scsi, opts.share_dir)
+    b.pdm.scc.loopback = opts.serial_loopback
+    if !disk.is_empty() {
+        macplus.mount_disk(mut b.pdm.drive, disk)
+    }
+    let c = macppc.reset_cpu()
+    if !opts.state_load_path.is_empty() {
+        let st = read_optional(opts.state_load_path, 167772160)
+        if !st.is_empty() {
+            if !macppc.load_state(mut c, mut b, st) {
+                std.sys.Stdio.eprintln("failed to load save-state ${opts.state_load_path} (incompatible model, RAM, or version)")
+                return 2
+            }
+        }
+    }
+    let state_path = if !opts.state_save_path.is_empty() { opts.state_save_path.clone() }
+        else if !opts.state_load_path.is_empty() { opts.state_load_path.clone() }
+        else { "bloodmac.state" }
+    let gw = macppc.pdm_video_width(b.pdm)
+    let gh = macppc.pdm_video_height(b.pdm)
+    let base_title = match model {
+        .PowerMac6100 => "Bloodmac — Power Macintosh 6100",
+        .PowerMac7100 => "Bloodmac — Power Macintosh 7100",
+        .PowerMac8100 => "Bloodmac — Power Macintosh 8100",
+    }
+    let has_cd = for m in opts.scsi_mounts.view_of() { if m.cdrom { break true } } else { false }
+    let (serial_live, _) = if check.is_empty() { open_host_io(opts, false) } else { (false, false) }
+    let ram_len = b.ram.len()
+    let title = format_window_title(base_title, ram_len, b.pdm.scsi.has_targets, has_cd, false, serial_live)
+    let guest = PpcGuest { bus: move b, cpu: move c }
+    let swaps = load_swap_disks(opts.swap_disks, true, 819200)
+    let rc = play_window(mut guest, title, check, true, false, true, gw, gh, ram_len, swaps, serial_live, false, false, true, 819200, state_path, opts.share_dir)?
+    if !opts.state_save_path.is_empty() {
+        std.sys.Fs.write(opts.state_save_path, guest.save_snapshot())?
+    }
+    if !opts.pram_path.is_empty() {
+        std.sys.Fs.write(opts.pram_path, mac30.egret_save_pram(guest.bus.pdm.cuda))?
+    }
+    if !opts.scsi_overlay_path.is_empty() && !scsi_base.is_empty() && guest.bus.pdm.scsi.dirty {
+        std.sys.Fs.write(opts.scsi_overlay_path, macplus.export_scsi_overlay(guest.bus.pdm.scsi, scsi_base))?
     }
     rc
 }

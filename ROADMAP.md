@@ -251,7 +251,7 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   SONIC DMA ↔ `NatRouter`**, **IIci NuBus DP8390 ↔ `NatRouter`**, **128 MiB RAM**,
   and **Quadra 800 EASC stereo FIFO audio** + VIA2 CB1 IRQ.
 
-## Upcoming / In Progress (0.2.3)
+## 0.2.3 — Quadra 900/950, PowerBook 520c/540c, AFP 2.2 File Sharing & 68040 Speedups
 
 - [x] **Macintosh Quadra 900 & Quadra 950** (`q900-*`, `q950-*`): unmodified
   1 MiB ROMs (`420DBFF3` / `3DC27823`), 68040 CPU/MMU/FPU (`MOVEP`, `FGETEXP`/
@@ -279,7 +279,31 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   fixing `BTST Dn, #imm`, `NEGX` overflow (`V`), `DIVU`/`DIVS` overflow flags,
   and 5 djMEMC/hw-id unaligned register shift underflows.
 
+## 0.3.0 — PowerPC 601 & NuBus Power Macintosh
+
+- [x] **Clean-room `pkg/macppc` PowerPC 601 CPU, FPU & MMU (`caps: []`)**:
+  full 32-bit PowerPC integer ISA + POWER/601 legacy extensions (`MQ`,
+  `RTCU`/`RTCL`, `DEC`, `PVR = 0x00010001`, `mul`/`div`/`divs`/`abs`/`nabs`/
+  `doz`/`maskg`/`maskir`/`rlmi`/`lscbx`/`slq`..`sraiq`, `lwarx`/`stwcx.`,
+  `dcbz`), bit-exact IEEE-754 FPU (single/double/FMA/compares/all 4 `FPSCR[RN]`
+  rounding modes), and MPC601 MMU (4 unified BAT pairs, 16 segment registers
+  with `T=1` direct-store & `N=1` no-execute, primary/secondary HTAB walker with
+  `R`/`C` updates, O(1) generation-tagged software TLB).
+- [x] **PDM Motherboard & Unmodified ROM Boot (`9FEB69B3`)**: HMC 35-bit serial
+  configuration, AMIC Mode 1 dual-edge CPU IRQ controller (`0x50F2A000`),
+  VIA1 + CUDA, VIA2/Slot/DMA IRQ routing, Ariel II RAMDAC + DRAM framebuffer at
+  physical `0x00000000` (`640×480` & `832×624`, 1/2/4/8/16bpp), SWIM3 floppy
+  controller, NCR 53C96 ESP SCSI + AMIC SCSI DMA, and Power Mac 8100 dual-SCSI
+  (`esp1` Fast SCSI-2 on VIA2 IRQ bit 6 / DREQ bit 2).
+- [x] **Power Macintosh 6100, 7100 & 8100 Interactive Window, State & Launcher**:
+  boots unmodified 4 MiB PDM ROM through Apple's Nanokernel + built-in 68LC040
+  emulator to both blinking `?` floppy and full-color **Mac OS 7.5.3** Finder at
+  ~80+ PPC MIPS (`tools/pm6100-test.sh`), with `pm6100-play`/`pm7100-play`/
+  `pm8100-play`, CUDA/ADB mouse/keyboard tracking via read-only MMU `MTemp` peek,
+  `"BMST"` kind=3 save/load state, and Native Launcher integration (32 classic Macs).
+
 ## Future milestones
 
-- [ ] **0.3.0 PowerPC 601 & NuBus Power Mac (6100/7100/8100)** — PowerPC 601
-  CPU/MMU/FPU core and Mac OS 8.6–9.1 support.
+- [ ] **0.3.1 PowerPC Peripherals & Mac OS 8.1–9.1**: PDM AWACS audio DMA + MACE
+  Ethernet NAT, SWIM3 floppy media reads/writes, Universal PowerPC Mac OS 8.1 /
+  8.6 boot, and PCI Power Macintosh (7500/8500/9500 / PowerPC 604/G3).

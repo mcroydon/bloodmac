@@ -1,0 +1,406 @@
+namespace macppc
+
+// Clean-room PowerPC 601 Memory Management Unit (MMU):
+// - 4 unified MPC601 BAT pairs (SPR 528..535: BLPI/Ks/Ku/PP in BATU, PBN/V/BSM in BATL)
+// - 16 Segment Registers (ordinary T=0 memory segments & T=1 BUID=0x7f memory-forced I/O)
+// - Primary & Secondary Hashed Page Table (HTAB) walker with R/C bit updates
+// - O(1) generation-tagged 256-entry direct-mapped I/D software TLB
+
+pub const DSISR_MISS: u32 = 0x40000000
+pub const DSISR_PROT: u32 = 0x08000000
+pub const DSISR_STORE: u32 = 0x02000000
+
+pub const SRR1_ISI_MISS: u32 = 0x40000000
+pub const SRR1_ISI_NOEXEC: u32 = 0x10000000
+pub const SRR1_ISI_PROT: u32 = 0x08000000
+
+@derive(Copy)
+pub enum TranslateResult {
+    Hit(u32),
+    PageMiss,
+    ProtFault,
+    NoExecFault,
+}
+
+pub fn tlb_flush_all(mut c: Cpu) {
+    c.tlb_gen += 0x200000
+    if c.tlb_gen == 0 {
+        c.tlb_gen = 0x200000
+        for i in 0..256 {
+            c.itlb_tag[i] = 0
+            c.dtlb_r_tag[i] = 0
+            c.dtlb_w_tag[i] = 0
+        }
+    }
+}
+
+priv fn pp_allows_read(key: bool, pp: u32) -> bool {
+    !(key && pp == 0)
+}
+
+priv fn pp_allows_write(key: bool, pp: u32) -> bool {
+    if pp == 2 { return true }
+    if !key && pp != 3 { return true }
+    false
+}
+
+priv fn bat_lookup_read(c: Cpu, ea: u32, is_user: bool) -> Option<TranslateResult> {
+    for i in 0..4 {
+        let batl = c.ibat_l[i]
+        if (batl & 0x40) == 0 { continue }
+        let batu = c.ibat_u[i]
+        let bsm = batl & 0x3f
+        let mask = ((bsm << 17) | 0x1ffff) ^ 0xffffffff
+        if (ea & mask) != (batu & mask) { continue }
+        let key = if is_user { (batu & 4) != 0 } else { (batu & 8) != 0 }
+        let pp = batu & 3
+        if !pp_allows_read(key, pp) { return .Some(.ProtFault) }
+        let pa = (batl & mask) | (ea & (mask ^ 0xffffffff))
+        return .Some(.Hit(pa))
+    }
+    .None
+}
+
+priv fn bat_lookup_write(c: Cpu, ea: u32, is_user: bool) -> Option<TranslateResult> {
+    for i in 0..4 {
+        let batl = c.ibat_l[i]
+        if (batl & 0x40) == 0 { continue }
+        let batu = c.ibat_u[i]
+        let bsm = batl & 0x3f
+        let mask = ((bsm << 17) | 0x1ffff) ^ 0xffffffff
+        if (ea & mask) != (batu & mask) { continue }
+        let key = if is_user { (batu & 4) != 0 } else { (batu & 8) != 0 }
+        let pp = batu & 3
+        if !pp_allows_write(key, pp) { return .Some(.ProtFault) }
+        let pa = (batl & mask) | (ea & (mask ^ 0xffffffff))
+        return .Some(.Hit(pa))
+    }
+    .None
+}
+
+priv fn htab_walk(c: Cpu, mut b: Bus, ea: u32, is_user: bool, access: u32) -> TranslateResult {
+    // access: 0 = exec, 1 = read, 2 = write
+    let sr = c.sr[(ea >> 28).to_u64()]
+    if (sr & 0x80000000) != 0 {
+        // Direct-store segment (T = 1): instruction fetch is disallowed (ISI).
+        if access == 0 { return .NoExecFault }
+        // PowerPC 601 memory-forced I/O (BUID = 0x7f) & direct-store PA mapping.
+        let pa = ((sr & 0x0000000f) << 28) | (ea & 0x0fffffff)
+        return .Hit(pa)
+    }
+    if access == 0 && (sr & 0x10000000) != 0 {
+        return .NoExecFault
+    }
+    let key = if is_user { (sr & 0x20000000) != 0 } else { (sr & 0x40000000) != 0 }
+    let vsid = sr & 0x00ffffff
+    let page_idx = (ea >> 12) & 0xffff
+    let api = (page_idx >> 10) & 0x3f
+    let htaborg = c.sdr1 & 0xffff0000
+    let htabmask = c.sdr1 & 0x000001ff
+    let hash_mask = (htabmask << 10) | 0x3ff
+    let h1 = (vsid & 0x7ffff) ^ page_idx
+    let h2 = (h1 ^ 0x7ffff) & 0x7ffff
+
+    for pass in 0..2 {
+        let h_bit: u32 = if pass == 0 { 0 } else { 0x40 }
+        let hash = if pass == 0 { h1 } else { h2 }
+        let pteg = htaborg | ((hash & hash_mask) << 6)
+        let want_w0 = 0x80000000 | (vsid << 7) | h_bit | api
+        for slot in 0..8 {
+            let pte_pa = pteg | (slot.to_u32() << 3)
+            let w0 = phys_read32(mut b, pte_pa)
+            if w0 == want_w0 {
+                let w1 = phys_read32(mut b, pte_pa + 4)
+                let pp = w1 & 3
+                if access == 2 {
+                    if !pp_allows_write(key, pp) { return .ProtFault }
+                } else {
+                    if !pp_allows_read(key, pp) { return .ProtFault }
+                }
+                let new_w1 = if access == 2 { w1 | 0x180 } else { w1 | 0x100 }
+                if new_w1 != w1 {
+                    phys_write32(mut b, pte_pa + 4, new_w1)
+                }
+                let pa = (w1 & 0xfffff000) | (ea & 0xfff)
+                return .Hit(pa)
+            }
+        }
+    }
+    .PageMiss
+}
+
+pub fn translate_exec(mut c: Cpu, mut b: Bus, ea: u32) -> TranslateResult {
+    if (c.msr & MSR_IR) == 0 {
+        return .Hit(ea)
+    }
+    let is_user = (c.msr & MSR_PR) != 0
+    let vpn = (ea >> 12).to_u64()
+    let slot = vpn & 255
+    let tag = c.tlb_gen | (if is_user { 0x100000 } else { 0 }) | vpn
+    if c.itlb_tag[slot] == tag {
+        return .Hit(c.itlb_pa[slot] | (ea & 0xfff))
+    }
+    let res = match bat_lookup_read(c, ea, is_user) {
+        .Some(r) => r,
+        .None => htab_walk(c, mut b, ea, is_user, 0),
+    }
+    if res is .Hit(pa) {
+        c.itlb_tag[slot] = tag
+        c.itlb_pa[slot] = pa & 0xfffff000
+    }
+    res
+}
+
+pub fn translate_read(mut c: Cpu, mut b: Bus, ea: u32) -> TranslateResult {
+    if (c.msr & MSR_DR) == 0 {
+        return .Hit(ea)
+    }
+    let is_user = (c.msr & MSR_PR) != 0
+    let vpn = (ea >> 12).to_u64()
+    let slot = vpn & 255
+    let tag = c.tlb_gen | (if is_user { 0x100000 } else { 0 }) | vpn
+    if c.dtlb_r_tag[slot] == tag {
+        return .Hit(c.dtlb_r_pa[slot] | (ea & 0xfff))
+    }
+    let res = match bat_lookup_read(c, ea, is_user) {
+        .Some(r) => r,
+        .None => htab_walk(c, mut b, ea, is_user, 1),
+    }
+    if res is .Hit(pa) {
+        c.dtlb_r_tag[slot] = tag
+        c.dtlb_r_pa[slot] = pa & 0xfffff000
+    }
+    res
+}
+
+pub fn translate_write(mut c: Cpu, mut b: Bus, ea: u32) -> TranslateResult {
+    if (c.msr & MSR_DR) == 0 {
+        return .Hit(ea)
+    }
+    let is_user = (c.msr & MSR_PR) != 0
+    let vpn = (ea >> 12).to_u64()
+    let slot = vpn & 255
+    let tag = c.tlb_gen | (if is_user { 0x100000 } else { 0 }) | vpn
+    if c.dtlb_w_tag[slot] == tag {
+        return .Hit(c.dtlb_w_pa[slot] | (ea & 0xfff))
+    }
+    let res = match bat_lookup_write(c, ea, is_user) {
+        .Some(r) => r,
+        .None => htab_walk(c, mut b, ea, is_user, 2),
+    }
+    if res is .Hit(pa) {
+        c.dtlb_w_tag[slot] = tag
+        c.dtlb_w_pa[slot] = pa & 0xfffff000
+        c.dtlb_r_tag[slot] = tag
+        c.dtlb_r_pa[slot] = pa & 0xfffff000
+    }
+    res
+}
+
+priv fn raise_dsi_read(mut c: Cpu, ea: u32, res: TranslateResult) {
+    let dsisr: u32 = match res {
+        .ProtFault => DSISR_PROT,
+        .PageMiss => DSISR_MISS,
+        .NoExecFault => DSISR_PROT,
+        .Hit(_) => 0,
+    }
+    c.dar = ea
+    c.dsisr = dsisr
+    take_exception(mut c, EXC_DSI, 0)
+}
+
+priv fn raise_dsi_write(mut c: Cpu, ea: u32, res: TranslateResult) {
+    let dsisr: u32 = match res {
+        .ProtFault => DSISR_PROT | DSISR_STORE,
+        .PageMiss => DSISR_MISS | DSISR_STORE,
+        .NoExecFault => DSISR_PROT | DSISR_STORE,
+        .Hit(_) => 0,
+    }
+    c.dar = ea
+    c.dsisr = dsisr
+    take_exception(mut c, EXC_DSI, 0)
+}
+
+pub fn mem_read8(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
+    let res = translate_read(mut c, mut b, ea)
+    if res is .Hit(pa) {
+        return .Some(phys_read8(mut b, pa))
+    }
+    raise_dsi_read(mut c, ea, res)
+    .None
+}
+
+pub fn mem_read16(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
+    if (ea & 0xfff) <= 0xffe {
+        let res = translate_read(mut c, mut b, ea)
+        if res is .Hit(pa) {
+            return .Some(phys_read16(mut b, pa))
+        }
+        raise_dsi_read(mut c, ea, res)
+        return .None
+    }
+    // Cross-page 16-bit read
+    let .Some(b0) = mem_read8(mut c, mut b, ea) else { return .None }
+    let .Some(b1) = mem_read8(mut c, mut b, std.u32.wrapping_add(ea, 1)) else { return .None }
+    .Some((b0 << 8) | b1)
+}
+
+pub fn mem_read32(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
+    if (ea & 0xfff) <= 0xffc {
+        let res = translate_read(mut c, mut b, ea)
+        if res is .Hit(pa) {
+            return .Some(phys_read32(mut b, pa))
+        }
+        raise_dsi_read(mut c, ea, res)
+        return .None
+    }
+    // Cross-page 32-bit read
+    let .Some(b0) = mem_read8(mut c, mut b, ea) else { return .None }
+    let .Some(b1) = mem_read8(mut c, mut b, std.u32.wrapping_add(ea, 1)) else { return .None }
+    let .Some(b2) = mem_read8(mut c, mut b, std.u32.wrapping_add(ea, 2)) else { return .None }
+    let .Some(b3) = mem_read8(mut c, mut b, std.u32.wrapping_add(ea, 3)) else { return .None }
+    .Some((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+}
+
+pub fn mem_read64(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u64> {
+    if (ea & 0xfff) <= 0xff8 {
+        let res = translate_read(mut c, mut b, ea)
+        if res is .Hit(pa) {
+            return .Some(phys_read64(mut b, pa))
+        }
+        raise_dsi_read(mut c, ea, res)
+        return .None
+    }
+    let .Some(hi) = mem_read32(mut c, mut b, ea) else { return .None }
+    let .Some(lo) = mem_read32(mut c, mut b, std.u32.wrapping_add(ea, 4)) else { return .None }
+    .Some((hi.to_u64() << 32) | lo.to_u64())
+}
+
+pub fn mem_write8(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
+    let res = translate_write(mut c, mut b, ea)
+    if res is .Hit(pa) {
+        phys_write8(mut b, pa, v)
+        return true
+    }
+    raise_dsi_write(mut c, ea, res)
+    false
+}
+
+pub fn mem_write16(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
+    if (ea & 0xfff) <= 0xffe {
+        let res = translate_write(mut c, mut b, ea)
+        if res is .Hit(pa) {
+            phys_write16(mut b, pa, v)
+            return true
+        }
+        raise_dsi_write(mut c, ea, res)
+        return false
+    }
+    if !mem_write8(mut c, mut b, ea, (v >> 8) & 255) { return false }
+    mem_write8(mut c, mut b, std.u32.wrapping_add(ea, 1), v & 255)
+}
+
+pub fn mem_write32(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
+    if (ea & 0xfff) <= 0xffc {
+        let res = translate_write(mut c, mut b, ea)
+        if res is .Hit(pa) {
+            phys_write32(mut b, pa, v)
+            return true
+        }
+        raise_dsi_write(mut c, ea, res)
+        return false
+    }
+    if !mem_write8(mut c, mut b, ea, (v >> 24) & 255) { return false }
+    if !mem_write8(mut c, mut b, std.u32.wrapping_add(ea, 1), (v >> 16) & 255) { return false }
+    if !mem_write8(mut c, mut b, std.u32.wrapping_add(ea, 2), (v >> 8) & 255) { return false }
+    mem_write8(mut c, mut b, std.u32.wrapping_add(ea, 3), v & 255)
+}
+
+pub fn mem_write64(mut c: Cpu, mut b: Bus, ea: u32, v: u64) -> bool {
+    if (ea & 0xfff) <= 0xff8 {
+        let res = translate_write(mut c, mut b, ea)
+        if res is .Hit(pa) {
+            phys_write64(mut b, pa, v)
+            return true
+        }
+        raise_dsi_write(mut c, ea, res)
+        return false
+    }
+    if !mem_write32(mut c, mut b, ea, ((v >> 32) & 0xffffffff).to_u32()) { return false }
+    mem_write32(mut c, mut b, std.u32.wrapping_add(ea, 4), (v & 0xffffffff).to_u32())
+}
+
+pub fn fetch_insn(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
+    let res = translate_exec(mut c, mut b, ea)
+    if res is .Hit(pa) {
+        return .Some(phys_read32(mut b, pa))
+    }
+    let srr1_bits: u32 = match res {
+        .PageMiss => SRR1_ISI_MISS,
+        .NoExecFault => SRR1_ISI_NOEXEC,
+        .ProtFault => SRR1_ISI_PROT,
+        .Hit(_) => 0,
+    }
+    take_exception(mut c, EXC_ISI, srr1_bits)
+    .None
+}
+
+// Read-only side-effect-free translation for host UI inspection (MTemp / KeyMap).
+priv fn peek_ram_u32(b: Bus, pa: u32) -> u32 {
+    let a = pa.to_u64()
+    if a + 3 < b.ram_size {
+        return (b.ram[a].to_u32() << 24)
+            | (b.ram[a + 1].to_u32() << 16)
+            | (b.ram[a + 2].to_u32() << 8)
+            | b.ram[a + 3].to_u32()
+    }
+    0
+}
+
+pub fn peek_translate(c: Cpu, b: Bus, ea: u32) -> Option<u32> {
+    if (c.msr & MSR_DR) == 0 { return .Some(ea) }
+    let is_user = (c.msr & MSR_PR) != 0
+    if bat_lookup_read(c, ea, is_user) is .Some(res) {
+        return if res is .Hit(pa) { .Some(pa) } else { .None }
+    }
+    let sr = c.sr[(ea >> 28).to_u64()]
+    if (sr & 0x80000000) != 0 {
+        return .Some(((sr & 0x0000000f) << 28) | (ea & 0x0fffffff))
+    }
+    let vsid = sr & 0x00ffffff
+    let page_idx = (ea >> 12) & 0xffff
+    let api = (page_idx >> 10) & 0x3f
+    let htaborg = c.sdr1 & 0xffff0000
+    let htabmask = c.sdr1 & 0x000001ff
+    let hash_mask = (htabmask << 10) | 0x3ff
+    let h1 = (vsid & 0x7ffff) ^ page_idx
+    let h2 = (h1 ^ 0x7ffff) & 0x7ffff
+    for pass in 0..2 {
+        let h_bit: u32 = if pass == 0 { 0 } else { 0x40 }
+        let hash = if pass == 0 { h1 } else { h2 }
+        let pteg = htaborg | ((hash & hash_mask) << 6)
+        let want_w0 = 0x80000000 | (vsid << 7) | h_bit | api
+        for slot in 0..8 {
+            let pte_pa = pteg | (slot.to_u32() << 3)
+            if peek_ram_u32(b, pte_pa) == want_w0 {
+                let w1 = peek_ram_u32(b, pte_pa + 4)
+                return .Some((w1 & 0xfffff000) | (ea & 0xfff))
+            }
+        }
+    }
+    .None
+}
+
+pub fn peek_read8(c: Cpu, b: Bus, ea: u32) -> u8 {
+    if peek_translate(c, b, ea) is .Some(pa) {
+        let a = pa.to_u64()
+        if a < b.ram_size { return b.ram[a] }
+    }
+    0
+}
+
+pub fn peek_read16(c: Cpu, b: Bus, ea: u32) -> u64 {
+    let hi = peek_read8(c, b, ea).to_u64()
+    let lo = peek_read8(c, b, std.u32.wrapping_add(ea, 1)).to_u64()
+    (hi << 8) | lo
+}

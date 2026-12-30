@@ -1,6 +1,6 @@
 Package {
     name: "bloodmac"
-    version: "0.2.3"
+    version: "0.3.0"
     entry: "bloodmac.main"
     ffi: .Some { value: Ffi {
         symbols: [
@@ -62,6 +62,7 @@ Package {
     deps: [
         Dep { name: "macplus" }
         Dep { name: "mac30" }
+        Dep { name: "macppc" }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
 }

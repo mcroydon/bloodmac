@@ -1,0 +1,225 @@
+namespace macppc
+
+// Clean-room physical memory and bus interface for PowerPC 601 Macintosh machines.
+// Designed for fast direct-RAM access from the software TLB and PDM
+// (Power Macintosh 6100/7100/8100) AMIC/HMC/CUDA/SCSI/video I/O.
+
+pub const PDM_ROM_BASE: u32 = 0x40000000
+pub const PDM_ROM_ALIAS: u32 = 0xffc00000
+
+pub struct Bus {
+    ram: Vec<u8> = [],
+    ram_size: u64 = 0,
+    rom: Vec<u8> = [],
+    rom_size: u64 = 0,
+    rom_base: u32 = PDM_ROM_BASE,
+    rom_alias: u32 = PDM_ROM_ALIAS,
+    cycles: u64 = 0,
+    irq_pending: bool = false,
+    is_pdm: bool = false,
+    pdm: Pdm = Pdm {},
+}
+
+pub fn new_bus(ram_bytes: u64, move rom: Vec<u8>) -> Bus {
+    let rom_size = rom.len()
+    Bus {
+        ram: Vec.filled(ram_bytes, 0),
+        ram_size: ram_bytes,
+        rom: move rom,
+        rom_size,
+    }
+}
+
+pub fn new_pdm_bus(model: Model, ram_bytes: u64, move rom: Vec<u8>) -> Bus {
+    let rom_size = rom.len()
+    Bus {
+        ram: Vec.filled(ram_bytes, 0),
+        ram_size: ram_bytes,
+        rom: move rom,
+        rom_size,
+        is_pdm: true,
+        pdm: new_pdm(model, ram_bytes),
+    }
+}
+
+pub fn phys_read8(mut b: Bus, pa: u32) -> u32 {
+    let a = pa.to_u64()
+    if a < b.ram_size {
+        return b.ram[a].to_u32()
+    }
+    if b.rom_size > 0 {
+        let rb = b.rom_base.to_u64()
+        if a >= rb && a < rb + b.rom_size {
+            return b.rom[a - rb].to_u32()
+        }
+        let ra = b.rom_alias.to_u64()
+        if a >= ra && a < ra + b.rom_size {
+            return b.rom[a - ra].to_u32()
+        }
+    }
+    if b.is_pdm && pa >= 0x50000000 && pa < 0x60000000 {
+        let v = pdm_read8(mut b.pdm, pa, b.cycles)
+        b.irq_pending = pdm_update_irq(mut b.pdm)
+        return v
+    }
+    0
+}
+
+pub fn phys_read16(mut b: Bus, pa: u32) -> u32 {
+    let a = pa.to_u64()
+    if a + 1 < b.ram_size {
+        return (b.ram[a].to_u32() << 8) | b.ram[a + 1].to_u32()
+    }
+    if b.is_pdm {
+        if (pa >= 0x50f10100 && pa < 0x50f10200) || (pa >= 0x50f12000 && pa < 0x50f14000) {
+            b.pdm.last_io_addr = pa
+            b.pdm.io_hits += 1
+            let v = (mac30.esp_dma_read(mut b.pdm.esp, mut b.pdm.scsi, 2) & 0xffff).to_u32()
+            b.irq_pending = pdm_update_irq(mut b.pdm)
+            return v
+        }
+        if pa >= 0x50f11100 && pa < 0x50f11200 {
+            b.pdm.last_io_addr = pa
+            b.pdm.io_hits += 1
+            let v = (mac30.esp_dma_read(mut b.pdm.esp1, mut b.pdm.scsi1, 2) & 0xffff).to_u32()
+            b.irq_pending = pdm_update_irq(mut b.pdm)
+            return v
+        }
+    }
+    let hi = phys_read8(mut b, pa)
+    let lo = phys_read8(mut b, std.u32.wrapping_add(pa, 1))
+    (hi << 8) | lo
+}
+
+pub fn phys_read32(mut b: Bus, pa: u32) -> u32 {
+    let a = pa.to_u64()
+    if a + 3 < b.ram_size {
+        return (b.ram[a].to_u32() << 24)
+            | (b.ram[a + 1].to_u32() << 16)
+            | (b.ram[a + 2].to_u32() << 8)
+            | b.ram[a + 3].to_u32()
+    }
+    if b.rom_size > 0 {
+        let rb = b.rom_base.to_u64()
+        if a >= rb && a + 3 < rb + b.rom_size {
+            let off = a - rb
+            return (b.rom[off].to_u32() << 24)
+                | (b.rom[off + 1].to_u32() << 16)
+                | (b.rom[off + 2].to_u32() << 8)
+                | b.rom[off + 3].to_u32()
+        }
+        let ra = b.rom_alias.to_u64()
+        if a >= ra && a + 3 < ra + b.rom_size {
+            let off = a - ra
+            return (b.rom[off].to_u32() << 24)
+                | (b.rom[off + 1].to_u32() << 16)
+                | (b.rom[off + 2].to_u32() << 8)
+                | b.rom[off + 3].to_u32()
+        }
+    }
+    if b.is_pdm {
+        if (pa >= 0x50f10100 && pa < 0x50f10200) || (pa >= 0x50f12000 && pa < 0x50f14000) {
+            b.pdm.last_io_addr = pa
+            b.pdm.io_hits += 1
+            let v = (mac30.esp_dma_read(mut b.pdm.esp, mut b.pdm.scsi, 4) & 0xffffffff).to_u32()
+            b.irq_pending = pdm_update_irq(mut b.pdm)
+            return v
+        }
+        if pa >= 0x50f11100 && pa < 0x50f11200 {
+            b.pdm.last_io_addr = pa
+            b.pdm.io_hits += 1
+            let v = (mac30.esp_dma_read(mut b.pdm.esp1, mut b.pdm.scsi1, 4) & 0xffffffff).to_u32()
+            b.irq_pending = pdm_update_irq(mut b.pdm)
+            return v
+        }
+    }
+    let b0 = phys_read8(mut b, pa)
+    let b1 = phys_read8(mut b, std.u32.wrapping_add(pa, 1))
+    let b2 = phys_read8(mut b, std.u32.wrapping_add(pa, 2))
+    let b3 = phys_read8(mut b, std.u32.wrapping_add(pa, 3))
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+pub fn phys_read64(mut b: Bus, pa: u32) -> u64 {
+    let hi = phys_read32(mut b, pa).to_u64()
+    let lo = phys_read32(mut b, std.u32.wrapping_add(pa, 4)).to_u64()
+    (hi << 32) | lo
+}
+
+pub fn phys_write8(mut b: Bus, pa: u32, v: u32) {
+    let a = pa.to_u64()
+    if a < b.ram_size {
+        b.ram[a] = (v & 255).to_u8()
+        return
+    }
+    if b.is_pdm && pa >= 0x50000000 && pa < 0x60000000 {
+        pdm_write8(mut b.pdm, pa, v, b.cycles)
+        if (pa >= 0x50f10000 && pa < 0x50f12000) || (pa >= 0x50f32000 && pa < 0x50f32010) {
+            pdm_pump_scsi_dma(mut b.pdm, mut b.ram)
+        }
+        b.irq_pending = pdm_update_irq(mut b.pdm)
+    }
+}
+
+pub fn phys_write16(mut b: Bus, pa: u32, v: u32) {
+    let a = pa.to_u64()
+    if a + 1 < b.ram_size {
+        b.ram[a] = ((v >> 8) & 255).to_u8()
+        b.ram[a + 1] = (v & 255).to_u8()
+        return
+    }
+    if b.is_pdm {
+        if (pa >= 0x50f10100 && pa < 0x50f10200) || (pa >= 0x50f12000 && pa < 0x50f14000) {
+            b.pdm.last_io_addr = pa
+            b.pdm.io_hits += 1
+            mac30.esp_dma_write(mut b.pdm.esp, mut b.pdm.scsi, 2, (v & 0xffff).to_u64())
+            b.irq_pending = pdm_update_irq(mut b.pdm)
+            return
+        }
+        if pa >= 0x50f11100 && pa < 0x50f11200 {
+            b.pdm.last_io_addr = pa
+            b.pdm.io_hits += 1
+            mac30.esp_dma_write(mut b.pdm.esp1, mut b.pdm.scsi1, 2, (v & 0xffff).to_u64())
+            b.irq_pending = pdm_update_irq(mut b.pdm)
+            return
+        }
+    }
+    phys_write8(mut b, pa, (v >> 8) & 255)
+    phys_write8(mut b, std.u32.wrapping_add(pa, 1), v & 255)
+}
+
+pub fn phys_write32(mut b: Bus, pa: u32, v: u32) {
+    let a = pa.to_u64()
+    if a + 3 < b.ram_size {
+        b.ram[a] = ((v >> 24) & 255).to_u8()
+        b.ram[a + 1] = ((v >> 16) & 255).to_u8()
+        b.ram[a + 2] = ((v >> 8) & 255).to_u8()
+        b.ram[a + 3] = (v & 255).to_u8()
+        return
+    }
+    if b.is_pdm {
+        if (pa >= 0x50f10100 && pa < 0x50f10200) || (pa >= 0x50f12000 && pa < 0x50f14000) {
+            b.pdm.last_io_addr = pa
+            b.pdm.io_hits += 1
+            mac30.esp_dma_write(mut b.pdm.esp, mut b.pdm.scsi, 4, v.to_u64())
+            b.irq_pending = pdm_update_irq(mut b.pdm)
+            return
+        }
+        if pa >= 0x50f11100 && pa < 0x50f11200 {
+            b.pdm.last_io_addr = pa
+            b.pdm.io_hits += 1
+            mac30.esp_dma_write(mut b.pdm.esp1, mut b.pdm.scsi1, 4, v.to_u64())
+            b.irq_pending = pdm_update_irq(mut b.pdm)
+            return
+        }
+    }
+    phys_write8(mut b, pa, (v >> 24) & 255)
+    phys_write8(mut b, std.u32.wrapping_add(pa, 1), (v >> 16) & 255)
+    phys_write8(mut b, std.u32.wrapping_add(pa, 2), (v >> 8) & 255)
+    phys_write8(mut b, std.u32.wrapping_add(pa, 3), v & 255)
+}
+
+pub fn phys_write64(mut b: Bus, pa: u32, v: u64) {
+    phys_write32(mut b, pa, ((v >> 32) & 0xffffffff).to_u32())
+    phys_write32(mut b, std.u32.wrapping_add(pa, 4), (v & 0xffffffff).to_u32())
+}

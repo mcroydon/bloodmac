@@ -1,0 +1,605 @@
+namespace macppc
+
+// Comprehensive Phase 1 unit tests for the PowerPC 601 CPU, FPU, MMU, and bus.
+
+priv fn enc_d(op: u32, rd: u32, ra: u32, imm: u32) -> u32 {
+    (op << 26) | ((rd & 31) << 21) | ((ra & 31) << 16) | (imm & 0xffff)
+}
+
+priv fn enc_x(op: u32, rd: u32, ra: u32, rb: u32, xo: u32, rc: u32) -> u32 {
+    (op << 26) | ((rd & 31) << 21) | ((ra & 31) << 16) | ((rb & 31) << 11) | ((xo & 1023) << 1) | (rc & 1)
+}
+
+priv fn enc_a(op: u32, frd: u32, fra: u32, frb: u32, frc: u32, xo: u32, rc: u32) -> u32 {
+    (op << 26) | ((frd & 31) << 21) | ((fra & 31) << 16) | ((frb & 31) << 11) | ((frc & 31) << 6) | ((xo & 31) << 1) | (rc & 1)
+}
+
+priv fn enc_m(op: u32, rs: u32, ra: u32, sh: u32, mb: u32, me: u32, rc: u32) -> u32 {
+    (op << 26) | ((rs & 31) << 21) | ((ra & 31) << 16) | ((sh & 31) << 11) | ((mb & 31) << 6) | ((me & 31) << 1) | (rc & 1)
+}
+
+priv fn enc_spr(op_xo: u32, reg: u32, spr: u32) -> u32 {
+    let lo = spr & 31
+    let hi = (spr >> 5) & 31
+    enc_x(31, reg, lo, hi, op_xo, 0)
+}
+
+priv fn enc_b(li: i32, aa: u32, lk: u32) -> u32 {
+    let bits = (li.to_i64() & 0x03fffffc).to_u32()
+    (18 << 26) | bits | ((aa & 1) << 1) | (lk & 1)
+}
+
+priv fn enc_bc(bo: u32, bi: u32, bd: i32, aa: u32, lk: u32) -> u32 {
+    let bits = (bd.to_i64() & 0xfffc).to_u32()
+    (16 << 26) | ((bo & 31) << 21) | ((bi & 31) << 16) | bits | ((aa & 1) << 1) | (lk & 1)
+}
+
+priv fn emit(mut b: Bus, addr: u32, insns: [u32]) {
+    let p = addr
+    for i in 0..insns.len() {
+        phys_write32(mut b, p, insns[i])
+        p = std.u32.wrapping_add(p, 4)
+    }
+}
+
+test "PPC 601 integer ALU, carry, overflow, multiply, and divide" {
+    let b = new_bus(65536, [])
+    let c = reset_cpu()
+    c.pc = 0x1000
+    c.msr = 0
+
+    // li r1, 10; li r2, 20; add. r3, r1, r2; subfc r4, r1, r2 (20 - 10 = 10, CA=1)
+    // lis r5, 0x7fff; ori r5, r5, 0xffff; li r6, 1; addo. r7, r5, r6 (overflow -> OV|SO, CR0=LT|SO)
+    // mullw r8, r1, r2 (200); mulhw r9, r5, r5; divw r10, r8, r1 (20); divwu r11, r8, r2 (10)
+    // divwo r12, r7, -1 (0x80000000 / -1 -> OV=1)
+    emit(mut b, 0x1000, [
+        enc_d(14, 1, 0, 10),                 // li r1, 10
+        enc_d(14, 2, 0, 20),                 // li r2, 20
+        enc_x(31, 3, 1, 2, 266, 1),          // add. r3, r1, r2
+        enc_x(31, 4, 1, 2, 8, 0),            // subfc r4, r1, r2
+        enc_d(15, 5, 0, 0x7fff),             // lis r5, 0x7fff
+        enc_d(24, 5, 5, 0xffff),             // ori r5, r5, 0xffff (0x7fffffff)
+        enc_d(14, 6, 0, 1),                  // li r6, 1
+        enc_x(31, 7, 5, 6, 266 | 512, 1),    // addo. r7, r5, r6 (0x80000000, OV|SO)
+        enc_x(31, 8, 1, 2, 235, 0),          // mullw r8, r1, r2 -> 200
+        enc_x(31, 9, 5, 5, 75, 0),           // mulhw r9, 0x7fffffff, 0x7fffffff -> 0x3fffffff
+        enc_x(31, 10, 8, 1, 491, 0),         // divw r10, r8, r1 -> 20
+        enc_x(31, 11, 8, 2, 459, 0),         // divwu r11, r8, r2 -> 10
+        enc_d(14, 13, 0, 0xffff),            // li r13, -1
+        enc_x(31, 12, 7, 13, 491 | 512, 0),  // divwo r12, 0x80000000, -1 -> OV=1
+        enc_x(31, 14, 1, 0, 104, 0),         // neg r14, r1 -> -10
+        enc_x(31, 14, 15, 0, 26, 0),         // cntlzw r15, r14 -> 0
+        enc_x(31, 1, 16, 0, 26, 0),          // cntlzw r16, r1 (10 = 0b1010) -> 28
+    ])
+
+    run(mut c, mut b, 17)
+    assert c.gpr[3] == 30
+    assert c.gpr[4] == 10
+    assert (c.xer & XER_CA) != 0
+    assert c.gpr[7] == 0x80000000
+    assert (c.xer & (XER_OV | XER_SO)) == (XER_OV | XER_SO)
+    assert (c.cr >> 28) == 9 // LT (8) | SO (1)
+    assert c.gpr[8] == 200
+    assert c.gpr[9] == 0x3fffffff
+    assert c.gpr[10] == 20
+    assert c.gpr[11] == 10
+    assert c.gpr[14] == 0xfffffff6
+    assert c.gpr[15] == 0
+    assert c.gpr[16] == 28
+}
+
+test "PPC 601 rotate/mask, wrap-around masks, and shifts" {
+    let b = new_bus(65536, [])
+    let c = reset_cpu()
+    c.pc = 0x1000
+    c.msr = 0
+    c.gpr[1] = 0x12345678
+    c.gpr[2] = 0xaabbccdd
+    c.gpr[3] = 0xfffffff0 // -16
+    c.gpr[4] = 0xfffffff1 // -15
+
+    emit(mut b, 0x1000, [
+        enc_m(21, 1, 5, 8, 0, 23, 0),      // rlwinm r5, r1, 8, 0, 23 -> 0x34567800
+        enc_m(21, 1, 6, 4, 28, 3, 0),      // rlwinm r6, r1, 4, 28, 3 (wrap mask 0xf000000f) -> 0x20000001
+        enc_m(20, 1, 2, 16, 16, 31, 0),    // rlwimi r2, r1, 16, 16, 31 -> 0xaabb1234
+        enc_x(31, 3, 7, 2, 824, 0),        // srawi r7, r3 (-16), 2 -> -4, CA=0
+        enc_x(31, 4, 8, 2, 824, 0),        // srawi r8, r4 (-15), 2 -> -4, CA=1
+        enc_x(31, 1, 9, 0, 954, 0),        // extsb r9, 0x78 -> 0x78
+        enc_x(31, 2, 10, 0, 922, 0),       // extsh r10, 0x1234 -> 0x1234
+        enc_d(14, 11, 0, 0x0080),          // li r11, 0x80
+        enc_x(31, 11, 12, 0, 954, 0),      // extsb r12, 0x80 -> 0xffffff80
+    ])
+
+    run(mut c, mut b, 4)
+    assert c.gpr[5] == 0x34567800
+    assert c.gpr[6] == 0x20000001
+    assert c.gpr[2] == 0xaabb1234
+    assert c.gpr[7] == 0xfffffffc
+    assert (c.xer & XER_CA) == 0 // -16 >> 2 shifted out only zeros
+
+    run(mut c, mut b, 5)
+    assert c.gpr[8] == 0xfffffffc
+    assert (c.xer & XER_CA) != 0 // -15 >> 2 shifted out non-zero bits
+    assert c.gpr[9] == 0x78
+    assert c.gpr[10] == 0x1234
+    assert c.gpr[12] == 0xffffff80
+}
+
+test "PPC 601 POWER legacy instructions, MQ, RTC, and PVR" {
+    let b = new_bus(65536, [])
+    let c = reset_cpu()
+    c.pc = 0x1000
+    c.msr = 0
+    c.gpr[1] = 100000
+    c.gpr[2] = 100000
+    c.gpr[3] = 0xfffffff6 // -10
+    c.gpr[4] = 7
+    c.gpr[5] = 0x0f0f0f0f
+    c.gpr[6] = 0x12345678
+    c.gpr[7] = 0xffffffff
+    c.gpr[8] = 4
+    c.gpr[9] = 19
+
+    emit(mut b, 0x1000, [
+        enc_x(31, 10, 1, 2, 107, 0),     // mul r10, r1, r2 -> hi=2, MQ=1410065408 (10^10)
+        enc_spr(339, 11, 0),             // mfspr r11, MQ
+        enc_x(31, 12, 10, 1, 331, 0),    // div r12, r10, r1 -> (r10||MQ)/100000 = 100000, MQ=0
+        enc_spr(339, 13, 0),             // mfspr r13, MQ (remainder = 0)
+        enc_x(31, 14, 3, 0, 360, 0),     // abs r14, -10 -> 10
+        enc_x(31, 15, 4, 0, 488, 0),     // nabs r15, 7 -> -7
+        enc_x(31, 16, 3, 4, 264, 0),     // doz r16, -10, 7 -> 17
+        enc_d(9, 17, 4, 3),              // dozi r17, 7, 3 -> 0 (3 <= 7)
+        enc_x(31, 8, 18, 9, 29, 0),      // maskg r18, r8(4), r9(19) -> 0x0ffff000
+        enc_x(31, 6, 7, 5, 541, 0),      // maskir r7, r6, r5 -> (r6 & r5) | (r7 & ~r5) = 0xf2f4f6f8
+        enc_x(31, 19, 0, 0, 531, 0),     // clcs r19, 0 -> 64
+        enc_spr(339, 20, 287),           // mfpvr r20 -> 0x00010001
+        enc_spr(339, 21, 5),             // mfrtcl r21
+    ])
+
+    run(mut c, mut b, 13)
+    assert c.gpr[10] == 2
+    assert c.gpr[11] == 1410065408
+    assert c.gpr[12] == 100000
+    assert c.gpr[13] == 0
+    assert c.gpr[14] == 10
+    assert c.gpr[15] == 0xfffffff9
+    assert c.gpr[16] == 17
+    assert c.gpr[17] == 0
+    assert c.gpr[18] == 0x0ffff000
+    assert c.gpr[7] == 0xf2f4f6f8
+    assert c.gpr[19] == 64
+    assert c.gpr[20] == PVR_601
+    assert c.gpr[21] == 12 * 128 // 12 instructions elapsed before mfrtcl
+}
+
+test "PPC 601 load/store, byte-reversed, multiple, string, and lwarx/stwcx." {
+    let b = new_bus(65536, [])
+    let c = reset_cpu()
+    c.pc = 0x1000
+    c.msr = 0
+    c.gpr[1] = 0x2000
+    c.gpr[2] = 0x11223344
+    c.gpr[3] = 0x000080ff
+    c.gpr[29] = 0xdead0001
+    c.gpr[30] = 0xdead0002
+    c.gpr[31] = 0xdead0003
+
+    emit(mut b, 0x1000, [
+        enc_d(36, 2, 1, 0),              // stw r2, 0(r1)
+        enc_x(31, 4, 0, 1, 534, 0),      // lwbrx r4, 0, r1 -> 0x44332211
+        enc_d(44, 3, 1, 4),              // sth r3, 4(r1)
+        enc_d(42, 5, 1, 4),              // lha r5, 4(r1) -> 0xffff80ff
+        enc_d(40, 6, 1, 4),              // lhz r6, 4(r1) -> 0x000080ff
+        enc_d(47, 29, 1, 16),            // stmw r29, 16(r1)
+        enc_d(14, 29, 0, 0),             // li r29, 0
+        enc_d(14, 30, 0, 0),             // li r30, 0
+        enc_d(14, 31, 0, 0),             // li r31, 0
+        enc_d(46, 29, 1, 16),            // lmw r29, 16(r1)
+        enc_x(31, 7, 0, 1, 20, 0),       // lwarx r7, 0, r1
+        enc_d(14, 8, 0, 0x5555),         // li r8, 0x5555
+        enc_x(31, 8, 0, 1, 150, 1),      // stwcx. r8, 0, r1 -> CR0[EQ]=1, succeeds
+        enc_x(31, 2, 0, 1, 150, 1),      // second stwcx. without lwarx -> CR0[EQ]=0, fails
+        enc_d(14, 9, 1, 64),             // addi r9, r1, 64
+        enc_x(31, 29, 9, 7, 725, 0),     // stswi r29, r9, 7 (stores 7 bytes)
+        enc_x(31, 20, 9, 7, 597, 0),     // lswi r20, r9, 7 (loads into r20, r21)
+    ])
+
+    run(mut c, mut b, 13)
+    assert c.gpr[4] == 0x44332211
+    assert c.gpr[5] == 0xffff80ff
+    assert c.gpr[6] == 0x000080ff
+    assert c.gpr[29] == 0xdead0001
+    assert c.gpr[30] == 0xdead0002
+    assert c.gpr[31] == 0xdead0003
+    assert c.gpr[7] == 0x11223344
+    assert (c.cr >> 28) == 2 // stwcx. succeeded
+    assert phys_read32(mut b, 0x2000) == 0x5555
+
+    run(mut c, mut b, 4)
+    assert (c.cr >> 28) == 0 // second stwcx. failed
+    assert phys_read32(mut b, 0x2000) == 0x5555
+    assert c.gpr[20] == 0xdead0001
+    assert c.gpr[21] == 0xdead0000
+}
+
+test "PPC 601 IEEE-754 FPU arithmetic, FMA, conversions, FPSCR, and FP unavailable" {
+    let b = new_bus(65536, [])
+    let c = reset_cpu()
+    c.pc = 0x1000
+    c.msr = 0 // MSR[FP] = 0 -> should trap to 0x0800!
+
+    emit(mut b, 0x1000, [
+        enc_a(63, 3, 1, 2, 0, 21, 0), // fadd f3, f1, f2
+    ])
+    step(mut c, mut b)
+    assert c.pc == EXC_FP_UNAVAIL
+    assert c.srr0 == 0x1000
+
+    // Now enable FPU and test double, single, FMA, compare, rounding, and bit-exact ops.
+    c.pc = 0x1000
+    c.msr = MSR_FP
+    phys_write64(mut b, 0x2000, std.f64.to_bits(3.5))
+    phys_write64(mut b, 0x2008, std.f64.to_bits(2.25))
+    phys_write32(mut b, 0x2010, std.f32.to_bits(std.f64.to_f32(-1.5)))
+    c.gpr[1] = 0x2000
+
+    emit(mut b, 0x1000, [
+        enc_d(50, 1, 1, 0),                // lfd f1, 0(r1)  (3.5)
+        enc_d(50, 2, 1, 8),                // lfd f2, 8(r1)  (2.25)
+        enc_d(48, 3, 1, 16),               // lfs f3, 16(r1) (-1.5)
+        enc_a(63, 4, 1, 2, 3, 29, 0),      // fmadd f4, f1, f3, f2 -> 3.5*(-1.5) + 2.25 = -3.0
+        enc_a(63, 5, 1, 2, 0, 21, 0),      // fadd f5, f1, f2 -> 5.75
+        enc_x(63, 6, 0, 4, 264, 0),        // fabs f6, f4 -> +3.0
+        enc_x(63, 7, 0, 6, 40, 0),         // fneg f7, f6 -> -3.0
+        enc_x(63, 8, 0, 5, 15, 0),         // fctiwz f8, f5 -> trunc(5.75) = 5
+        enc_x(63, 9, 0, 5, 14, 0),         // fctiw f9, f5 -> round_ties_even(5.75) = 6
+        enc_x(63, 4, 1, 2, 0, 0),          // fcmpu cr1, f1(3.5), f2(2.25) -> GT (4)
+        enc_a(59, 10, 1, 2, 0, 21, 0),     // fadds f10, f1, f2 -> 5.75
+        enc_d(52, 10, 1, 20),              // stfs f10, 20(r1)
+        enc_d(54, 4, 1, 24),               // stfd f4, 24(r1)
+    ])
+
+    run(mut c, mut b, 13)
+    assert std.f64.from_bits(c.fpr[4]) == -3.0
+    assert std.f64.from_bits(c.fpr[5]) == 5.75
+    assert std.f64.from_bits(c.fpr[6]) == 3.0
+    assert std.f64.from_bits(c.fpr[7]) == -3.0
+    assert (c.fpr[8] & 0xffffffff) == 5
+    assert (c.fpr[9] & 0xffffffff) == 6
+    assert ((c.cr >> 24) & 15) == 4 // CR1 = GT
+    assert std.f32.to_f64(std.f32.from_bits(phys_read32(mut b, 0x2014))) == 5.75
+    assert std.f64.from_bits(phys_read64(mut b, 0x2018)) == -3.0
+}
+
+test "PPC 601 MMU: 601 Unified BATs, HTAB primary/secondary, protection, and TLB" {
+    let b = new_bus(262144, []) // 256 KiB RAM
+    let c = reset_cpu()
+    c.msr = MSR_IR | MSR_DR // Supervisor mode with I/D translation on
+
+    // 1. Configure 601 Unified BAT0: map EA 0x80000000 (128 KiB, BSM=0) -> PA 0x00000000, Ks=0, Ku=1, PP=01 (sup RW, user RO)
+    c.ibat_u[0] = 0x80000000 | 0x04 | 0x01 // BLPI=0x80000000, Ku=1, PP=01
+    c.ibat_l[0] = 0x00000000 | 0x40 | 0x00 // PBN=0x00000000, V=1, BSM=0 (128 KiB)
+
+    // Write via BAT0 in supervisor mode
+    assert mem_write32(mut c, mut b, 0x80001234, 0xcafebabe)
+    assert phys_read32(mut b, 0x00001234) == 0xcafebabe
+    let r_bat = mem_read32(mut c, mut b, 0x80001234)
+    assert r_bat is .Some(v) && v == 0xcafebabe
+
+    // Switch to user mode: read succeeds, write triggers DSI ProtFault!
+    c.msr = MSR_IR | MSR_DR | MSR_PR
+    c.pc = 0x80000100
+    let r_user = mem_read32(mut c, mut b, 0x80001234)
+    assert r_user is .Some(v2) && v2 == 0xcafebabe
+    assert !mem_write32(mut c, mut b, 0x80001234, 0x11111111)
+    assert c.dar == 0x80001234
+    assert c.dsisr == (DSISR_PROT | DSISR_STORE)
+    assert c.npc == EXC_DSI
+
+    // 2. Configure Hashed Page Table (HTAB) at PA 0x00020000 (64 KiB, HTABMASK=0)
+    c.msr = MSR_IR | MSR_DR
+    c.sdr1 = 0x00020000
+    c.sr[3] = 0x00000042 // Segment 3 (EA 0x3xxxxxxx): T=0, Ks=0, Kp=0, N=0, VSID=0x42
+    tlb_flush_all(mut c)
+
+    // Map EA 0x30005000 (page_idx=5, api=0) in PRIMARY PTEG -> PA 0x00010000, PP=10 (RW)
+    let h1: u32 = 0x42 ^ 0x0005
+    let pteg1: u32 = 0x00020000 | ((h1 & 0x3ff) << 6)
+    phys_write32(mut b, pteg1 + 16, 0x80000000 | (0x42 << 7) | 0) // slot 2: V=1, VSID=0x42, H=0, API=0
+    phys_write32(mut b, pteg1 + 20, 0x00010000 | 2)               // RPN=0x10000, R=0, C=0, PP=10
+
+    // Map EA 0x30006000 (page_idx=6, api=0) in SECONDARY PTEG -> PA 0x00012000, PP=10 (RW)
+    let h2_pri: u32 = 0x42 ^ 0x0006
+    let h2_sec: u32 = (h2_pri ^ 0x7ffff) & 0x7ffff
+    let pteg2: u32 = 0x00020000 | ((h2_sec & 0x3ff) << 6)
+    phys_write32(mut b, pteg2 + 8, 0x80000000 | (0x42 << 7) | 0x40 | 0) // H=1
+    phys_write32(mut b, pteg2 + 12, 0x00012000 | 2)
+
+    assert mem_write32(mut c, mut b, 0x30005100, 0x12345678)
+    assert phys_read32(mut b, 0x00010100) == 0x12345678
+    // Verify R and C bits updated in PTE!
+    assert (phys_read32(mut b, pteg1 + 20) & 0x180) == 0x180
+
+    assert mem_write32(mut c, mut b, 0x30006200, 0xfeedface)
+    assert phys_read32(mut b, 0x00012200) == 0xfeedface
+    assert (phys_read32(mut b, pteg2 + 12) & 0x180) == 0x180
+
+    // 3. Direct-store segment (T=1, BUID=0x7f) for EA 0x5xxxxxxx -> PA 0x0xxxxxxx
+    c.sr[5] = 0x80000000 | (0x7f << 20) | 0x0
+    tlb_flush_all(mut c)
+    assert mem_write32(mut c, mut b, 0x50003000, 0xabcdef01)
+    assert phys_read32(mut b, 0x00003000) == 0xabcdef01
+
+    // 4. Unmapped page triggers DSI PageMiss
+    assert !mem_write32(mut c, mut b, 0x30007000, 0)
+    assert c.dar == 0x30007000
+    assert c.dsisr == (DSISR_MISS | DSISR_STORE)
+
+    // 5. No-Execute segment (N=1) triggers ISI NoExecFault
+    c.msr = MSR_IR | MSR_DR
+    c.sr[3] |= 0x10000000
+    tlb_flush_all(mut c)
+    let f = fetch_insn(mut c, mut b, 0x30005000)
+    assert f is .None
+    assert c.npc == EXC_ISI
+    assert (c.srr1 & SRR1_ISI_NOEXEC) != 0
+
+    // 6. Cross-page 32-bit write/read across 0x30005FFE..0x30006001 (spanning primary + secondary PTEGs!)
+    c.msr = MSR_IR | MSR_DR
+    c.sr[3] &= 0xefffffff
+    tlb_flush_all(mut c)
+    assert mem_write32(mut c, mut b, 0x30005ffe, 0x11223344)
+    assert phys_read16(mut b, 0x00010ffe) == 0x1122
+    assert phys_read16(mut b, 0x00012000) == 0x3344
+    let cross = mem_read32(mut c, mut b, 0x30005ffe)
+    assert cross is .Some(cv) && cv == 0x11223344
+}
+
+test "PPC 601 CR logic, branches, traps, privilege faults, external IRQ, and trace" {
+    let b = new_bus(65536, [])
+    let c = reset_cpu()
+    c.pc = 0x1000
+    c.msr = 0
+
+    // CR logic + mtcrf/mfcr + bclr subroutine + bcctr
+    c.gpr[1] = 0xa5000000
+    c.gpr[2] = 0x1200 // subroutine address
+    emit(mut b, 0x1000, [
+        enc_x(31, 1, 0, 0, 144, 0) | (0xc0 << 12), // mtcrf 0xc0, r1 -> CR0=0xa, CR1=0x5
+        enc_x(19, 12, 0, 4, 257, 0),               // crand bit12 = bit0(1) & bit4(0) -> 0
+        enc_x(19, 13, 0, 5, 257, 0),               // crand bit13 = bit0(1) & bit5(1) -> 1
+        enc_x(19, 14, 1, 4, 449, 0),               // cror  bit14 = bit1(0) | bit4(0) -> 0
+        enc_x(19, 15, 0, 5, 193, 0),               // crxor bit15 = bit0(1) ^ bit5(1) -> 0
+        enc_x(19, 16, 0, 0, 0, 0),                 // mcrf cr4, cr0 -> CR4=0xa
+        enc_spr(467, 2, 9),                        // mtctr r2 (0x1200)
+        enc_x(19, 20, 0, 0, 528, 1),               // bctrl (calls 0x1200, sets LR=0x1020)
+        enc_d(14, 10, 10, 1),                      // 0x1020: addi r10, r10, 1
+        enc_d(3, 4, 10, 43),                       // 0x1024: twi EQ, r10, 43 -> traps!
+    ])
+    // Subroutine at 0x1200: li r10, 42; blr
+    emit(mut b, 0x1200, [
+        enc_d(14, 10, 0, 42),
+        enc_x(19, 20, 0, 0, 16, 0), // blr
+    ])
+
+    run(mut c, mut b, 11)
+    assert ((c.cr >> 16) & 15) == 4 // CR3 = 0b0100 (bit13=1)
+    assert ((c.cr >> 12) & 15) == 0xa // CR4 copied from CR0
+    assert c.gpr[10] == 43
+    assert c.lr == 0x1020
+
+    // Next step hits twi -> EXC_PROGRAM with SRR1_PROG_TRAP
+    step(mut c, mut b)
+    assert c.pc == EXC_PROGRAM
+    assert c.srr0 == 0x1024
+    assert (c.srr1 & SRR1_PROG_TRAP) != 0
+
+    // User mode privileged instruction -> EXC_PROGRAM with SRR1_PROG_PRIV
+    c.pc = 0x1300
+    c.msr = MSR_PR
+    emit(mut b, 0x1300, [
+        enc_x(31, 3, 0, 0, 83, 0), // mfmsr r3 (supervisor only!)
+    ])
+    step(mut c, mut b)
+    assert c.pc == EXC_PROGRAM
+    assert (c.srr1 & SRR1_PROG_PRIV) != 0
+
+    // External interrupt masked when EE=0, delivered when EE=1
+    c.pc = 0x1400
+    c.msr = 0
+    b.irq_pending = true
+    emit(mut b, 0x1400, [
+        enc_d(24, 0, 0, 0), // nop
+        enc_d(24, 0, 0, 0), // nop
+    ])
+    step(mut c, mut b)
+    assert c.pc == 0x1404 // EE=0 masked IRQ
+    c.msr = MSR_EE
+    step(mut c, mut b)
+    assert c.pc == EXC_EXT
+    assert c.srr0 == 0x1404
+
+    // Single-step trace when MSR[SE]=1
+    b.irq_pending = false
+    c.pc = 0x1400
+    c.msr = MSR_SE
+    step(mut c, mut b)
+    assert c.pc == EXC_TRACE
+    assert c.srr0 == 0x1404
+}
+
+test "PPC 601 FPU rounding modes, FPSCR ops, NaN compares, and dcbz" {
+    let b = new_bus(65536, [])
+    let c = reset_cpu()
+    c.pc = 0x1000
+    c.msr = MSR_FP
+    c.fpr[1] = std.f64.to_bits(2.3)
+    c.fpr[2] = std.f64.to_bits(std.f64.NAN)
+    c.fpr[3] = std.f64.to_bits(-0.5)
+    c.gpr[1] = 0x3000
+    for i in 0..8 {
+        phys_write32(mut b, 0x3000 + (i.to_u32() * 4), 0xdeadbeef)
+    }
+
+    emit(mut b, 0x1000, [
+        enc_x(63, 7 << 2, 0, 0, 134, 0) | (2 << 12), // mtfsfi 7, 2 (RN = +Inf ceil)
+        enc_x(63, 4, 0, 1, 14, 0),                   // fctiw f4, f1(2.3) -> ceil = 3
+        enc_x(63, 7 << 2, 0, 0, 134, 0) | (3 << 12), // mtfsfi 7, 3 (RN = -Inf floor)
+        enc_x(63, 5, 0, 3, 14, 0),                   // fctiw f5, f3(-0.5) -> floor = -1
+        enc_x(63, 0, 1, 2, 32, 0),                   // fcmpo cr0, f1, NaN -> unordered (1) + VXVC
+        enc_x(63, 6, 0, 0, 583, 0),                  // mffs f6
+        enc_a(63, 7, 3, 1, 2, 23, 0),                // fsel f7, f3(-0.5), f2, f1 -> selects f1 (2.3)
+        enc_x(31, 0, 0, 1, 1014, 0),                 // dcbz 0, r1 (zeroes 32 bytes at 0x3000)
+    ])
+
+    run(mut c, mut b, 8)
+    assert (c.fpr[4] & 0xffffffff) == 3
+    assert (c.fpr[5] & 0xffffffff) == 0xffffffff
+    assert (c.cr >> 28) == 1 // Unordered
+    assert ((c.fpr[6] & 0xffffffff).to_u32() & 0x00080000) != 0 // VXVC set in FPSCR
+    assert std.f64.from_bits(c.fpr[7]) == 2.3
+    for i in 0..8 {
+        assert phys_read32(mut b, 0x3000 + (i.to_u32() * 4)) == 0
+    }
+}
+
+test "PPC 601 end-to-end ROM boot with BAT, virtual loop, sc, Decrementer, and rfi" {
+    // 64 KiB RAM + 16 KiB ROM mapped at 0xFFF00000 (reset vector 0xFFF00100)
+    let rom = Vec.filled(16384, 0)
+    let b = new_bus(65536, move rom)
+    b.rom_alias = 0xfff00000
+    b.rom_base = 0x40000000
+
+    let c = reset_cpu()
+    assert c.pc == 0xfff00100
+    assert (c.msr & MSR_EP) != 0
+
+    // Write reset program into ROM at offset 0x100 (EA 0xFFF00100):
+    // Computes sum(1..=10) = 55 in a CTR loop, invokes sc (handler at 0xFFF00C00 adds 100),
+    // returns via rfi, stores 155 at RAM 0x00004000, then loops.
+    let prog: [u32; 11] = [
+        enc_d(14, 3, 0, 0),            // 0x100: li r3, 0 (sum)
+        enc_d(14, 4, 0, 1),            // 0x104: li r4, 1 (i)
+        enc_d(14, 5, 0, 10),           // 0x108: li r5, 10 (count)
+        enc_spr(467, 5, 9),            // 0x10C: mtctr r5
+        enc_x(31, 3, 3, 4, 266, 0),    // 0x110: add r3, r3, r4
+        enc_d(14, 4, 4, 1),            // 0x114: addi r4, r4, 1
+        enc_bc(16, 0, -8, 0, 0),       // 0x118: bdnz -8 (-> 0x110)
+        (17 << 26) | 2,                // 0x11C: sc
+        enc_d(14, 6, 0, 0x4000),       // 0x120: li r6, 0x4000
+        enc_d(36, 3, 6, 0),            // 0x124: stw r3, 0(r6)
+        enc_b(0, 0, 0),                // 0x128: b . (halt loop)
+    ]
+    for i in 0..11 {
+        let off = 0x100 + i * 4
+        let v = prog[i]
+        b.rom[off] = ((v >> 24) & 255).to_u8()
+        b.rom[off + 1] = ((v >> 16) & 255).to_u8()
+        b.rom[off + 2] = ((v >> 8) & 255).to_u8()
+        b.rom[off + 3] = (v & 255).to_u8()
+    }
+
+    // Syscall handler at ROM offset 0xC00 (EA 0xFFF00C00): addi r3, r3, 100; rfi
+    let sc_handler: [u32; 2] = [
+        enc_d(14, 3, 3, 100),          // addi r3, r3, 100
+        enc_x(19, 0, 0, 0, 50, 0),     // rfi
+    ]
+    for i in 0..2 {
+        let off = 0xc00 + i * 4
+        let v = sc_handler[i]
+        b.rom[off] = ((v >> 24) & 255).to_u8()
+        b.rom[off + 1] = ((v >> 16) & 255).to_u8()
+        b.rom[off + 2] = ((v >> 8) & 255).to_u8()
+        b.rom[off + 3] = (v & 255).to_u8()
+    }
+
+    // Decrementer handler at ROM offset 0x900 (EA 0xFFF00900): addi r20, r20, 1; rfi
+    let dec_handler: [u32; 2] = [
+        enc_d(14, 20, 20, 1),
+        enc_x(19, 0, 0, 0, 50, 0),
+    ]
+    for i in 0..2 {
+        let off = 0x900 + i * 4
+        let v = dec_handler[i]
+        b.rom[off] = ((v >> 24) & 255).to_u8()
+        b.rom[off + 1] = ((v >> 16) & 255).to_u8()
+        b.rom[off + 2] = ((v >> 8) & 255).to_u8()
+        b.rom[off + 3] = (v & 255).to_u8()
+    }
+
+    // Arm Decrementer for 5 steps with EE=1
+    c.msr = MSR_EP | MSR_EE
+    c.dec = 5
+
+    run(mut c, mut b, 60)
+    assert c.gpr[3] == 155
+    assert phys_read32(mut b, 0x4000) == 155
+    assert c.gpr[20] == 1 // Decrementer fired once and returned via rfi!
+    assert c.pc == 0xfff00128
+}
+
+test "PDM motherboard: machine IDs, HMC serial shift, AMIC Mode 1 edge IRQs, and Ariel II video" {
+    let b61 = new_pdm_bus(.PowerMac6100, 1048576, [])
+    let b71 = new_pdm_bus(.PowerMac7100, 1048576, [])
+    let b81 = new_pdm_bus(.PowerMac8100, 1048576, [])
+    assert phys_read32(mut b61, 0x5ffffffc) == 0xa55a3011
+    assert phys_read32(mut b71, 0x5ffffffc) == 0xa55a3012
+    assert phys_read32(mut b81, 0x5ffffffc) == 0xa55a3013
+
+    // HMC 35-bit serial register write & readback
+    phys_write8(mut b61, 0x50f40008, 0) // reset bit pointer
+    phys_write8(mut b61, 0x50f40000, 0x80) // bit 0 = 1
+    phys_write8(mut b61, 0x50f40000, 0x00) // bit 1 = 0
+    phys_write8(mut b61, 0x50f40000, 0x80) // bit 2 = 1
+    phys_write8(mut b61, 0x50f40008, 0) // reset bit pointer
+    assert phys_read8(mut b61, 0x50f40000) == 0x80
+    assert phys_read8(mut b61, 0x50f40000) == 0x00
+    assert phys_read8(mut b61, 0x50f40000) == 0x80
+
+    // AMIC Mode 1 edge-triggered IRQ: rising (0->1) and falling (1->0) edges both assert CPU INT#
+    phys_write8(mut b61, 0x50f2a000, 0xc0) // enable Mode 1 + ack
+    assert !b61.irq_pending
+    phys_write8(mut b61, 0x50f01c00, 0x82) // VIA1 IER enable CA1 (bit 1)
+    b61.pdm.via1_ifr |= 0x02
+    assert pdm_update_irq(mut b61.pdm) // 0 -> 1 edge asserts CPU INT#
+    assert (phys_read8(mut b61, 0x50f2a000) & 0x3f) == 0x01
+    phys_write8(mut b61, 0x50f2a000, 0xc0) // Nanokernel acks CPU INT#
+    assert !b61.irq_pending
+    // Now 68k handler clears VIA1 IFR -> 1 -> 0 falling edge re-asserts CPU INT# so Nanokernel clears IPL to 0!
+    phys_write8(mut b61, 0x50f01a00, 0x02)
+    assert b61.irq_pending
+    assert (phys_read8(mut b61, 0x50f2a000) & 0x3f) == 0x00
+    phys_write8(mut b61, 0x50f2a000, 0xc0)
+    assert !b61.irq_pending
+
+    // Ariel II CLUT + 8bpp DRAM video render from physical 0x00000000
+    phys_write8(mut b61, 0x50f28001, 3) // 8bpp
+    phys_write8(mut b61, 0x50f24000, 7) // CLUT index 7
+    phys_write8(mut b61, 0x50f24001, 0x12)
+    phys_write8(mut b61, 0x50f24001, 0x34)
+    phys_write8(mut b61, 0x50f24001, 0x56)
+    phys_write8(mut b61, 0x00000000, 7)
+    let ppm = pdm_screen_ppm(b61)
+    assert ppm.len() == 15 + 640 * 480 * 3
+    assert ppm[15] == 0x12 && ppm[16] == 0x34 && ppm[17] == 0x56
+
+    // Save/load state round-trip + peek_read16 + pdm_hard_reset
+    let c = reset_cpu()
+    c.gpr[3] = 0x12345678
+    c.fpr[5] = 0x400921fb54442d18
+    c.msr = MSR_EP | MSR_EE
+    c.pc = 0x40001234
+    phys_write16(mut b61, 0x82a, 0x0140)
+    assert peek_read16(c, b61, 0x82a) == 0x0140
+    let snap = save_state(c, b61)
+    let c2 = reset_cpu()
+    let b61_2 = new_pdm_bus(.PowerMac6100, 1048576, [])
+    assert load_state(mut c2, mut b61_2, snap.view_of())
+    assert c2.gpr[3] == 0x12345678 && c2.fpr[5] == 0x400921fb54442d18 && c2.pc == 0x40001234
+    assert peek_read16(c2, b61_2, 0x82a) == 0x0140
+    // Reject wrong model snapshot
+    let b71_2 = new_pdm_bus(.PowerMac7100, 1048576, [])
+    assert !load_state(mut c2, mut b71_2, snap.view_of())
+    pdm_hard_reset(mut c2, mut b61_2)
+    assert c2.pc == 0xfff00100 && b61_2.cycles == 0 && peek_read16(c2, b61_2, 0x82a) == 0
+}

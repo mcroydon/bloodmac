@@ -1,0 +1,9 @@
+Package {
+    name: "macppc"
+    version: "0.3.0"
+    caps: []
+    deps: [
+        Dep { name: "macplus" }
+        Dep { name: "mac30" }
+    ]
+}

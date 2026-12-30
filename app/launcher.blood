@@ -13,6 +13,7 @@ priv struct Preset {
     found_rom: str = "",
     found_vrom: str = "",
     is_mac30: bool,
+    is_ppc: bool = false,
     has_eth: bool,
     has_scsi: bool,
     max_os: u64, // 1=Sys1, 2=Sys6, 3=Sys7.0, 4=Sys7.5.3, 5=MacOS 8.1
@@ -74,6 +75,21 @@ priv struct LauncherState {
 
 priv fn make_presets() -> Vec<Preset> {
     let out: Vec<Preset> = []
+    out.push(Preset {
+        id: "pm8100", name: "Power Macintosh 8100", era: "1994 • PowerPC 601 • AMIC 16-bit • Dual SCSI • CUDA",
+        rom_file: "Power Macintosh 6100.rom", vrom_file: "", is_mac30: false, is_ppc: true, has_eth: false, has_scsi: true,
+        min_os: 5, max_os: 5, ram_mb: [16, 32, 64, 128], default_ram_idx: 0, monitors: [13, 16], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "pm7100", name: "Power Macintosh 7100", era: "1994 • PowerPC 601 • AMIC 16-bit • ESP SCSI DMA • CUDA",
+        rom_file: "Power Macintosh 6100.rom", vrom_file: "", is_mac30: false, is_ppc: true, has_eth: false, has_scsi: true,
+        min_os: 5, max_os: 5, ram_mb: [16, 32, 64, 128], default_ram_idx: 0, monitors: [13, 16], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "pm6100", name: "Power Macintosh 6100", era: "1994 • PowerPC 601 • AMIC 16-bit • ESP SCSI DMA • CUDA",
+        rom_file: "Power Macintosh 6100.rom", vrom_file: "", is_mac30: false, is_ppc: true, has_eth: false, has_scsi: true,
+        min_os: 5, max_os: 5, ram_mb: [16, 32, 64, 128], default_ram_idx: 0, monitors: [13, 16], default_mon_idx: 0,
+    })
     out.push(Preset {
         id: "q950", name: "Macintosh Quadra 950", era: "1992 • 68040 • DAFB 24-bit • Dual IOP • ESP • SONIC",
         rom_file: "Macintosh Quadra 950.rom", vrom_file: "", is_mac30: true, has_eth: true, has_scsi: true,
@@ -264,6 +280,7 @@ priv fn discover_disks(media_dir: str) -> Vec<DiskChoice> needs { std.sys.Fs } {
             let tier: u64 = if low.contains("400k") { 1 }
                 else if low.contains("800k") { 2 }
                 else if is_floppy { 3 }
+                else if low.contains("ppc") || low.contains("power") || low.contains("7.5") || low.contains("7.6") || low.contains("8.") { 5 }
                 else { 4 }
             let kind_lbl = if is_floppy { "Floppy" } else { "SCSI" }
             out.push(DiskChoice { label: "${ent.name} ($kind_lbl)", path: move full, is_scsi: !is_floppy, os_tier: tier })
@@ -296,6 +313,7 @@ priv fn rom_checksum_matches(id: str, size: u64, hdr: u64) -> bool {
     else if id == "q950" { size == 1048576 && hdr == 0x3dc27823 }
     else if id == "q650" || id == "q800" { size == 1048576 && hdr == 0xf1acad13 }
     else if id == "pb520c" || id == "pb540c" { size == 2097152 && hdr == 0xb6909089 }
+    else if id == "pm6100" || id == "pm7100" || id == "pm8100" { size == 4194304 && hdr == 0x9feb69b3 }
     else { false }
 }
 
@@ -555,7 +573,7 @@ priv fn draw_launcher(st: LauncherState, mut v: ui.View<LauncherMsg>) {
 
     v.row("launcher_root", ui.Box { h: .Fill, style: bg, pad: ui.Insets { top: TITLE_HEIGHT } }) { mut v =>
         v.col("sidebar", ui.Box { w: .Fixed { pt: 265.0 }, h: .Fill, style: sidebar_bg, pad: ui.Insets { left: 10.0, right: 10.0, top: 8.0, bottom: 10.0 }, gap: 6.0 }) { mut v =>
-            v.text("sb_hdr", "MACINTOSH MODELS (25)", hdr_st)
+            v.text("sb_hdr", "MACINTOSH MODELS (${st.presets.len()})", hdr_st)
             v.scroll("sb_scroll", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
                 for i in 0..st.presets.len() {
                     let m = st.presets[i]
@@ -646,6 +664,12 @@ priv fn mac30_model_for_id(id: str) -> mac30.Model {
     else if id == "classic2" { .ClassicII }
     else if id == "mac2" { .MacII }
     else { .Se30 }
+}
+
+priv fn macppc_model_for_id(id: str) -> macppc.Model {
+    if id == "pm7100" { .PowerMac7100 }
+    else if id == "pm8100" { .PowerMac8100 }
+    else { .PowerMac6100 }
 }
 
 priv fn macplus_model_for_id(id: str) -> macplus.Model {
@@ -820,6 +844,9 @@ pub fn run_launcher(base_opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost,
     let rom_name = if !p.found_rom.is_empty() { p.found_rom } else { p.rom_file }
     let vrom_name = if !p.found_vrom.is_empty() { p.found_vrom } else { p.vrom_file }
     let rom = read_bounded("${st.media_dir}/$rom_name", MAX_ROM_BYTES)?
+    if p.is_ppc {
+        return play_macppc(macppc_model_for_id(p.id), move rom, floppy_data.view_of(), "", opts)?
+    }
     if p.is_mac30 {
         let vrom: Vec<u8> = if vrom_name.is_empty() { [] } else { read_bounded("${st.media_dir}/$vrom_name", MAX_VIDEO_ROM_BYTES)? }
         return play_mac30(mac30_model_for_id(p.id), move rom, move vrom, floppy_data.view_of(), "", opts)?
@@ -829,14 +856,18 @@ pub fn run_launcher(base_opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost,
 
 test "launcher config round-trip and preset table sanity" {
     let presets = make_presets()
-    assert presets.len() == 29
-    assert presets[0].id == "q950" && presets[0].has_eth && presets[0].is_mac30
-    assert presets[28].id == "128k" && !presets[28].is_mac30
+    assert presets.len() == 32
+    assert presets[0].id == "pm8100" && presets[0].is_ppc
+    assert presets[2].id == "pm6100" && presets[2].is_ppc
+    assert presets[3].id == "q950" && presets[3].has_eth && presets[3].is_mac30
+    assert presets[31].id == "128k" && !presets[31].is_mac30
     let cfg = LauncherCfg { media_dir: "/tmp/mac_roms", machine_id: "q700", ram_mb: 32, monitor: 16, eth_nat: true, share_mode: 2, persist_state: true }
     let parsed = parse_launcher_cfg(format_launcher_cfg(cfg))
     assert parsed.media_dir == "/tmp/mac_roms" && parsed.machine_id == "q700" && parsed.ram_mb == 32 && parsed.monitor == 16
     assert parsed.eth_nat && parsed.share_mode == 2 && parsed.persist_state
     assert display_dir("/Users/alice/MacROMs", "/Users/alice") == "~/MacROMs"
+    assert rom_checksum_matches("pm6100", 4194304, 0x9feb69b3)
+    assert rom_checksum_matches("pm8100", 4194304, 0x9feb69b3)
     assert rom_checksum_matches("q800", 1048576, 0xf1acad13)
     assert rom_checksum_matches("q950", 1048576, 0x3dc27823)
     assert rom_checksum_matches("q900", 1048576, 0x420dbff3)

@@ -1,0 +1,1645 @@
+namespace macppc
+
+// Clean-room Motorola/IBM PowerPC 601 (MPC601) 32-bit CPU core.
+// Implements the full PowerPC 32-bit integer ISA, POWER/601 legacy instructions
+// (MQ, RTCU/RTCL, mul/div/divs/abs/nabs/doz/dozi/maskg/maskir/rlmi/lscbx/shifts),
+// exceptions, SPRs, and delegates MMU to mmu.blood and IEEE-754 FPU to fpu.blood.
+
+// Machine State Register (MSR) bits (IBM bit 0 = 0x80000000 .. bit 31 = 0x00000001)
+pub const MSR_EE: u32 = 0x00008000
+pub const MSR_PR: u32 = 0x00004000
+pub const MSR_FP: u32 = 0x00002000
+pub const MSR_ME: u32 = 0x00001000
+pub const MSR_SE: u32 = 0x00000400
+pub const MSR_EP: u32 = 0x00000040
+pub const MSR_IR: u32 = 0x00000020
+pub const MSR_DR: u32 = 0x00000010
+priv const MSR_MASK: u32 = 0x0004ff70
+
+// XER bits
+pub const XER_SO: u32 = 0x80000000
+pub const XER_OV: u32 = 0x40000000
+pub const XER_CA: u32 = 0x20000000
+
+// Exception vector offsets (base is 0xFFF00000 when MSR[EP]=1, else 0x00000000)
+pub const EXC_DSI: u32 = 0x0300
+pub const EXC_ISI: u32 = 0x0400
+pub const EXC_EXT: u32 = 0x0500
+pub const EXC_PROGRAM: u32 = 0x0700
+pub const EXC_FP_UNAVAIL: u32 = 0x0800
+pub const EXC_DEC: u32 = 0x0900
+pub const EXC_SC: u32 = 0x0c00
+pub const EXC_TRACE: u32 = 0x0d00
+
+// Program exception SRR1 bits
+pub const SRR1_PROG_ILL: u32 = 0x00080000
+pub const SRR1_PROG_PRIV: u32 = 0x00040000
+pub const SRR1_PROG_TRAP: u32 = 0x00020000
+
+pub const PVR_601: u32 = 0x00010001
+
+pub struct Cpu {
+    gpr: [u32; 32] = [0; 32],
+    fpr: [u64; 32] = [0; 32],
+    pc: u32 = 0xfff00100,
+    npc: u32 = 0xfff00104,
+    cr: u32 = 0,
+    lr: u32 = 0,
+    ctr: u32 = 0,
+    xer: u32 = 0,
+    fpscr: u32 = 0,
+    msr: u32 = MSR_EP,
+    // PowerPC 601 SPRs
+    mq: u32 = 0,
+    rtcu: u32 = 0,
+    rtcl: u32 = 0,
+    dec: u32 = 0xffffffff,
+    sdr1: u32 = 0,
+    srr0: u32 = 0,
+    srr1: u32 = 0,
+    sprg: [u32; 4] = [0; 4],
+    dar: u32 = 0,
+    dsisr: u32 = 0,
+    ear: u32 = 0,
+    pvr: u32 = PVR_601,
+    ibat_u: [u32; 4] = [0; 4],
+    ibat_l: [u32; 4] = [0; 4],
+    sr: [u32; 16] = [0; 16],
+    hid0: u32 = 0,
+    hid1: u32 = 0,
+    hid2: u32 = 0,
+    hid5: u32 = 0,
+    hid15: u32 = 0,
+    reserve_valid: bool = false,
+    reserve_addr: u32 = 0,
+    dec_pending: bool = false,
+    exception_taken: bool = false,
+    // Software TLB (256-entry direct-mapped, generation-tagged O(1) flush)
+    tlb_gen: u64 = 0x200000,
+    itlb_tag: [u64; 256] = [0; 256],
+    itlb_pa: [u32; 256] = [0; 256],
+    dtlb_r_tag: [u64; 256] = [0; 256],
+    dtlb_r_pa: [u32; 256] = [0; 256],
+    dtlb_w_tag: [u64; 256] = [0; 256],
+    dtlb_w_pa: [u32; 256] = [0; 256],
+}
+
+pub fn reset_cpu() -> Cpu {
+    Cpu {}
+}
+
+pub fn set_cr_field(mut c: Cpu, field: u64, val4: u32) {
+    let shift = (7 - field.to_u32()) * 4
+    let mask: u32 = 15 << shift
+    c.cr = (c.cr & (mask ^ 0xffffffff)) | ((val4 & 15) << shift)
+}
+
+pub fn get_cr_bit(c: Cpu, bit: u32) -> u32 {
+    (c.cr >> (31 - (bit & 31))) & 1
+}
+
+pub fn set_cr_bit(mut c: Cpu, bit: u32, v: u32) {
+    let shift = 31 - (bit & 31)
+    let mask: u32 = 1 << shift
+    if (v & 1) != 0 { c.cr |= mask } else { c.cr &= mask ^ 0xffffffff }
+}
+
+priv fn update_cr0(mut c: Cpu, v: u32) {
+    let s = std.u32.cast_signed(v)
+    let cc: u32 = if s < 0 { 8 } else if s > 0 { 4 } else { 2 }
+    let so: u32 = if (c.xer & XER_SO) != 0 { 1 } else { 0 }
+    set_cr_field(mut c, 0, cc | so)
+}
+
+priv fn set_xer_ov(mut c: Cpu, ov: bool) {
+    if ov {
+        c.xer |= XER_OV | XER_SO
+    } else {
+        c.xer &= XER_OV ^ 0xffffffff
+    }
+}
+
+priv fn set_xer_ca(mut c: Cpu, ca: bool) {
+    if ca {
+        c.xer |= XER_CA
+    } else {
+        c.xer &= XER_CA ^ 0xffffffff
+    }
+}
+
+priv fn sext16(v: u32) -> u32 {
+    let w = v & 0xffff
+    if (w & 0x8000) != 0 { w | 0xffff0000 } else { w }
+}
+
+priv fn sext8(v: u32) -> u32 {
+    let b = v & 0xff
+    if (b & 0x80) != 0 { b | 0xffffff00 } else { b }
+}
+
+priv fn make_mask(mb: u32, me: u32) -> u32 {
+    // PowerPC bit mask from bit MB..ME (IBM numbering: bit 0 = 0x80000000, bit 31 = 1)
+    let m_start: u32 = 0xffffffff >> mb
+    let m_end: u32 = 0xffffffff << (31 - me)
+    if mb <= me { m_start & m_end } else { m_start | m_end }
+}
+
+pub fn take_exception(mut c: Cpu, vector: u32, srr1_extra: u32) {
+    // For sc and async exceptions, SRR0 = npc; for sync faults, SRR0 = pc.
+    let save_pc = if vector == EXC_SC || vector == EXC_EXT || vector == EXC_DEC || vector == EXC_TRACE {
+        c.npc
+    } else {
+        c.pc
+    }
+    c.srr0 = save_pc
+    c.srr1 = (c.msr & 0x0000ff73) | (srr1_extra & 0xffff0000)
+    let base: u32 = if (c.msr & MSR_EP) != 0 { 0xfff00000 } else { 0x00000000 }
+    // Clear EE, PR, FP, FE0, SE, BE, FE1, IR, DR; preserve ME and EP.
+    c.msr &= MSR_ME | MSR_EP
+    c.reserve_valid = false
+    c.npc = base | vector
+    c.exception_taken = true
+}
+
+priv fn check_supervisor(mut c: Cpu) -> bool {
+    if (c.msr & MSR_PR) != 0 {
+        take_exception(mut c, EXC_PROGRAM, SRR1_PROG_PRIV)
+        return false
+    }
+    true
+}
+
+priv fn check_trap(to: u32, a: u32, b: u32) -> bool {
+    let sa = std.u32.cast_signed(a)
+    let sb = std.u32.cast_signed(b)
+    if (to & 16) != 0 && sa < sb { return true }
+    if (to & 8) != 0 && sa > sb { return true }
+    if (to & 4) != 0 && a == b { return true }
+    if (to & 2) != 0 && a < b { return true }
+    if (to & 1) != 0 && a > b { return true }
+    false
+}
+
+priv fn ea_ra_or_zero(c: Cpu, ra: u64) -> u32 {
+    if ra == 0 { 0 } else { c.gpr[ra] }
+}
+
+priv fn add_with_flags(mut c: Cpu, a: u32, b: u32, cin: u32, set_ca: bool, set_ov: bool, rc: bool) -> u32 {
+    let sum64 = a.to_u64() + b.to_u64() + cin.to_u64()
+    let res = (sum64 & 0xffffffff).to_u32()
+    if set_ca { set_xer_ca(mut c, sum64 > 0xffffffff) }
+    if set_ov {
+        let ov = (((a ^ res) & (b ^ res)) & 0x80000000) != 0
+        set_xer_ov(mut c, ov)
+    }
+    if rc { update_cr0(mut c, res) }
+    res
+}
+
+priv fn subf_with_flags(mut c: Cpu, a: u32, b: u32, cin: u32, set_ca: bool, set_ov: bool, rc: bool) -> u32 {
+    // subf rD, rA, rB computes (~rA) + rB + cin
+    let na = a ^ 0xffffffff
+    add_with_flags(mut c, na, b, cin, set_ca, set_ov, rc)
+}
+
+priv fn compare_signed(mut c: Cpu, crfd: u64, a: u32, b: u32) {
+    let sa = std.u32.cast_signed(a)
+    let sb = std.u32.cast_signed(b)
+    let cc: u32 = if sa < sb { 8 } else if sa > sb { 4 } else { 2 }
+    let so: u32 = if (c.xer & XER_SO) != 0 { 1 } else { 0 }
+    set_cr_field(mut c, crfd, cc | so)
+}
+
+priv fn compare_unsigned(mut c: Cpu, crfd: u64, a: u32, b: u32) {
+    let cc: u32 = if a < b { 8 } else if a > b { 4 } else { 2 }
+    let so: u32 = if (c.xer & XER_SO) != 0 { 1 } else { 0 }
+    set_cr_field(mut c, crfd, cc | so)
+}
+
+priv fn branch_cond_taken(mut c: Cpu, bo: u32, bi: u32) -> bool {
+    let ctr_ok: bool = if (bo & 4) == 0 {
+        c.ctr = std.u32.wrapping_sub(c.ctr, 1)
+        let want_zero = (bo & 2) != 0
+        if want_zero { c.ctr == 0 } else { c.ctr != 0 }
+    } else {
+        true
+    }
+    let cond_ok: bool = if (bo & 16) == 0 {
+        let want = (bo >> 3) & 1
+        get_cr_bit(c, bi) == want
+    } else {
+        true
+    }
+    ctr_ok && cond_ok
+}
+
+priv fn read_spr(mut c: Cpu, spr: u32) -> Option<u32> {
+    // Supervisor SPRs have bit 4 (0x10) set in the 10-bit SPR number.
+    if (spr & 0x10) != 0 && !check_supervisor(mut c) {
+        return .None
+    }
+    let val: u32 = match spr {
+        0 => c.mq,
+        1 => c.xer,
+        4 => c.rtcu,
+        5 => c.rtcl,
+        6 | 22 => c.dec,
+        8 => c.lr,
+        9 => c.ctr,
+        18 => c.dsisr,
+        19 => c.dar,
+        25 => c.sdr1,
+        26 => c.srr0,
+        27 => c.srr1,
+        272 => c.sprg[0],
+        273 => c.sprg[1],
+        274 => c.sprg[2],
+        275 => c.sprg[3],
+        282 => c.ear,
+        287 => c.pvr,
+        528 => c.ibat_u[0],
+        529 => c.ibat_l[0],
+        530 => c.ibat_u[1],
+        531 => c.ibat_l[1],
+        532 => c.ibat_u[2],
+        533 => c.ibat_l[2],
+        534 => c.ibat_u[3],
+        535 => c.ibat_l[3],
+        1008 => c.hid0,
+        1009 => c.hid1,
+        1010 => c.hid2,
+        1013 => c.hid5,
+        1023 => c.hid15,
+        _ => 0,
+    }
+    .Some(val)
+}
+
+priv fn write_spr(mut c: Cpu, spr: u32, v: u32) {
+    if (spr & 0x10) != 0 && !check_supervisor(mut c) {
+        return
+    }
+    match spr {
+        0 => { c.mq = v },
+        1 => { c.xer = v & 0xe000ff7f },
+        8 => { c.lr = v },
+        9 => { c.ctr = v },
+        18 => { c.dsisr = v },
+        19 => { c.dar = v },
+        20 => { c.rtcu = v },
+        21 => { c.rtcl = v & 0x3fffff80 },
+        22 => {
+            c.dec = v
+            if (v & 0x80000000) == 0 { c.dec_pending = false }
+        },
+        25 => { c.sdr1 = v; tlb_flush_all(mut c) },
+        26 => { c.srr0 = v },
+        27 => { c.srr1 = v },
+        272 => { c.sprg[0] = v },
+        273 => { c.sprg[1] = v },
+        274 => { c.sprg[2] = v },
+        275 => { c.sprg[3] = v },
+        282 => { c.ear = v },
+        528 => { c.ibat_u[0] = v; tlb_flush_all(mut c) },
+        529 => { c.ibat_l[0] = v; tlb_flush_all(mut c) },
+        530 => { c.ibat_u[1] = v; tlb_flush_all(mut c) },
+        531 => { c.ibat_l[1] = v; tlb_flush_all(mut c) },
+        532 => { c.ibat_u[2] = v; tlb_flush_all(mut c) },
+        533 => { c.ibat_l[2] = v; tlb_flush_all(mut c) },
+        534 => { c.ibat_u[3] = v; tlb_flush_all(mut c) },
+        535 => { c.ibat_l[3] = v; tlb_flush_all(mut c) },
+        1008 => { c.hid0 = v },
+        1009 => { c.hid1 = v },
+        1010 => { c.hid2 = v },
+        1013 => { c.hid5 = v },
+        1023 => { c.hid15 = v },
+        _ => {},
+    }
+}
+
+priv fn exec_op19(mut c: Cpu, insn: u32) {
+    let xo = (insn >> 1) & 1023
+    let crbd = (insn >> 21) & 31
+    let crba = (insn >> 16) & 31
+    let crbb = (insn >> 11) & 31
+    match xo {
+        0 => {
+            // mcrf crfD, crfS
+            let crfd = ((insn >> 23) & 7).to_u64()
+            let crfs = (insn >> 18) & 7
+            let val = (c.cr >> ((7 - crfs) * 4)) & 15
+            set_cr_field(mut c, crfd, val)
+        },
+        16 => {
+            // bclr[l]
+            let target = c.lr & 0xfffffffc
+            if branch_cond_taken(mut c, crbd, crba) {
+                if (insn & 1) != 0 { c.lr = c.npc }
+                c.npc = target
+            }
+        },
+        33 => { set_cr_bit(mut c, crbd, (get_cr_bit(c, crba) | get_cr_bit(c, crbb)) ^ 1) }, // crnor
+        50 => {
+            // rfi
+            if !check_supervisor(mut c) { return }
+            let old_ir_dr = c.msr & (MSR_IR | MSR_DR | MSR_PR)
+            c.msr = (c.msr & 0xffff0000) | (c.srr1 & 0x0000ff73)
+            c.msr &= MSR_MASK
+            if (c.msr & (MSR_IR | MSR_DR | MSR_PR)) != old_ir_dr {
+                // Keep TLB valid (tags include PR); no flush required.
+            }
+            c.npc = c.srr0 & 0xfffffffc
+        },
+        129 => { set_cr_bit(mut c, crbd, get_cr_bit(c, crba) & (get_cr_bit(c, crbb) ^ 1)) }, // crandc
+        150 => {}, // isync
+        193 => { set_cr_bit(mut c, crbd, get_cr_bit(c, crba) ^ get_cr_bit(c, crbb)) }, // crxor
+        225 => { set_cr_bit(mut c, crbd, (get_cr_bit(c, crba) & get_cr_bit(c, crbb)) ^ 1) }, // crnand
+        257 => { set_cr_bit(mut c, crbd, get_cr_bit(c, crba) & get_cr_bit(c, crbb)) }, // crand
+        289 => { set_cr_bit(mut c, crbd, (get_cr_bit(c, crba) ^ get_cr_bit(c, crbb)) ^ 1) }, // creqv
+        417 => { set_cr_bit(mut c, crbd, get_cr_bit(c, crba) | (get_cr_bit(c, crbb) ^ 1)) }, // crorc
+        449 => { set_cr_bit(mut c, crbd, get_cr_bit(c, crba) | get_cr_bit(c, crbb)) }, // cror
+        528 => {
+            // bcctr[l] (BO bit 2 is ignored; does not decrement CTR)
+            let target = c.ctr & 0xfffffffc
+            if branch_cond_taken(mut c, crbd | 4, crba) {
+                if (insn & 1) != 0 { c.lr = c.npc }
+                c.npc = target
+            }
+        },
+        _ => { take_exception(mut c, EXC_PROGRAM, SRR1_PROG_ILL) },
+    }
+}
+
+priv fn load_string(mut c: Cpu, mut b: Bus, rd_start: u64, ea_start: u32, count: u32) {
+    let reg = rd_start
+    let ea = ea_start
+    let rem = count
+    let shift: u32 = 24
+    let acc: u32 = 0
+    while rem > 0 {
+        let .Some(byte) = mem_read8(mut c, mut b, ea) else { return }
+        acc |= byte << shift
+        ea = std.u32.wrapping_add(ea, 1)
+        rem -= 1
+        if shift == 0 || rem == 0 {
+            c.gpr[reg & 31] = acc
+            reg = (reg + 1) & 31
+            acc = 0
+            shift = 24
+        } else {
+            shift -= 8
+        }
+    }
+}
+
+priv fn store_string(mut c: Cpu, mut b: Bus, rs_start: u64, ea_start: u32, count: u32) {
+    let reg = rs_start
+    let ea = ea_start
+    let rem = count
+    let shift: u32 = 24
+    while rem > 0 {
+        let byte = (c.gpr[reg & 31] >> shift) & 255
+        if !mem_write8(mut c, mut b, ea, byte) { return }
+        ea = std.u32.wrapping_add(ea, 1)
+        rem -= 1
+        if shift == 0 {
+            reg = (reg + 1) & 31
+            shift = 24
+        } else {
+            shift -= 8
+        }
+    }
+}
+
+priv fn exec_op31_power601(mut c: Cpu, mut b: Bus, insn: u32, xo: u32, rd: u64, ra: u64, rb: u64, rc: bool) -> bool {
+    let oe = (insn & 0x400) != 0
+    let xo9 = xo & 511
+    if xo == xo9 || xo == (xo9 | 512) {
+        match xo9 {
+            107 => {
+                // mul (POWER/601): signed 32x32 -> rD = hi, MQ = lo
+                let a = std.u32.cast_signed(c.gpr[ra]).to_i64()
+                let bv = std.u32.cast_signed(c.gpr[rb]).to_i64()
+                let prod = a * bv
+                let hi = ((prod >> 32) & 0xffffffff).to_u32()
+                let lo = (prod & 0xffffffff).to_u32()
+                c.gpr[rd] = hi
+                c.mq = lo
+                if oe {
+                    let sign_ext = if (lo & 0x80000000) != 0 { 0xffffffff } else { 0 }
+                    set_xer_ov(mut c, hi != sign_ext)
+                }
+                if rc { update_cr0(mut c, hi) }
+                return true
+            },
+            264 => {
+                // doz (POWER/601): rD = (rB > rA signed) ? (rB - rA) : 0
+                let sa = std.u32.cast_signed(c.gpr[ra]).to_i64()
+                let sb = std.u32.cast_signed(c.gpr[rb]).to_i64()
+                if sb > sa {
+                    let diff = sb - sa
+                    let res = (diff & 0xffffffff).to_u32()
+                    c.gpr[rd] = res
+                    if oe { set_xer_ov(mut c, diff > 2147483647 || diff < -2147483648) }
+                    if rc { update_cr0(mut c, res) }
+                } else {
+                    c.gpr[rd] = 0
+                    if oe { set_xer_ov(mut c, false) }
+                    if rc { update_cr0(mut c, 0) }
+                }
+                return true
+            },
+            331 => {
+                // div (POWER/601): signed 64-bit (rA || MQ) / rB -> rD = quot, MQ = rem
+                let hi = std.u32.cast_signed(c.gpr[ra]).to_i64()
+                let dividend = (hi << 32) | c.mq.to_i64()
+                let divisor = std.u32.cast_signed(c.gpr[rb]).to_i64()
+                if divisor == 0 || (dividend == std.i64.MIN && divisor == -1) {
+                    c.gpr[rd] = 0
+                    c.mq = 0
+                    if oe { set_xer_ov(mut c, true) }
+                } else {
+                    let q = dividend / divisor
+                    let r = dividend - (q * divisor)
+                    c.gpr[rd] = (q & 0xffffffff).to_u32()
+                    c.mq = (r & 0xffffffff).to_u32()
+                    if oe { set_xer_ov(mut c, q > 2147483647 || q < -2147483648) }
+                }
+                if rc { update_cr0(mut c, c.gpr[rd]) }
+                return true
+            },
+            360 => {
+                // abs (POWER/601)
+                let a = c.gpr[ra]
+                let res = if a == 0x80000000 {
+                    if oe { set_xer_ov(mut c, true) }
+                    0x80000000
+                } else if (a & 0x80000000) != 0 {
+                    if oe { set_xer_ov(mut c, false) }
+                    std.u32.wrapping_neg(a)
+                } else {
+                    if oe { set_xer_ov(mut c, false) }
+                    a
+                }
+                c.gpr[rd] = res
+                if rc { update_cr0(mut c, res) }
+                return true
+            },
+            363 => {
+                // divs (POWER/601): signed 32-bit rA / rB -> rD = quot, MQ = rem
+                let a = std.u32.cast_signed(c.gpr[ra]).to_i64()
+                let bv = std.u32.cast_signed(c.gpr[rb]).to_i64()
+                if bv == 0 || (a == -2147483648 && bv == -1) {
+                    c.gpr[rd] = 0
+                    c.mq = 0
+                    if oe { set_xer_ov(mut c, true) }
+                } else {
+                    let q = a / bv
+                    let r = a - (q * bv)
+                    c.gpr[rd] = (q & 0xffffffff).to_u32()
+                    c.mq = (r & 0xffffffff).to_u32()
+                    if oe { set_xer_ov(mut c, false) }
+                }
+                if rc { update_cr0(mut c, c.gpr[rd]) }
+                return true
+            },
+            488 => {
+                // nabs (POWER/601): -|rA|
+                let a = c.gpr[ra]
+                let res = if (a & 0x80000000) != 0 { a } else { std.u32.wrapping_neg(a) }
+                c.gpr[rd] = res
+                if oe { set_xer_ov(mut c, false) }
+                if rc { update_cr0(mut c, res) }
+                return true
+            },
+            _ => {},
+        }
+    }
+
+    match xo {
+        29 => {
+            // maskg (POWER/601): generate mask from rS[27..31]..rB[27..31]
+            let mb = c.gpr[rd] & 31
+            let me = c.gpr[rb] & 31
+            let m = make_mask(mb, me)
+            c.gpr[ra] = m
+            if rc { update_cr0(mut c, m) }
+            return true
+        },
+        152 => {
+            // slq (POWER/601): rotate left into MQ; rA = rot & mask if sh < 32 else 0
+            let s = c.gpr[rd]
+            let sh = c.gpr[rb] & 63
+            let rot = std.u32.rotate_left(s, sh & 31)
+            c.mq = rot
+            let res: u32 = if sh == 0 { rot } else if sh < 32 { rot & (0xffffffff << sh) } else { 0 }
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        153 => {
+            // sle (POWER/601)
+            let s = c.gpr[rd]
+            let sh = c.gpr[rb] & 31
+            let rot = std.u32.rotate_left(s, sh)
+            let m: u32 = if sh == 0 { 0xffffffff } else { 0xffffffff << sh }
+            c.mq = rot
+            let res = rot & m
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        184 => {
+            // sliq (POWER/601)
+            let s = c.gpr[rd]
+            let sh = rb.to_u32()
+            let rot = std.u32.rotate_left(s, sh)
+            let m: u32 = if sh == 0 { 0xffffffff } else { 0xffffffff << sh }
+            c.mq = rot
+            let res = rot & m
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        216 => {
+            // sllq (POWER/601)
+            let s = c.gpr[rd]
+            let sh = c.gpr[rb] & 63
+            let rot = std.u32.rotate_left(s, sh & 31)
+            let res: u32 = if sh < 32 {
+                let m: u32 = if sh == 0 { 0xffffffff } else { 0xffffffff << sh }
+                (rot & m) | (c.mq & (m ^ 0xffffffff))
+            } else {
+                let sh2 = sh - 32
+                let m2: u32 = if sh2 == 0 { 0xffffffff } else { 0xffffffff << sh2 }
+                c.mq & m2
+            }
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        217 => {
+            // sleq (POWER/601)
+            let s = c.gpr[rd]
+            let sh = c.gpr[rb] & 31
+            let rot = std.u32.rotate_left(s, sh)
+            let m: u32 = if sh == 0 { 0xffffffff } else { 0xffffffff << sh }
+            let res = (rot & m) | (c.mq & (m ^ 0xffffffff))
+            c.mq = rot
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        248 => {
+            // slliq (POWER/601)
+            let s = c.gpr[rd]
+            let sh = rb.to_u32()
+            let rot = std.u32.rotate_left(s, sh)
+            let m: u32 = if sh == 0 { 0xffffffff } else { 0xffffffff << sh }
+            let res = (rot & m) | (c.mq & (m ^ 0xffffffff))
+            c.mq = rot
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        277 => {
+            // lscbx (POWER/601): load string and compare byte indexed
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            let count = c.xer & 0x7f
+            let match_byte = (c.xer >> 8) & 0xff
+            let reg = rd
+            let shift: u32 = 24
+            let acc: u32 = 0
+            let loaded: u32 = 0
+            let found = false
+            while loaded < count {
+                let .Some(byte) = mem_read8(mut c, mut b, std.u32.wrapping_add(ea, loaded)) else { return true }
+                acc |= byte << shift
+                loaded += 1
+                if byte == match_byte {
+                    found = true
+                    c.gpr[reg & 31] = acc
+                    break
+                }
+                if shift == 0 || loaded == count {
+                    c.gpr[reg & 31] = acc
+                    reg = (reg + 1) & 31
+                    acc = 0
+                    shift = 24
+                } else {
+                    shift -= 8
+                }
+            }
+            c.xer = (c.xer & 0xffffff80) | (loaded & 0x7f)
+            if rc {
+                let so: u32 = if (c.xer & XER_SO) != 0 { 1 } else { 0 }
+                set_cr_field(mut c, 0, (if found { 2 } else { 0 }) | so)
+            }
+            return true
+        },
+        531 => {
+            // clcs (POWER/601): Cache Line Compute Size -> 64 bytes on 601
+            c.gpr[rd] = 64
+            if rc { update_cr0(mut c, 64) }
+            return true
+        },
+        537 => {
+            // rrib (POWER/601): rotate right and insert bit
+            let bit = (c.gpr[rd] >> 31) & 1
+            let pos = 31 - (c.gpr[rb] & 31)
+            let mask: u32 = 1 << pos
+            let res = (c.gpr[ra] & (mask ^ 0xffffffff)) | (bit << pos)
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        541 => {
+            // maskir (POWER/601): insert rS into rA under mask rB
+            let m = c.gpr[rb]
+            let res = (c.gpr[rd] & m) | (c.gpr[ra] & (m ^ 0xffffffff))
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        664 => {
+            // srq (POWER/601)
+            let s = c.gpr[rd]
+            let sh = c.gpr[rb] & 63
+            let rot = std.u32.rotate_right(s, sh & 31)
+            c.mq = rot
+            let res: u32 = if sh < 32 {
+                let m: u32 = 0xffffffff >> sh
+                rot & m
+            } else { 0 }
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        665 => {
+            // sre (POWER/601)
+            let s = c.gpr[rd]
+            let sh = c.gpr[rb] & 31
+            let rot = std.u32.rotate_right(s, sh)
+            c.mq = rot
+            let res = rot & (0xffffffff >> sh)
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        696 => {
+            // sriq (POWER/601)
+            let s = c.gpr[rd]
+            let sh = rb.to_u32()
+            let rot = std.u32.rotate_right(s, sh)
+            c.mq = rot
+            let res = rot & (0xffffffff >> sh)
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        728 => {
+            // srlq (POWER/601)
+            let s = c.gpr[rd]
+            let sh = c.gpr[rb] & 63
+            let rot = std.u32.rotate_right(s, sh & 31)
+            let res: u32 = if sh < 32 {
+                let m: u32 = 0xffffffff >> sh
+                (rot & m) | (c.mq & (m ^ 0xffffffff))
+            } else {
+                c.mq & (0xffffffff >> (sh - 32))
+            }
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        729 => {
+            // sreq (POWER/601)
+            let s = c.gpr[rd]
+            let sh = c.gpr[rb] & 31
+            let rot = std.u32.rotate_right(s, sh)
+            let m: u32 = 0xffffffff >> sh
+            let res = (rot & m) | (c.mq & (m ^ 0xffffffff))
+            c.mq = rot
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        760 => {
+            // srliq (POWER/601)
+            let s = c.gpr[rd]
+            let sh = rb.to_u32()
+            let rot = std.u32.rotate_right(s, sh)
+            let m: u32 = 0xffffffff >> sh
+            let res = (rot & m) | (c.mq & (m ^ 0xffffffff))
+            c.mq = rot
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        920 => {
+            // sraq (POWER/601)
+            let s = c.gpr[rd]
+            let sh = c.gpr[rb] & 63
+            let rot = std.u32.rotate_right(s, sh & 31)
+            c.mq = rot
+            let neg = (s & 0x80000000) != 0
+            let res: u32 = if sh == 0 {
+                set_xer_ca(mut c, false)
+                s
+            } else if sh < 32 {
+                let low_mask: u32 = 0xffffffff >> (32 - sh)
+                let top_mask: u32 = (0xffffffff >> sh) ^ 0xffffffff
+                set_xer_ca(mut c, neg && (s & low_mask) != 0)
+                if neg { (s >> sh) | top_mask } else { s >> sh }
+            } else {
+                set_xer_ca(mut c, neg && s != 0)
+                if neg { 0xffffffff } else { 0 }
+            }
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        921 => {
+            // srea (POWER/601)
+            let s = c.gpr[rd]
+            let sh = c.gpr[rb] & 31
+            let rot = std.u32.rotate_right(s, sh)
+            c.mq = rot
+            let neg = (s & 0x80000000) != 0
+            let res: u32 = if sh == 0 {
+                set_xer_ca(mut c, false)
+                s
+            } else {
+                let low_mask: u32 = 0xffffffff >> (32 - sh)
+                let top_mask: u32 = (0xffffffff >> sh) ^ 0xffffffff
+                set_xer_ca(mut c, neg && (s & low_mask) != 0)
+                if neg { (s >> sh) | top_mask } else { s >> sh }
+            }
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        952 => {
+            // sraiq (POWER/601)
+            let s = c.gpr[rd]
+            let sh = rb.to_u32()
+            let rot = std.u32.rotate_right(s, sh)
+            c.mq = rot
+            let neg = (s & 0x80000000) != 0
+            let res: u32 = if sh == 0 {
+                set_xer_ca(mut c, false)
+                s
+            } else {
+                let low_mask: u32 = 0xffffffff >> (32 - sh)
+                let top_mask: u32 = (0xffffffff >> sh) ^ 0xffffffff
+                set_xer_ca(mut c, neg && (s & low_mask) != 0)
+                if neg { (s >> sh) | top_mask } else { s >> sh }
+            }
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+            return true
+        },
+        _ => {},
+    }
+    false
+}
+
+priv fn exec_op31(mut c: Cpu, mut b: Bus, insn: u32) {
+    let xo = (insn >> 1) & 1023
+    let rd = ((insn >> 21) & 31).to_u64()
+    let ra = ((insn >> 16) & 31).to_u64()
+    let rb = ((insn >> 11) & 31).to_u64()
+    let rc = (insn & 1) != 0
+    let oe = (insn & 0x400) != 0
+
+    // XO-form arithmetic (9-bit opcode when OE bit 21 may be set)
+    let xo9 = xo & 511
+    if xo == xo9 || xo == (xo9 | 512) {
+        match xo9 {
+            8 => { c.gpr[rd] = subf_with_flags(mut c, c.gpr[ra], c.gpr[rb], 1, true, oe, rc); return }, // subfc
+            10 => { c.gpr[rd] = add_with_flags(mut c, c.gpr[ra], c.gpr[rb], 0, true, oe, rc); return }, // addc
+            40 => { c.gpr[rd] = subf_with_flags(mut c, c.gpr[ra], c.gpr[rb], 1, false, oe, rc); return }, // subf
+            104 => {
+                // neg
+                c.gpr[rd] = subf_with_flags(mut c, c.gpr[ra], 0, 1, false, oe, rc)
+                return
+            },
+            136 => {
+                // subfe
+                let cin: u32 = if (c.xer & XER_CA) != 0 { 1 } else { 0 }
+                c.gpr[rd] = subf_with_flags(mut c, c.gpr[ra], c.gpr[rb], cin, true, oe, rc)
+                return
+            },
+            138 => {
+                // adde
+                let cin: u32 = if (c.xer & XER_CA) != 0 { 1 } else { 0 }
+                c.gpr[rd] = add_with_flags(mut c, c.gpr[ra], c.gpr[rb], cin, true, oe, rc)
+                return
+            },
+            200 => {
+                // subfze
+                let cin: u32 = if (c.xer & XER_CA) != 0 { 1 } else { 0 }
+                c.gpr[rd] = subf_with_flags(mut c, c.gpr[ra], 0, cin, true, oe, rc)
+                return
+            },
+            202 => {
+                // addze
+                let cin: u32 = if (c.xer & XER_CA) != 0 { 1 } else { 0 }
+                c.gpr[rd] = add_with_flags(mut c, c.gpr[ra], 0, cin, true, oe, rc)
+                return
+            },
+            232 => {
+                // subfme
+                let cin: u32 = if (c.xer & XER_CA) != 0 { 1 } else { 0 }
+                c.gpr[rd] = subf_with_flags(mut c, c.gpr[ra], 0xffffffff, cin, true, oe, rc)
+                return
+            },
+            234 => {
+                // addme
+                let cin: u32 = if (c.xer & XER_CA) != 0 { 1 } else { 0 }
+                c.gpr[rd] = add_with_flags(mut c, c.gpr[ra], 0xffffffff, cin, true, oe, rc)
+                return
+            },
+            235 => {
+                // mullw
+                let a = std.u32.cast_signed(c.gpr[ra]).to_i64()
+                let bv = std.u32.cast_signed(c.gpr[rb]).to_i64()
+                let prod = a * bv
+                let res = (prod & 0xffffffff).to_u32()
+                c.gpr[rd] = res
+                if oe { set_xer_ov(mut c, prod > 2147483647 || prod < -2147483648) }
+                if rc { update_cr0(mut c, res) }
+                return
+            },
+            266 => { c.gpr[rd] = add_with_flags(mut c, c.gpr[ra], c.gpr[rb], 0, false, oe, rc); return }, // add
+            459 => {
+                // divwu
+                let a = c.gpr[ra]
+                let bv = c.gpr[rb]
+                if bv == 0 {
+                    c.gpr[rd] = 0
+                    if oe { set_xer_ov(mut c, true) }
+                } else {
+                    c.gpr[rd] = a / bv
+                    if oe { set_xer_ov(mut c, false) }
+                }
+                if rc { update_cr0(mut c, c.gpr[rd]) }
+                return
+            },
+            491 => {
+                // divw
+                let a = std.u32.cast_signed(c.gpr[ra]).to_i64()
+                let bv = std.u32.cast_signed(c.gpr[rb]).to_i64()
+                if bv == 0 || (a == -2147483648 && bv == -1) {
+                    c.gpr[rd] = if bv == 0 && a < 0 { 0xffffffff } else { 0 }
+                    if oe { set_xer_ov(mut c, true) }
+                } else {
+                    c.gpr[rd] = ((a / bv) & 0xffffffff).to_u32()
+                    if oe { set_xer_ov(mut c, false) }
+                }
+                if rc { update_cr0(mut c, c.gpr[rd]) }
+                return
+            },
+            _ => {},
+        }
+    }
+
+    // Standard X-form / XFX-form opcodes (full 10-bit xo)
+    match xo {
+        0 => { compare_signed(mut c, (rd >> 2) & 7, c.gpr[ra], c.gpr[rb]) }, // cmpw
+        4 => {
+            // tw TO, rA, rB
+            if check_trap(rd.to_u32(), c.gpr[ra], c.gpr[rb]) {
+                take_exception(mut c, EXC_PROGRAM, SRR1_PROG_TRAP)
+            }
+        },
+        11 => {
+            // mulhwu
+            let res = ((c.gpr[ra].to_u64() * c.gpr[rb].to_u64()) >> 32).to_u32()
+            c.gpr[rd] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        19 => { c.gpr[rd] = c.cr }, // mfcr
+        20 => {
+            // lwarx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            if mem_read32(mut c, mut b, ea) is .Some(v) {
+                c.gpr[rd] = v
+                c.reserve_valid = true
+                c.reserve_addr = ea & 0xfffffffc
+            }
+        },
+        23 => {
+            // lwzx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            if mem_read32(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = v }
+        },
+        24 => {
+            // slw
+            let sh = c.gpr[rb] & 63
+            let res: u32 = if sh >= 32 { 0 } else { c.gpr[rd] << sh }
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        26 => {
+            // cntlzw
+            let res = std.u32.leading_zeros(c.gpr[rd])
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        28 => {
+            // and
+            let res = c.gpr[rd] & c.gpr[rb]
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        32 => { compare_unsigned(mut c, (rd >> 2) & 7, c.gpr[ra], c.gpr[rb]) }, // cmplw
+        55 => {
+            // lwzux
+            let ea = std.u32.wrapping_add(c.gpr[ra], c.gpr[rb])
+            if mem_read32(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = v; c.gpr[ra] = ea }
+        },
+        60 => {
+            // andc
+            let res = c.gpr[rd] & (c.gpr[rb] ^ 0xffffffff)
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        75 => {
+            // mulhw
+            let a = std.u32.cast_signed(c.gpr[ra]).to_i64()
+            let bv = std.u32.cast_signed(c.gpr[rb]).to_i64()
+            let res = (((a * bv) >> 32) & 0xffffffff).to_u32()
+            c.gpr[rd] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        83 => {
+            // mfmsr
+            if !check_supervisor(mut c) { return }
+            c.gpr[rd] = c.msr
+        },
+        86 | 54 | 246 | 278 | 470 | 598 | 854 | 982 => {
+            // dcbf / dcbst / dcbtst / dcbt / dcbi / sync / eieio / icbi
+            if xo == 470 && !check_supervisor(mut c) { return }
+        },
+        87 => {
+            // lbzx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            if mem_read8(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = v }
+        },
+        119 => {
+            // lbzux
+            let ea = std.u32.wrapping_add(c.gpr[ra], c.gpr[rb])
+            if mem_read8(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = v; c.gpr[ra] = ea }
+        },
+        124 => {
+            // nor
+            let res = (c.gpr[rd] | c.gpr[rb]) ^ 0xffffffff
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        144 => {
+            // mtcrf CRM, rS
+            let crm = (insn >> 12) & 255
+            let mask: u32 = 0
+            for i in 0..8 {
+                if (crm & (1 << i.to_u32())) != 0 {
+                    mask |= 15 << (i.to_u32() * 4)
+                }
+            }
+            c.cr = (c.cr & (mask ^ 0xffffffff)) | (c.gpr[rd] & mask)
+        },
+        146 => {
+            // mtmsr
+            if !check_supervisor(mut c) { return }
+            c.msr = c.gpr[rd] & MSR_MASK
+        },
+        150 => {
+            // stwcx.
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            let so: u32 = if (c.xer & XER_SO) != 0 { 1 } else { 0 }
+            if c.reserve_valid && c.reserve_addr == (ea & 0xfffffffc) {
+                if mem_write32(mut c, mut b, ea, c.gpr[rd]) {
+                    c.reserve_valid = false
+                    set_cr_field(mut c, 0, 2 | so)
+                }
+            } else {
+                c.reserve_valid = false
+                set_cr_field(mut c, 0, so)
+            }
+        },
+        151 => {
+            // stwx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            let _ = mem_write32(mut c, mut b, ea, c.gpr[rd])
+        },
+        183 => {
+            // stwux
+            let ea = std.u32.wrapping_add(c.gpr[ra], c.gpr[rb])
+            if mem_write32(mut c, mut b, ea, c.gpr[rd]) { c.gpr[ra] = ea }
+        },
+        210 => {
+            // mtsr SR, rS
+            if !check_supervisor(mut c) { return }
+            c.sr[ra & 15] = c.gpr[rd]
+            tlb_flush_all(mut c)
+        },
+        215 => {
+            // stbx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            let _ = mem_write8(mut c, mut b, ea, c.gpr[rd])
+        },
+        242 => {
+            // mtsrin rS, rB
+            if !check_supervisor(mut c) { return }
+            c.sr[(c.gpr[rb] >> 28).to_u64()] = c.gpr[rd]
+            tlb_flush_all(mut c)
+        },
+        247 => {
+            // stbux
+            let ea = std.u32.wrapping_add(c.gpr[ra], c.gpr[rb])
+            if mem_write8(mut c, mut b, ea, c.gpr[rd]) { c.gpr[ra] = ea }
+        },
+        279 => {
+            // lhzx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            if mem_read16(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = v }
+        },
+        284 => {
+            // eqv
+            let res = (c.gpr[rd] ^ c.gpr[rb]) ^ 0xffffffff
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        306 => {
+            // tlbie rB
+            if !check_supervisor(mut c) { return }
+            tlb_flush_all(mut c)
+        },
+        310 => {
+            // eciwx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            if mem_read32(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = v }
+        },
+        311 => {
+            // lhzux
+            let ea = std.u32.wrapping_add(c.gpr[ra], c.gpr[rb])
+            if mem_read16(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = v; c.gpr[ra] = ea }
+        },
+        316 => {
+            // xor
+            let res = c.gpr[rd] ^ c.gpr[rb]
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        339 => {
+            // mfspr rD, SPR
+            let spr = ((rb.to_u32()) << 5) | ra.to_u32()
+            if read_spr(mut c, spr) is .Some(v) { c.gpr[rd] = v }
+        },
+        343 => {
+            // lhax
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            if mem_read16(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = sext16(v) }
+        },
+        375 => {
+            // lhaux
+            let ea = std.u32.wrapping_add(c.gpr[ra], c.gpr[rb])
+            if mem_read16(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = sext16(v); c.gpr[ra] = ea }
+        },
+        407 => {
+            // sthx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            let _ = mem_write16(mut c, mut b, ea, c.gpr[rd])
+        },
+        412 => {
+            // orc
+            let res = c.gpr[rd] | (c.gpr[rb] ^ 0xffffffff)
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        438 => {
+            // ecowx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            let _ = mem_write32(mut c, mut b, ea, c.gpr[rd])
+        },
+        439 => {
+            // sthux
+            let ea = std.u32.wrapping_add(c.gpr[ra], c.gpr[rb])
+            if mem_write16(mut c, mut b, ea, c.gpr[rd]) { c.gpr[ra] = ea }
+        },
+        444 => {
+            // or
+            let res = c.gpr[rd] | c.gpr[rb]
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        467 => {
+            // mtspr SPR, rS
+            let spr = ((rb.to_u32()) << 5) | ra.to_u32()
+            write_spr(mut c, spr, c.gpr[rd])
+        },
+        476 => {
+            // nand
+            let res = (c.gpr[rd] & c.gpr[rb]) ^ 0xffffffff
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        512 => {
+            // mcrxr crfD
+            let val = (c.xer >> 28) & 15
+            set_cr_field(mut c, (rd >> 2) & 7, val)
+            c.xer &= 0x0fffffff
+        },
+        533 => {
+            // lswx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            load_string(mut c, mut b, rd, ea, c.xer & 0x7f)
+        },
+        534 => {
+            // lwbrx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            if mem_read32(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = std.u32.swap_bytes(v) }
+        },
+        535 => {
+            // lfsx
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0); return }
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            if mem_read32(mut c, mut b, ea) is .Some(v) { c.fpr[rd] = s32_to_fpr(v) }
+        },
+        536 => {
+            // srw
+            let sh = c.gpr[rb] & 63
+            let res: u32 = if sh >= 32 { 0 } else { c.gpr[rd] >> sh }
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        567 => {
+            // lfsux
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0); return }
+            let ea = std.u32.wrapping_add(c.gpr[ra], c.gpr[rb])
+            if mem_read32(mut c, mut b, ea) is .Some(v) { c.fpr[rd] = s32_to_fpr(v); c.gpr[ra] = ea }
+        },
+        595 => {
+            // mfsr rD, SR
+            if !check_supervisor(mut c) { return }
+            c.gpr[rd] = c.sr[ra & 15]
+        },
+        597 => {
+            // lswi
+            let ea = ea_ra_or_zero(c, ra)
+            let nb: u32 = if rb == 0 { 32 } else { rb.to_u32() }
+            load_string(mut c, mut b, rd, ea, nb)
+        },
+        599 => {
+            // lfdx
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0); return }
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            if mem_read64(mut c, mut b, ea) is .Some(v) { c.fpr[rd] = v }
+        },
+        631 => {
+            // lfdux
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0); return }
+            let ea = std.u32.wrapping_add(c.gpr[ra], c.gpr[rb])
+            if mem_read64(mut c, mut b, ea) is .Some(v) { c.fpr[rd] = v; c.gpr[ra] = ea }
+        },
+        659 => {
+            // mfsrin rD, rB
+            if !check_supervisor(mut c) { return }
+            c.gpr[rd] = c.sr[(c.gpr[rb] >> 28).to_u64()]
+        },
+        661 => {
+            // stswx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            store_string(mut c, mut b, rd, ea, c.xer & 0x7f)
+        },
+        662 => {
+            // stwbrx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            let _ = mem_write32(mut c, mut b, ea, std.u32.swap_bytes(c.gpr[rd]))
+        },
+        663 => {
+            // stfsx
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0); return }
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            let _ = mem_write32(mut c, mut b, ea, fpr_to_s32(c.fpr[rd]))
+        },
+        695 => {
+            // stfsux
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0); return }
+            let ea = std.u32.wrapping_add(c.gpr[ra], c.gpr[rb])
+            if mem_write32(mut c, mut b, ea, fpr_to_s32(c.fpr[rd])) { c.gpr[ra] = ea }
+        },
+        725 => {
+            // stswi
+            let ea = ea_ra_or_zero(c, ra)
+            let nb: u32 = if rb == 0 { 32 } else { rb.to_u32() }
+            store_string(mut c, mut b, rd, ea, nb)
+        },
+        727 => {
+            // stfdx
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0); return }
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            let _ = mem_write64(mut c, mut b, ea, c.fpr[rd])
+        },
+        759 => {
+            // stfdux
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0); return }
+            let ea = std.u32.wrapping_add(c.gpr[ra], c.gpr[rb])
+            if mem_write64(mut c, mut b, ea, c.fpr[rd]) { c.gpr[ra] = ea }
+        },
+        790 => {
+            // lhbrx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            if mem_read16(mut c, mut b, ea) is .Some(v) {
+                c.gpr[rd] = ((v & 0xff) << 8) | ((v >> 8) & 0xff)
+            }
+        },
+        792 => {
+            // sraw
+            let s = c.gpr[rd]
+            let sh = c.gpr[rb] & 63
+            let neg = (s & 0x80000000) != 0
+            let res: u32 = if sh == 0 {
+                set_xer_ca(mut c, false)
+                s
+            } else if sh < 32 {
+                let low_mask: u32 = 0xffffffff >> (32 - sh)
+                let top_mask: u32 = (0xffffffff >> sh) ^ 0xffffffff
+                set_xer_ca(mut c, neg && (s & low_mask) != 0)
+                if neg { (s >> sh) | top_mask } else { s >> sh }
+            } else {
+                set_xer_ca(mut c, neg && s != 0)
+                if neg { 0xffffffff } else { 0 }
+            }
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        824 => {
+            // srawi
+            let s = c.gpr[rd]
+            let sh = rb.to_u32()
+            let neg = (s & 0x80000000) != 0
+            let res: u32 = if sh == 0 {
+                set_xer_ca(mut c, false)
+                s
+            } else {
+                let low_mask: u32 = 0xffffffff >> (32 - sh)
+                let top_mask: u32 = (0xffffffff >> sh) ^ 0xffffffff
+                set_xer_ca(mut c, neg && (s & low_mask) != 0)
+                if neg { (s >> sh) | top_mask } else { s >> sh }
+            }
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        918 => {
+            // sthbrx
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
+            let v = c.gpr[rd]
+            let _ = mem_write16(mut c, mut b, ea, ((v & 0xff) << 8) | ((v >> 8) & 0xff))
+        },
+        922 => {
+            // extsh
+            let res = sext16(c.gpr[rd])
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        954 => {
+            // extsb
+            let res = sext8(c.gpr[rd])
+            c.gpr[ra] = res
+            if rc { update_cr0(mut c, res) }
+        },
+        1014 => {
+            // dcbz: zero 32-byte cache line containing EA
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb]) & 0xffffffe0
+            for off in 0..8 {
+                if !mem_write32(mut c, mut b, ea | (off.to_u32() << 2), 0) { return }
+            }
+        },
+        _ => {
+            if !exec_op31_power601(mut c, mut b, insn, xo, rd, ra, rb, rc) {
+                take_exception(mut c, EXC_PROGRAM, SRR1_PROG_ILL)
+            }
+        },
+    }
+}
+
+priv fn advance_timers(mut c: Cpu, mut b: Bus) {
+    b.cycles += 1
+    // PowerPC 601 RTCL ticks in 128ns increments (rollover at 1,000,000,000 ns -> RTCU += 1).
+    let next_rtcl = c.rtcl + 128
+    if next_rtcl >= 1000000000 {
+        c.rtcl = next_rtcl - 1000000000
+        c.rtcu = std.u32.wrapping_add(c.rtcu, 1)
+    } else {
+        c.rtcl = next_rtcl
+    }
+    // Decrementer: MSB 0 -> 1 transition latches pending decrementer exception.
+    let old_dec = c.dec
+    let new_dec = std.u32.wrapping_sub(old_dec, 1)
+    c.dec = new_dec
+    if (old_dec & 0x80000000) == 0 && (new_dec & 0x80000000) != 0 {
+        c.dec_pending = true
+    }
+    if b.is_pdm && (b.cycles & 63) == 0 {
+        b.irq_pending = pdm_sync(mut b.pdm, b.cycles)
+    }
+}
+
+pub fn step(mut c: Cpu, mut b: Bus) {
+    c.exception_taken = false
+    // Asynchronous interrupts when MSR[EE] = 1 (External has priority over Decrementer).
+    if (c.msr & MSR_EE) != 0 {
+        if b.irq_pending {
+            c.npc = c.pc
+            take_exception(mut c, EXC_EXT, 0)
+            c.pc = c.npc
+            return
+        }
+        if c.dec_pending {
+            c.dec_pending = false
+            c.npc = c.pc
+            take_exception(mut c, EXC_DEC, 0)
+            c.pc = c.npc
+            return
+        }
+    }
+
+    let .Some(insn) = fetch_insn(mut c, mut b, c.pc) else {
+        c.pc = c.npc
+        return
+    }
+    c.npc = std.u32.wrapping_add(c.pc, 4)
+
+    let op = insn >> 26
+    let rd = ((insn >> 21) & 31).to_u64()
+    let ra = ((insn >> 16) & 31).to_u64()
+    let simm = sext16(insn & 0xffff)
+    let uimm = insn & 0xffff
+
+    match op {
+        3 => {
+            // twi TO, rA, SIMM
+            if check_trap(rd.to_u32(), c.gpr[ra], simm) {
+                take_exception(mut c, EXC_PROGRAM, SRR1_PROG_TRAP)
+            }
+        },
+        7 => {
+            // mulli
+            c.gpr[rd] = std.u32.wrapping_mul(c.gpr[ra], simm)
+        },
+        8 => {
+            // subfic
+            c.gpr[rd] = subf_with_flags(mut c, c.gpr[ra], simm, 1, true, false, false)
+        },
+        9 => {
+            // dozi (POWER/601): rD = (SIMM > rA signed) ? (SIMM - rA) : 0
+            let sa = std.u32.cast_signed(c.gpr[ra]).to_i64()
+            let sb = std.u32.cast_signed(simm).to_i64()
+            c.gpr[rd] = if sb > sa { ((sb - sa) & 0xffffffff).to_u32() } else { 0 }
+        },
+        10 => { compare_unsigned(mut c, (rd >> 2) & 7, c.gpr[ra], uimm) }, // cmpli
+        11 => { compare_signed(mut c, (rd >> 2) & 7, c.gpr[ra], simm) }, // cmpi
+        12 => { c.gpr[rd] = add_with_flags(mut c, c.gpr[ra], simm, 0, true, false, false) }, // addic
+        13 => { c.gpr[rd] = add_with_flags(mut c, c.gpr[ra], simm, 0, true, false, true) }, // addic.
+        14 => { c.gpr[rd] = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm) }, // addi / li
+        15 => { c.gpr[rd] = std.u32.wrapping_add(ea_ra_or_zero(c, ra), uimm << 16) }, // addis / lis
+        16 => {
+            // bc[l][a]
+            let bd = sext16(insn & 0xfffc)
+            if branch_cond_taken(mut c, rd.to_u32(), ra.to_u32()) {
+                if (insn & 1) != 0 { c.lr = c.npc }
+                c.npc = if (insn & 2) != 0 { bd } else { std.u32.wrapping_add(c.pc, bd) }
+            }
+        },
+        17 => {
+            // sc (System Call)
+            take_exception(mut c, EXC_SC, 0)
+        },
+        18 => {
+            // b[l][a]
+            let li_raw = insn & 0x03fffffc
+            let li = if (li_raw & 0x02000000) != 0 { li_raw | 0xfc000000 } else { li_raw }
+            if (insn & 1) != 0 { c.lr = c.npc }
+            c.npc = if (insn & 2) != 0 { li } else { std.u32.wrapping_add(c.pc, li) }
+        },
+        19 => { exec_op19(mut c, insn) },
+        20 => {
+            // rlwimi
+            let sh = (insn >> 11) & 31
+            let mb = (insn >> 6) & 31
+            let me = (insn >> 1) & 31
+            let r = std.u32.rotate_left(c.gpr[rd], sh)
+            let m = make_mask(mb, me)
+            let res = (r & m) | (c.gpr[ra] & (m ^ 0xffffffff))
+            c.gpr[ra] = res
+            if (insn & 1) != 0 { update_cr0(mut c, res) }
+        },
+        21 => {
+            // rlwinm
+            let sh = (insn >> 11) & 31
+            let mb = (insn >> 6) & 31
+            let me = (insn >> 1) & 31
+            let r = std.u32.rotate_left(c.gpr[rd], sh)
+            let res = r & make_mask(mb, me)
+            c.gpr[ra] = res
+            if (insn & 1) != 0 { update_cr0(mut c, res) }
+        },
+        22 => {
+            // rlmi (POWER/601): rotate left by rB[27..31] then mask insert
+            let sh = c.gpr[((insn >> 11) & 31).to_u64()] & 31
+            let mb = (insn >> 6) & 31
+            let me = (insn >> 1) & 31
+            let r = std.u32.rotate_left(c.gpr[rd], sh)
+            let m = make_mask(mb, me)
+            let res = (r & m) | (c.gpr[ra] & (m ^ 0xffffffff))
+            c.gpr[ra] = res
+            if (insn & 1) != 0 { update_cr0(mut c, res) }
+        },
+        23 => {
+            // rlwnm
+            let sh = c.gpr[((insn >> 11) & 31).to_u64()] & 31
+            let mb = (insn >> 6) & 31
+            let me = (insn >> 1) & 31
+            let res = std.u32.rotate_left(c.gpr[rd], sh) & make_mask(mb, me)
+            c.gpr[ra] = res
+            if (insn & 1) != 0 { update_cr0(mut c, res) }
+        },
+        24 => { c.gpr[ra] = c.gpr[rd] | uimm }, // ori
+        25 => { c.gpr[ra] = c.gpr[rd] | (uimm << 16) }, // oris
+        26 => { c.gpr[ra] = c.gpr[rd] ^ uimm }, // xori
+        27 => { c.gpr[ra] = c.gpr[rd] ^ (uimm << 16) }, // xoris
+        28 => { let res = c.gpr[rd] & uimm; c.gpr[ra] = res; update_cr0(mut c, res) }, // andi.
+        29 => { let res = c.gpr[rd] & (uimm << 16); c.gpr[ra] = res; update_cr0(mut c, res) }, // andis.
+        31 => { exec_op31(mut c, mut b, insn) },
+        32 => {
+            // lwz
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm)
+            if mem_read32(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = v }
+        },
+        33 => {
+            // lwzu
+            let ea = std.u32.wrapping_add(c.gpr[ra], simm)
+            if mem_read32(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = v; c.gpr[ra] = ea }
+        },
+        34 => {
+            // lbz
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm)
+            if mem_read8(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = v }
+        },
+        35 => {
+            // lbzu
+            let ea = std.u32.wrapping_add(c.gpr[ra], simm)
+            if mem_read8(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = v; c.gpr[ra] = ea }
+        },
+        36 => {
+            // stw
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm)
+            let _ = mem_write32(mut c, mut b, ea, c.gpr[rd])
+        },
+        37 => {
+            // stwu
+            let ea = std.u32.wrapping_add(c.gpr[ra], simm)
+            if mem_write32(mut c, mut b, ea, c.gpr[rd]) { c.gpr[ra] = ea }
+        },
+        38 => {
+            // stb
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm)
+            let _ = mem_write8(mut c, mut b, ea, c.gpr[rd])
+        },
+        39 => {
+            // stbu
+            let ea = std.u32.wrapping_add(c.gpr[ra], simm)
+            if mem_write8(mut c, mut b, ea, c.gpr[rd]) { c.gpr[ra] = ea }
+        },
+        40 => {
+            // lhz
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm)
+            if mem_read16(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = v }
+        },
+        41 => {
+            // lhzu
+            let ea = std.u32.wrapping_add(c.gpr[ra], simm)
+            if mem_read16(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = v; c.gpr[ra] = ea }
+        },
+        42 => {
+            // lha
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm)
+            if mem_read16(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = sext16(v) }
+        },
+        43 => {
+            // lhau
+            let ea = std.u32.wrapping_add(c.gpr[ra], simm)
+            if mem_read16(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = sext16(v); c.gpr[ra] = ea }
+        },
+        44 => {
+            // sth
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm)
+            let _ = mem_write16(mut c, mut b, ea, c.gpr[rd])
+        },
+        45 => {
+            // sthu
+            let ea = std.u32.wrapping_add(c.gpr[ra], simm)
+            if mem_write16(mut c, mut b, ea, c.gpr[rd]) { c.gpr[ra] = ea }
+        },
+        46 => {
+            // lmw
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm)
+            for r in rd..32 {
+                let .Some(v) = mem_read32(mut c, mut b, ea) else { break }
+                c.gpr[r] = v
+                ea = std.u32.wrapping_add(ea, 4)
+            }
+        },
+        47 => {
+            // stmw
+            let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm)
+            for r in rd..32 {
+                if !mem_write32(mut c, mut b, ea, c.gpr[r]) { break }
+                ea = std.u32.wrapping_add(ea, 4)
+            }
+        },
+        48 => {
+            // lfs
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0) }
+            else {
+                let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm)
+                if mem_read32(mut c, mut b, ea) is .Some(v) { c.fpr[rd] = s32_to_fpr(v) }
+            }
+        },
+        49 => {
+            // lfsu
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0) }
+            else {
+                let ea = std.u32.wrapping_add(c.gpr[ra], simm)
+                if mem_read32(mut c, mut b, ea) is .Some(v) { c.fpr[rd] = s32_to_fpr(v); c.gpr[ra] = ea }
+            }
+        },
+        50 => {
+            // lfd
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0) }
+            else {
+                let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm)
+                if mem_read64(mut c, mut b, ea) is .Some(v) { c.fpr[rd] = v }
+            }
+        },
+        51 => {
+            // lfdu
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0) }
+            else {
+                let ea = std.u32.wrapping_add(c.gpr[ra], simm)
+                if mem_read64(mut c, mut b, ea) is .Some(v) { c.fpr[rd] = v; c.gpr[ra] = ea }
+            }
+        },
+        52 => {
+            // stfs
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0) }
+            else {
+                let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm)
+                let _ = mem_write32(mut c, mut b, ea, fpr_to_s32(c.fpr[rd]))
+            }
+        },
+        53 => {
+            // stfsu
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0) }
+            else {
+                let ea = std.u32.wrapping_add(c.gpr[ra], simm)
+                if mem_write32(mut c, mut b, ea, fpr_to_s32(c.fpr[rd])) { c.gpr[ra] = ea }
+            }
+        },
+        54 => {
+            // stfd
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0) }
+            else {
+                let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm)
+                let _ = mem_write64(mut c, mut b, ea, c.fpr[rd])
+            }
+        },
+        55 => {
+            // stfdu
+            if (c.msr & MSR_FP) == 0 { take_exception(mut c, EXC_FP_UNAVAIL, 0) }
+            else {
+                let ea = std.u32.wrapping_add(c.gpr[ra], simm)
+                if mem_write64(mut c, mut b, ea, c.fpr[rd]) { c.gpr[ra] = ea }
+            }
+        },
+        59 => { exec_fp_single(mut c, insn) },
+        63 => { exec_fp_double(mut c, insn) },
+        _ => { take_exception(mut c, EXC_PROGRAM, SRR1_PROG_ILL) },
+    }
+
+    let trace = !c.exception_taken && (c.msr & MSR_SE) != 0 && op != 17
+    c.pc = c.npc
+    if trace {
+        take_exception(mut c, EXC_TRACE, 0)
+        c.pc = c.npc
+    }
+    advance_timers(mut c, mut b)
+}
+
+pub fn run(mut c: Cpu, mut b: Bus, steps: u64) {
+    for _ in 0..steps {
+        step(mut c, mut b)
+    }
+}

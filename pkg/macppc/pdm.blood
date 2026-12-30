@@ -1,0 +1,837 @@
+namespace macppc
+
+// Clean-room PDM (Power Macintosh 6100 / 7100 / 8100) motherboard hardware:
+// - HMC (High-speed Memory Controller) 35-bit serial configuration register (0x50F40000)
+// - AMIC (Apple Memory & I/O Controller): VIA1+CUDA, VIA2/Slot/DMA IRQ controller,
+//   DMA base & channel control, Ariel II RAMDAC, and DRAM video (0x00000000)
+// - Reuses macplus (SCC, SWIM3/IWM, SCSI, ADB) and mac30 (CUDA, NCR 53C96 ESP)
+// - MACE Ethernet stub/PROM, AWACS audio registers, and PDM machine ID (0x5FFFFFFC)
+
+@derive(Copy, std.Eq)
+pub enum Model {
+    PowerMac6100,
+    PowerMac7100,
+    PowerMac8100,
+}
+
+pub struct Pdm {
+    model: Model = .PowerMac6100,
+    // HMC serial config shift register (0x50F40000)
+    hmc_reg: u64 = 0,
+    hmc_bit: u64 = 0,
+    // VIA1 registers (0x50F00000, stride 0x200) wired to CUDA
+    via1_out_b: u64 = 0x38,
+    via1_out_a: u64 = 0,
+    via1_dir_b: u64 = 0,
+    via1_dir_a: u64 = 0,
+    via1_t1c: u64 = 0xffff,
+    via1_t1l: u64 = 0xffff,
+    via1_t2c: u64 = 0xffff,
+    via1_t2l: u64 = 0xffff,
+    via1_sr: u64 = 0,
+    via1_acr: u64 = 0,
+    via1_pcr: u64 = 0,
+    via1_ifr: u64 = 0,
+    via1_ier: u64 = 0,
+    via1_t1_running: bool = false,
+    via1_t2_running: bool = false,
+    via1_last_cycle: u64 = 0,
+    // AMIC VIA2 / interrupt controller (0x50F26000 & 0x50F2A000)
+    via2_buf_b: u32 = 0x08,
+    via2_ifr: u32 = 0,
+    via2_ier: u32 = 0,
+    slot_ifr: u32 = 0,
+    slot_ier: u32 = 0,
+    dma_ifr0: u32 = 0,
+    dma_ifr1: u32 = 0,
+    amic_irq_ctrl: u32 = 0,
+    amic_irq_levels: u32 = 0,
+    amic_irq_latched: u32 = 0,
+    amic_cpu_irq: bool = false,
+    // AMIC Video & Ariel II RAMDAC (0x50F24000, 0x50F28000)
+    ariel_addr: u64 = 0,
+    ariel_comp: u64 = 0,
+    ariel_ctrl: u32 = 0,
+    ariel_key: u32 = 0,
+    clut: [u8; 768] = [0; 768],
+    video_mode: u32 = 0x9f,
+    video_depth: u32 = 0,
+    video_sense: u32 = 8,
+    video_vbl_ctrl: u32 = 0,
+    video_last_vbl: u64 = 0,
+    monitor_inches: u64 = 13,
+    // AMIC DMA registers (0x50F31000, 0x50F32000)
+    dma_base: u32 = 0,
+    scsi0_dma_addr: u32 = 0,
+    scsi1_dma_addr: u32 = 0,
+    scsi0_dma_ctrl: u32 = 0,
+    scsi1_dma_ctrl: u32 = 0,
+    dma_ctrl: [u32; 64] = [0; 64],
+    // AWACS audio registers (0x50F14000)
+    awacs_ctrl: [u32; 16] = [0; 16],
+    awacs_codec: [u32; 8] = [0; 8],
+    // MACE Ethernet registers (0x50F0A000) & PROM (0x50F08000)
+    mace_regs: [u8; 32] = [0; 32],
+    // SWIM3 floppy controller registers (0x50F16000, stride 0x200)
+    swim3_regs: [u8; 16] = [0; 16],
+    // Bart NuBus controller (0x50F80000)
+    bart_regs: [u32; 64] = [0; 64],
+    // Reused classic Mac I/O devices
+    cuda: mac30.Egret = mac30.new_cuda(),
+    adb: macplus.Adb = macplus.Adb {},
+    keys: Vec<u8> = [],
+    key_index: u64 = 0,
+    scc: macplus.Scc = macplus.new_scc(),
+    esp: mac30.Esp = mac30.Esp {},
+    esp1: mac30.Esp = mac30.Esp {},
+    scsi: macplus.Scsi = macplus.Scsi {},
+    scsi1: macplus.Scsi = macplus.Scsi {},
+    iwm: macplus.Iwm = macplus.Iwm {},
+    swim: macplus.Swim = macplus.Swim {},
+    drive: macplus.Drive = macplus.Drive { media: [], superdrive: true },
+    // Diagnostic trace for unmapped/notable I/O
+    last_io_addr: u32 = 0,
+    io_hits: u64 = 0,
+}
+
+pub fn new_pdm(model: Model, ram_bytes: u64) -> Pdm {
+    let p = Pdm {
+        model,
+        cuda: mac30.new_cuda(),
+        scc: macplus.new_scc(),
+    }
+    // Default white (0xFE) and black (0xFF) until ROM loads Ariel II CLUT
+    p.clut[0xfe * 3] = 255
+    p.clut[0xfe * 3 + 1] = 255
+    p.clut[0xfe * 3 + 2] = 255
+    p.clut[0xff * 3] = 0
+    p.clut[0xff * 3 + 1] = 0
+    p.clut[0xff * 3 + 2] = 0
+    // HMC initial config reflecting installed RAM size
+    p.hmc_reg = if ram_bytes >= 16777216 { 0x0000000100000000 } else { 0 }
+    // MACE chip ID (Am79C940): reg 14 = 0x40, reg 15 = 0x09
+    p.mace_regs[14] = 0x40
+    p.mace_regs[15] = 0x09
+    // AWACS default codec status (ready, revision 2)
+    p.awacs_ctrl[0] = 0x00000000
+    p
+}
+
+priv fn pdm_machine_id(m: Model) -> u32 {
+    match m {
+        .PowerMac6100 => 0xa55a3011,
+        .PowerMac7100 => 0xa55a3012,
+        .PowerMac8100 => 0xa55a3013,
+    }
+}
+
+priv fn pdm_via1_sync(mut p: Pdm, cycles: u64) {
+    // 60 MHz PPC 601 -> ~783.36 kHz VIA1 clock (~76 cycles per VIA tick; scale gently for smooth timing)
+    let elapsed = (cycles - p.via1_last_cycle) / 16
+    if elapsed == 0 { return }
+    p.via1_last_cycle += elapsed * 16
+    if p.via1_t1_running {
+        if elapsed > p.via1_t1c {
+            p.via1_ifr |= 0x40
+            if (p.via1_acr & 0x40) != 0 {
+                let period = p.via1_t1l + 2
+                let rem = (elapsed - p.via1_t1c - 1) % period
+                p.via1_t1c = if rem > p.via1_t1l { 0 } else { p.via1_t1l - rem }
+            } else {
+                p.via1_t1_running = false
+                p.via1_t1c = (p.via1_t1c + 0x10000 - (elapsed & 0xffff)) & 0xffff
+            }
+        } else {
+            p.via1_t1c -= elapsed
+        }
+    }
+    if p.via1_t2_running && (p.via1_acr & 0x20) == 0 {
+        if elapsed > p.via1_t2c {
+            p.via1_ifr |= 0x20
+            p.via1_t2_running = false
+            p.via1_t2c = (p.via1_t2c + 0x10000 - (elapsed & 0xffff)) & 0xffff
+        } else {
+            p.via1_t2c -= elapsed
+        }
+    }
+}
+
+priv fn pdm_via1_read(mut p: Pdm, reg: u64, cycles: u64) -> u32 {
+    pdm_via1_sync(mut p, cycles)
+    mac30.egret_sync(mut p.cuda, mut p.via1_sr, mut p.via1_ifr, mut p.adb, mut p.keys, mut p.key_index, cycles)
+    let val: u64 = match reg {
+        0 => {
+            // Port B: CUDA handshake inputs on bits 3..5
+            let inputs = mac30.egret_port_b_inputs(p.cuda)
+            (p.via1_out_b & p.via1_dir_b) | (inputs & (255 ^ p.via1_dir_b))
+        },
+        1 | 15 => {
+            if reg == 1 { p.via1_ifr &= 255 ^ 3 }
+            (p.via1_out_a & p.via1_dir_a) | (0x7f & (255 ^ p.via1_dir_a))
+        },
+        2 => p.via1_dir_b,
+        3 => p.via1_dir_a,
+        4 => { p.via1_ifr &= 255 ^ 0x40; p.via1_t1c & 255 },
+        5 => (p.via1_t1c >> 8) & 255,
+        6 => p.via1_t1l & 255,
+        7 => (p.via1_t1l >> 8) & 255,
+        8 => { p.via1_ifr &= 255 ^ 0x20; p.via1_t2c & 255 },
+        9 => (p.via1_t2c >> 8) & 255,
+        10 => { p.via1_ifr &= 255 ^ 4; p.via1_sr & 255 },
+        11 => p.via1_acr & 255,
+        12 => p.via1_pcr & 255,
+        13 => {
+            let active = (p.via1_ifr & p.via1_ier & 0x7f) != 0
+            (p.via1_ifr & 0x7f) | (if active { 0x80 } else { 0 })
+        },
+        14 => (p.via1_ier & 0x7f) | 0x80,
+        _ => 0,
+    }
+    (val & 255).to_u32()
+}
+
+priv fn pdm_via1_write(mut p: Pdm, reg: u64, byte: u64, cycles: u64) {
+    pdm_via1_sync(mut p, cycles)
+    mac30.egret_sync(mut p.cuda, mut p.via1_sr, mut p.via1_ifr, mut p.adb, mut p.keys, mut p.key_index, cycles)
+    let v = byte & 255
+    match reg {
+        0 => {
+            p.via1_out_b = v
+            let pins = (p.via1_out_b & p.via1_dir_b) | (mac30.egret_port_b_inputs(p.cuda) & (255 ^ p.via1_dir_b))
+            mac30.egret_port_b_write(mut p.cuda, pins, p.via1_acr, p.via1_sr, mut p.adb, mut p.keys, mut p.key_index, cycles)
+        },
+        1 | 15 => {
+            if reg == 1 { p.via1_ifr &= 255 ^ 3 }
+            p.via1_out_a = v
+        },
+        2 => {
+            p.via1_dir_b = v
+            let pins = (p.via1_out_b & p.via1_dir_b) | (mac30.egret_port_b_inputs(p.cuda) & (255 ^ p.via1_dir_b))
+            mac30.egret_port_b_write(mut p.cuda, pins, p.via1_acr, p.via1_sr, mut p.adb, mut p.keys, mut p.key_index, cycles)
+        },
+        3 => { p.via1_dir_a = v },
+        4 | 6 => { p.via1_t1l = (p.via1_t1l & 0xff00) | v },
+        5 => {
+            p.via1_t1l = (p.via1_t1l & 0xff) | (v << 8)
+            p.via1_t1c = p.via1_t1l
+            p.via1_t1_running = true
+            p.via1_ifr &= 255 ^ 0x40
+        },
+        7 => { p.via1_t1l = (p.via1_t1l & 0xff) | (v << 8); p.via1_ifr &= 255 ^ 0x40 },
+        8 => { p.via1_t2l = (p.via1_t2l & 0xff00) | v },
+        9 => {
+            p.via1_t2l = (p.via1_t2l & 0xff) | (v << 8)
+            p.via1_t2c = p.via1_t2l
+            p.via1_t2_running = true
+            p.via1_ifr &= 255 ^ 0x20
+        },
+        10 => {
+            p.via1_sr = v
+            p.via1_ifr &= 255 ^ 4
+            let pins = (p.via1_out_b & p.via1_dir_b) | (mac30.egret_port_b_inputs(p.cuda) & (255 ^ p.via1_dir_b))
+            mac30.egret_port_b_write(mut p.cuda, pins, p.via1_acr, p.via1_sr, mut p.adb, mut p.keys, mut p.key_index, cycles)
+        },
+        11 => { p.via1_acr = v },
+        12 => { p.via1_pcr = v },
+        13 => { p.via1_ifr &= 255 ^ (v & 0x7f) },
+        14 => {
+            if (v & 0x80) != 0 { p.via1_ier |= v & 0x7f }
+            else { p.via1_ier &= 255 ^ (v & 0x7f) }
+        },
+        _ => {},
+    }
+}
+
+priv fn pdm_monitor_sense(p: Pdm, mon_id: u32) -> u32 {
+    // Sonora/AMIC monitor sense protocol: 13" 640x480 RGB = 6, 16" 832x624 = 2.
+    let sense: u32 = if p.monitor_inches == 16 { 2 } else { 6 }
+    let res = if (mon_id & 8) == 0 { sense & (mon_id & 7) } else { sense }
+    (mon_id & 15) | ((res & 7) << 4)
+}
+
+pub fn pdm_update_irq(mut p: Pdm) -> bool {
+    if p.esp.drq { p.via2_ifr |= 0x01 } else { p.via2_ifr &= 0x7f ^ 0x01 }
+    if p.esp.irq { p.via2_ifr |= 0x08 } else { p.via2_ifr &= 0x7f ^ 0x08 }
+    if p.esp1.drq { p.via2_ifr |= 0x04 } else { p.via2_ifr &= 0x7f ^ 0x04 }
+    if p.esp1.irq { p.via2_ifr |= 0x40 } else { p.via2_ifr &= 0x7f ^ 0x40 }
+    let via1_irq = (p.via1_ifr & p.via1_ier & 0x7f) != 0
+    let slot_irq = (p.slot_ifr & p.slot_ier & 0x7f) != 0
+    if slot_irq { p.via2_ifr |= 0x02 } else { p.via2_ifr &= 0x7f ^ 0x02 }
+    let via2_irq = (p.via2_ifr & p.via2_ier & 0x7f) != 0
+    let scc_irq = macplus.scc_irq_active(p.scc)
+    let levels: u32 = (if via1_irq { 1 } else { 0 })
+        | (if via2_irq { 2 } else { 0 })
+        | (if scc_irq { 4 } else { 0 })
+    p.amic_irq_levels = levels
+    if (p.amic_irq_ctrl & 0x40) != 0 {
+        // AMIC Mode 1: assert CPU INT# on ANY level transition (both 0->1 and 1->0)
+        // so Apple's Nanokernel updates the 68k emulator's pending IPL both up and down to 0.
+        if levels != p.amic_irq_latched {
+            p.amic_cpu_irq = true
+        }
+    } else {
+        p.amic_cpu_irq = levels != 0
+    }
+    p.amic_cpu_irq
+}
+
+pub fn pdm_sync(mut p: Pdm, cycles: u64) -> bool {
+    pdm_via1_sync(mut p, cycles)
+    mac30.egret_sync(mut p.cuda, mut p.via1_sr, mut p.via1_ifr, mut p.adb, mut p.keys, mut p.key_index, cycles)
+    macplus.scc_sync(mut p.scc, cycles)
+    // 60 Hz VBL tick (~250,000 instruction cycles per frame at emulated rate)
+    if cycles >= p.video_last_vbl + 250000 {
+        p.video_last_vbl = cycles
+        p.via1_ifr |= 0x02 // VIA1 CA1 60Hz VBL
+        p.slot_ifr |= 0x40 // AMIC onboard video VBL slot bit
+    }
+    pdm_update_irq(mut p)
+}
+
+pub fn pdm_read8(mut p: Pdm, pa: u32, cycles: u64) -> u32 {
+    p.last_io_addr = pa
+    p.io_hits += 1
+    // PDM Machine ID register (0x5FFFFFFC..0x5FFFFFFF)
+    if pa >= 0x5ffffffc {
+        let id = pdm_machine_id(p.model)
+        let shift = (3 - (pa & 3)) * 8
+        return (id >> shift) & 255
+    }
+    if pa < 0x50f00000 || pa >= 0x51000000 {
+        return 0
+    }
+    let off = pa - 0x50f00000
+    // VIA1 (0x00000..0x01FFF)
+    if off < 0x02000 {
+        return pdm_via1_read(mut p, ((off >> 9) & 15).to_u64(), cycles)
+    }
+    // SCC (0x04000..0x05FFF)
+    if off >= 0x04000 && off < 0x06000 {
+        return (macplus.scc_access(mut p.scc, off.to_u64(), false, 0) & 255).to_u32()
+    }
+    // MACE Ethernet Address PROM (0x08000..0x09FFF): 6-byte Apple OUI 08:00:07:61:00:01
+    if off >= 0x08000 && off < 0x0a000 {
+        let idx = (off >> 4) & 7
+        return match idx {
+            0 => 0x10, // bit-reversed 0x08
+            1 => 0x00,
+            2 => 0xe0, // bit-reversed 0x07
+            3 => 0x86, // bit-reversed 0x61
+            4 => 0x00,
+            5 => 0x80, // bit-reversed 0x01
+            6 => 0x76, // checksum byte
+            _ => 0x00,
+        }
+    }
+    // MACE Ethernet Controller (0x0A000..0x0BFFF)
+    if off >= 0x0a000 && off < 0x0c000 {
+        let reg = ((off >> 4) & 31).to_u64()
+        return p.mace_regs[reg].to_u32()
+    }
+    // NCR 53C94/53C96 ESP SCSI channel 0 (0x10000 regs, 0x10100 DACK) and channel 1 on 8100 (0x11000 regs, 0x11100 DACK)
+    if off >= 0x10000 && off < 0x10100 {
+        let reg = ((off >> 4) & 15).to_u64()
+        return (mac30.esp_read(mut p.esp, reg, p.scsi) & 255).to_u32()
+    }
+    if off >= 0x10100 && off < 0x10200 {
+        return (mac30.esp_dma_read(mut p.esp, mut p.scsi, 1) & 255).to_u32()
+    }
+    if off >= 0x11000 && off < 0x11100 {
+        let reg = ((off >> 4) & 15).to_u64()
+        if reg == 14 && (p.esp1.conf2 & 0x40) != 0 && p.model == .PowerMac8100 {
+            return 0xa2 // NCR 53CF96 Fast SCSI-2 family ID on Power Mac 8100
+        }
+        return (mac30.esp_read(mut p.esp1, reg, p.scsi1) & 255).to_u32()
+    }
+    if off >= 0x11100 && off < 0x11200 {
+        return (mac30.esp_dma_read(mut p.esp1, mut p.scsi1, 1) & 255).to_u32()
+    }
+    // SCSI Pseudo-DMA DACK (0x12000..0x13FFF)
+    if off >= 0x12000 && off < 0x14000 {
+        return (mac30.esp_dma_read(mut p.esp, mut p.scsi, 1) & 255).to_u32()
+    }
+    // AWACS Audio (0x14000..0x15FFF)
+    if off >= 0x14000 && off < 0x16000 {
+        let roff = off & 0x3f
+        if roff == 0x10 || roff == 0x11 || roff == 0x12 || roff == 0x13 {
+            // AWACS codec status: ready (bit 24=0), revision 2
+            let w: u32 = 0x00200000
+            let shift = (3 - (roff & 3)) * 8
+            return (w >> shift) & 255
+        }
+        let idx = ((roff >> 2) & 15).to_u64()
+        let shift = (3 - (roff & 3)) * 8
+        return (p.awacs_ctrl[idx] >> shift) & 255
+    }
+    // SWIM3 Floppy (0x16000..0x17FFF, 16 registers at 0x200 stride)
+    if off >= 0x16000 && off < 0x18000 {
+        let reg = ((off >> 9) & 15).to_u64()
+        if reg == 7 { return 0x04 } // Status: SENSE=1 (no floppy inserted)
+        let v = p.swim3_regs[reg].to_u32()
+        if reg == 8 { p.swim3_regs[8] = 0 }
+        return v
+    }
+    // Ariel II RAMDAC (0x24000..0x25FFF, byte offsets 0..3)
+    if off >= 0x24000 && off < 0x26000 {
+        let r = off & 3
+        if r == 0 { return (p.ariel_addr & 255).to_u32() }
+        if r == 1 {
+            let v = p.clut[(p.ariel_addr & 255) * 3 + p.ariel_comp].to_u32()
+            p.ariel_comp += 1
+            if p.ariel_comp >= 3 {
+                p.ariel_comp = 0
+                p.ariel_addr = (p.ariel_addr + 1) & 255
+            }
+            return v
+        }
+        if r == 2 { return p.ariel_ctrl & 255 }
+        if r == 3 { return p.ariel_key & 255 }
+        return 0
+    }
+    // AMIC VIA2 / Interrupt Controller (0x26000..0x27FFF)
+    if off >= 0x26000 && off < 0x28000 {
+        let r = off & 0x1f
+        return match r {
+            0x00 => p.via2_buf_b,
+            0x02 => (p.slot_ifr & 0x7f) ^ 0x7f, // Active-low slot IRQ lines
+            0x03 => {
+                let any: u32 = if (p.via2_ifr & p.via2_ier & 0x7f) != 0 { 0x80 } else { 0 }
+                (p.via2_ifr & 0x7f) | any
+            },
+            0x08 => p.dma_ifr0 & 255,
+            0x0a => p.dma_ifr1 & 255,
+            0x12 => (p.slot_ier & 0x7f) | 0x80,
+            0x13 => (p.via2_ier & 0x7f) | 0x80,
+            0x14 => 0x30, // AMIC ID high byte
+            0x15 => match p.model {
+                .PowerMac6100 => 0x11,
+                .PowerMac7100 => 0x12,
+                .PowerMac8100 => 0x13,
+            },
+            _ => 0,
+        }
+    }
+    // AMIC Video Control (0x28000..0x29FFF, Sonora-compatible layout)
+    if off >= 0x28000 && off < 0x2a000 {
+        let r = off & 7
+        return match r {
+            0 => p.video_mode & 0x9f,
+            1 => p.video_depth & 7,
+            2 => pdm_monitor_sense(p, p.video_sense),
+            3 => p.video_vbl_ctrl & 255,
+            _ => 0,
+        }
+    }
+    // AMIC CPU Interrupt Control / Level Register (0x2A000..0x2BFFF)
+    if off >= 0x2a000 && off < 0x2c000 {
+        return (p.amic_irq_ctrl & 0x40) | (p.amic_irq_levels & 0x3f)
+    }
+    // AMIC Machine ID mirror (0x2C000..0x2C003)
+    if off >= 0x2c000 && off < 0x2c004 {
+        let id = pdm_machine_id(p.model)
+        let shift = (3 - (off & 3)) * 8
+        return (id >> shift) & 255
+    }
+    // AMIC DMA Base Address (0x31000..0x31003)
+    if off >= 0x31000 && off < 0x31004 {
+        let shift = (3 - (off & 3)) * 8
+        return (p.dma_base >> shift) & 255
+    }
+    // AMIC DMA Channel Control (0x32000..0x320FF)
+    if off >= 0x32000 && off < 0x32100 {
+        let roff = off - 0x32000
+        if roff < 4 {
+            let shift = (3 - roff) * 8
+            return (p.scsi0_dma_addr >> shift) & 255
+        }
+        if roff >= 4 && roff < 8 {
+            let shift = (3 - (roff - 4)) * 8
+            return (p.scsi1_dma_addr >> shift) & 255
+        }
+        if roff == 8 { return p.scsi0_dma_ctrl & 255 }
+        if roff == 9 { return p.scsi1_dma_ctrl & 255 }
+        let idx = ((off >> 2) & 63).to_u64()
+        let shift = (3 - (off & 3)) * 8
+        return (p.dma_ctrl[idx] >> shift) & 255
+    }
+    // HMC (High-speed Memory Controller, 0x40000..0x4000F)
+    if off >= 0x40000 && off < 0x40010 {
+        if (off & 8) != 0 {
+            p.hmc_bit = 0
+            return 0
+        }
+        let bit = if p.hmc_bit < 35 { (p.hmc_reg >> p.hmc_bit) & 1 } else { 0 }
+        p.hmc_bit += 1
+        return if bit != 0 { 0x80 } else { 0x00 }
+    }
+    // Bart NuBus Controller (0x80000..0x800FF)
+    if off >= 0x80000 && off < 0x80100 {
+        let idx = ((off >> 2) & 63).to_u64()
+        let shift = (3 - (off & 3)) * 8
+        return (p.bart_regs[idx] >> shift) & 255
+    }
+    0
+}
+
+pub fn pdm_write8(mut p: Pdm, pa: u32, v: u32, cycles: u64) {
+    p.last_io_addr = pa
+    p.io_hits += 1
+    if pa < 0x50f00000 || pa >= 0x51000000 {
+        return
+    }
+    let off = pa - 0x50f00000
+    let byte = v & 255
+    // VIA1 (0x00000..0x01FFF)
+    if off < 0x02000 {
+        pdm_via1_write(mut p, ((off >> 9) & 15).to_u64(), byte.to_u64(), cycles)
+        return
+    }
+    // SCC (0x04000..0x05FFF)
+    if off >= 0x04000 && off < 0x06000 {
+        let _ = macplus.scc_access(mut p.scc, off.to_u64(), true, byte.to_u64())
+        macplus.scc_sync(mut p.scc, cycles)
+        return
+    }
+    // MACE Ethernet Controller (0x0A000..0x0BFFF)
+    if off >= 0x0a000 && off < 0x0c000 {
+        let reg = ((off >> 4) & 31).to_u64()
+        if reg != 14 && reg != 15 {
+            p.mace_regs[reg] = byte.to_u8()
+        }
+        return
+    }
+    // NCR 53C94/53C96 ESP SCSI channel 0 (0x10000 regs, 0x10100 DACK) and channel 1 on 8100 (0x11000 regs, 0x11100 DACK)
+    if off >= 0x10000 && off < 0x10100 {
+        let reg = ((off >> 4) & 15).to_u64()
+        mac30.esp_write(mut p.esp, reg, byte.to_u64(), mut p.scsi)
+        return
+    }
+    if off >= 0x10100 && off < 0x10200 {
+        mac30.esp_dma_write(mut p.esp, mut p.scsi, 1, byte.to_u64())
+        return
+    }
+    if off >= 0x11000 && off < 0x11100 {
+        let reg = ((off >> 4) & 15).to_u64()
+        mac30.esp_write(mut p.esp1, reg, byte.to_u64(), mut p.scsi1)
+        return
+    }
+    if off >= 0x11100 && off < 0x11200 {
+        mac30.esp_dma_write(mut p.esp1, mut p.scsi1, 1, byte.to_u64())
+        return
+    }
+    // SCSI Pseudo-DMA DACK (0x12000..0x13FFF)
+    if off >= 0x12000 && off < 0x14000 {
+        mac30.esp_dma_write(mut p.esp, mut p.scsi, 1, byte.to_u64())
+        return
+    }
+    // AWACS Audio (0x14000..0x15FFF)
+    if off >= 0x14000 && off < 0x16000 {
+        let roff = off & 0x3f
+        let idx = ((roff >> 2) & 15).to_u64()
+        let shift = (3 - (roff & 3)) * 8
+        let mask: u32 = 255 << shift
+        p.awacs_ctrl[idx] = (p.awacs_ctrl[idx] & (mask ^ 0xffffffff)) | (byte << shift)
+        return
+    }
+    // SWIM3 Floppy (0x16000..0x17FFF, 16 registers at 0x200 stride)
+    if off >= 0x16000 && off < 0x18000 {
+        let reg = ((off >> 9) & 15).to_u64()
+        if reg == 6 {
+            p.swim3_regs[6] = (p.swim3_regs[6].to_u32() & (byte ^ 255)).to_u8()
+        } else if reg == 7 {
+            p.swim3_regs[6] = (p.swim3_regs[6].to_u32() | byte).to_u8()
+        } else if reg == 8 {
+            p.swim3_regs[8] = (p.swim3_regs[8].to_u32() & (byte ^ 255)).to_u8()
+        } else {
+            p.swim3_regs[reg] = byte.to_u8()
+        }
+        return
+    }
+    // Ariel II RAMDAC (0x24000..0x25FFF, byte offsets 0..3)
+    if off >= 0x24000 && off < 0x26000 {
+        let r = off & 3
+        if r == 0 {
+            p.ariel_addr = byte.to_u64()
+            p.ariel_comp = 0
+        } else if r == 1 {
+            p.clut[(p.ariel_addr & 255) * 3 + p.ariel_comp] = byte.to_u8()
+            p.ariel_comp += 1
+            if p.ariel_comp >= 3 {
+                p.ariel_comp = 0
+                p.ariel_addr = (p.ariel_addr + 1) & 255
+            }
+        } else if r == 2 {
+            p.ariel_ctrl = byte
+        } else if r == 3 {
+            p.ariel_key = byte
+        }
+        return
+    }
+    // AMIC VIA2 / Interrupt Controller (0x26000..0x27FFF)
+    if off >= 0x26000 && off < 0x28000 {
+        let r = off & 0x1f
+        match r {
+            0x00 => { p.via2_buf_b = (byte & 0xf7) | 8 },
+            0x02 => {
+                // AMIC Slot IFR clear: PDM/Sonora video VBL ISR writes 0x40 to 0x50F26002 to ack VBL.
+                p.slot_ifr &= (byte & 0x7f) ^ 0x7f
+            },
+            0x03 => {
+                p.via2_ifr &= (byte & 0x7f) ^ 0x7f
+            },
+            0x08 => { p.dma_ifr0 &= byte ^ 255 },
+            0x0a => { p.dma_ifr1 &= byte ^ 255 },
+            0x12 => {
+                if (byte & 0x80) != 0 { p.slot_ier |= byte & 0x7f }
+                else {
+                    p.slot_ier &= (byte & 0x7f) ^ 0x7f
+                    if (byte & 0x40) != 0 { p.slot_ifr &= 0x7f ^ 0x40 }
+                }
+            },
+            0x13 => {
+                if (byte & 0x80) != 0 { p.via2_ier |= byte & 0x7f }
+                else { p.via2_ier &= (byte & 0x7f) ^ 0x7f }
+            },
+            _ => {},
+        }
+        return
+    }
+    // AMIC Video Control (0x28000..0x29FFF, Sonora-compatible layout)
+    if off >= 0x28000 && off < 0x2a000 {
+        let r = off & 7
+        if r == 0 { p.video_mode = byte & 0x9f }
+        else if r == 1 { p.video_depth = byte & 7 }
+        else if r == 2 { p.video_sense = byte & 15 }
+        else if r == 3 { p.video_vbl_ctrl = byte & 1 }
+        return
+    }
+    // AMIC CPU Interrupt Control / Ack Register (0x2A000..0x2BFFF)
+    if off >= 0x2a000 && off < 0x2c000 {
+        p.amic_irq_ctrl = byte & 0xc0
+        if (byte & 0x80) != 0 {
+            p.amic_cpu_irq = false
+            p.amic_irq_latched = p.amic_irq_levels
+        }
+        return
+    }
+    // AMIC DMA Base Address (0x31000..0x31003)
+    if off >= 0x31000 && off < 0x31004 {
+        let shift = (3 - (off & 3)) * 8
+        let mask: u32 = 255 << shift
+        p.dma_base = (p.dma_base & (mask ^ 0xffffffff)) | (byte << shift)
+        return
+    }
+    // AMIC DMA Channel Control (0x32000..0x320FF)
+    if off >= 0x32000 && off < 0x32100 {
+        let roff = off - 0x32000
+        if roff < 4 {
+            let shift = (3 - roff) * 8
+            let mask: u32 = 255 << shift
+            p.scsi0_dma_addr = (p.scsi0_dma_addr & (mask ^ 0xffffffff)) | (byte << shift)
+            return
+        }
+        if roff >= 4 && roff < 8 {
+            let shift = (3 - (roff - 4)) * 8
+            let mask: u32 = 255 << shift
+            p.scsi1_dma_addr = (p.scsi1_dma_addr & (mask ^ 0xffffffff)) | (byte << shift)
+            return
+        }
+        if roff == 8 {
+            // Bit 0: reset (self-clears, stops RUN), bit 4: flush (self-clears after draining)
+            let nv = byte & 0xee
+            if (byte & 1) != 0 { p.scsi0_dma_ctrl = nv & 0xfd }
+            else { p.scsi0_dma_ctrl = nv }
+            return
+        }
+        if roff == 9 {
+            let nv = byte & 0xee
+            if (byte & 1) != 0 { p.scsi1_dma_ctrl = nv & 0xfd }
+            else { p.scsi1_dma_ctrl = nv }
+            return
+        }
+        let idx = ((off >> 2) & 63).to_u64()
+        let shift = (3 - (off & 3)) * 8
+        let mask: u32 = 255 << shift
+        p.dma_ctrl[idx] = (p.dma_ctrl[idx] & (mask ^ 0xffffffff)) | (byte << shift)
+        return
+    }
+    // HMC (0x40000..0x4000F)
+    if off >= 0x40000 && off < 0x40010 {
+        if (off & 8) != 0 {
+            p.hmc_bit = 0
+            return
+        }
+        if p.hmc_bit < 35 {
+            let mask: u64 = 1 << p.hmc_bit
+            if (byte & 0x80) != 0 { p.hmc_reg |= mask } else { p.hmc_reg &= mask ^ 0xffffffffffffffff }
+        }
+        p.hmc_bit += 1
+        return
+    }
+    // Bart NuBus Controller (0x80000..0x800FF)
+    if off >= 0x80000 && off < 0x80100 {
+        let idx = ((off >> 2) & 63).to_u64()
+        let shift = (3 - (off & 3)) * 8
+        let mask: u32 = 255 << shift
+        p.bart_regs[idx] = (p.bart_regs[idx] & (mask ^ 0xffffffff)) | (byte << shift)
+        return
+    }
+}
+
+pub fn pdm_pump_scsi_dma_chan(mut e: mac30.Esp, mut scsi: macplus.Scsi, mut addr: u32, ctrl: u32, mut ram: Vec<u8>) {
+    if (ctrl & 2) == 0 || !e.drq || e.dma_dir == 0 { return }
+    let ram_len = ram.len()
+    let guard: u64 = 0
+    if e.dma_dir == 2 {
+        // SCSI -> RAM (Read)
+        while e.dma_dir == 2 && e.drq && guard < 131072 {
+            if e.fifo_pos >= 2 {
+                let w = mac30.esp_dma_read(mut e, mut scsi, 2)
+                let a0 = addr.to_u64()
+                if a0 < ram_len { ram[a0] = ((w >> 8) & 255).to_u8() }
+                addr = std.u32.wrapping_add(addr, 1)
+                let a1 = addr.to_u64()
+                if a1 < ram_len { ram[a1] = (w & 255).to_u8() }
+                addr = std.u32.wrapping_add(addr, 1)
+            } else {
+                let v = mac30.esp_dma_read(mut e, mut scsi, 1)
+                let a0 = addr.to_u64()
+                if a0 < ram_len { ram[a0] = (v & 255).to_u8() }
+                addr = std.u32.wrapping_add(addr, 1)
+            }
+            guard += 1
+        }
+        // Flush odd trailing byte if ESP completed TC with 1 byte left in FIFO
+        if e.dma_dir == 0 && e.fifo_pos == 1 && (e.status & 0x10) != 0 {
+            let v = mac30.esp_read(mut e, 2, scsi)
+            let a0 = addr.to_u64()
+            if a0 < ram_len { ram[a0] = (v & 255).to_u8() }
+            addr = std.u32.wrapping_add(addr, 1)
+        }
+    } else if e.dma_dir == 1 {
+        // RAM -> SCSI (Write / Command)
+        while e.dma_dir == 1 && e.drq && guard < 131072 {
+            let a0 = addr.to_u64()
+            let v: u64 = if a0 < ram_len { ram[a0].to_u64() } else { 0 }
+            addr = std.u32.wrapping_add(addr, 1)
+            mac30.esp_dma_write(mut e, mut scsi, 1, v)
+            guard += 1
+        }
+    }
+}
+
+pub fn pdm_pump_scsi_dma(mut p: Pdm, mut ram: Vec<u8>) {
+    pdm_pump_scsi_dma_chan(mut p.esp, mut p.scsi, mut p.scsi0_dma_addr, p.scsi0_dma_ctrl, mut ram)
+    pdm_pump_scsi_dma_chan(mut p.esp1, mut p.scsi1, mut p.scsi1_dma_addr, p.scsi1_dma_ctrl, mut ram)
+}
+
+pub fn pdm_video_width(p: Pdm) -> u64 {
+    if p.monitor_inches == 16 { 832 } else { 640 }
+}
+
+pub fn pdm_video_height(p: Pdm) -> u64 {
+    if p.monitor_inches == 16 { 624 } else { 480 }
+}
+
+pub fn pdm_render_rgba(b: Bus, mut rgba: Vec<u8>) {
+    let w = pdm_video_width(b.pdm)
+    let h = pdm_video_height(b.pdm)
+    if rgba.len() < w * h * 4 { return }
+    let mode = b.pdm.video_depth & 7
+    let bpp: u64 = match mode {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        4 => 16,
+        _ => 1,
+    }
+    // On PDM (Power Mac 6100/7100/8100), AMIC DRAM video lives at physical RAM 0x00000000
+    // (Nanokernel maps 68k system RAM above the 640 KiB DRAM framebuffer).
+    let fb_base: u64 = 0x00000000
+    let row_bytes = (w * bpp) / 8
+    for y in 0..h {
+        let row = fb_base + y * row_bytes
+        let out_row = y * w * 4
+        if bpp == 16 {
+            for x in 0..w {
+                let off = row + x * 2
+                let px: u64 = if off + 1 < b.ram_size {
+                    (b.ram[off].to_u64() << 8) | b.ram[off + 1].to_u64()
+                } else { 0 }
+                let r5 = (px >> 10) & 31
+                let g5 = (px >> 5) & 31
+                let b5 = px & 31
+                let o = out_row + x * 4
+                rgba[o] = ((r5 << 3) | (r5 >> 2)).to_u8()
+                rgba[o + 1] = ((g5 << 3) | (g5 >> 2)).to_u8()
+                rgba[o + 2] = ((b5 << 3) | (b5 >> 2)).to_u8()
+                rgba[o + 3] = 255
+            }
+        } else if bpp == 8 {
+            for x in 0..w {
+                let off = row + x
+                let idx = if off < b.ram_size { b.ram[off].to_u64() } else { 0 }
+                let o = out_row + x * 4
+                rgba[o] = b.pdm.clut[idx * 3]
+                rgba[o + 1] = b.pdm.clut[idx * 3 + 1]
+                rgba[o + 2] = b.pdm.clut[idx * 3 + 2]
+                rgba[o + 3] = 255
+            }
+        } else {
+            let px_per_byte = 8 / bpp
+            let mask = (1 << bpp) - 1
+            for x in 0..w {
+                let off = row + x / px_per_byte
+                let byte = if off < b.ram_size { b.ram[off].to_u64() } else { 0 }
+                let shift = (px_per_byte - 1 - (x % px_per_byte)) * bpp
+                let idx = (byte >> shift) & mask
+                let clut_idx = if bpp == 1 { 0xfe | idx }
+                    else if bpp == 2 { (idx << 6) | 0x3f }
+                    else { (idx << 4) | 0x0f }
+                let o = out_row + x * 4
+                rgba[o] = b.pdm.clut[clut_idx * 3]
+                rgba[o + 1] = b.pdm.clut[clut_idx * 3 + 1]
+                rgba[o + 2] = b.pdm.clut[clut_idx * 3 + 2]
+                rgba[o + 3] = 255
+            }
+        }
+    }
+}
+
+pub fn pdm_screen_ppm(b: Bus) -> Vec<u8> {
+    let w = pdm_video_width(b.pdm)
+    let h = pdm_video_height(b.pdm)
+    let rgba: Vec<u8> = Vec.filled(w * h * 4, 255)
+    pdm_render_rgba(b, mut rgba)
+    let header = "P6\n$w $h\n255\n"
+    let out: Vec<u8> = Vec.with_capacity(header.len() + w * h * 3)
+    for i in 0..header.len() { out.push(header.byte(i)) }
+    for i in 0..w * h {
+        out.push(rgba[i * 4])
+        out.push(rgba[i * 4 + 1])
+        out.push(rgba[i * 4 + 2])
+    }
+    out
+}
+
+pub fn pdm_hard_reset(mut c: Cpu, mut b: Bus) {
+    let model = b.pdm.model
+    let mon = b.pdm.monitor_inches
+    let pram = mac30.egret_save_pram(b.pdm.cuda)
+    let scsi0 = move b.pdm.scsi
+    let scsi1 = move b.pdm.scsi1
+    let drive = move b.pdm.drive
+    b.pdm = new_pdm(model, b.ram_size)
+    b.pdm.monitor_inches = mon
+    mac30.egret_load_pram(mut b.pdm.cuda, pram.view_of())
+    b.pdm.scsi = move scsi0
+    b.pdm.scsi1 = move scsi1
+    b.pdm.drive = move drive
+    macplus.scsi_esp_disconnect(mut b.pdm.scsi)
+    macplus.scsi_esp_disconnect(mut b.pdm.scsi1)
+    for i in 0..b.ram_size { b.ram[i] = 0 }
+    b.cycles = 0
+    b.irq_pending = false
+    c = reset_cpu()
+}

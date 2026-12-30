@@ -99,6 +99,17 @@ desktop, compact, and portable Macs:
   VRAM, **24-bit Millions of Colors** Direct Color (`640×480` on IIci 32-bit
   mode with System 7.0.1 and Mac OS 7.5.3), plus 16" (`832×624`) and 21"
   (`1152×870`) displays via `--monitor 12|13|16|21` (`tools/video824-test.sh`).
+- **Power Macintosh 6100, 7100 & 8100 (PDM)** (`pm6100-play` / `pm6100-probe`,
+  `pm7100-play` / `pm7100-probe`, `pm8100-play` / `pm8100-probe`): clean-room
+  `pkg/macppc` **PowerPC 601** 32-bit CPU/FPU/MMU (601 unified BATs, 16 segment
+  registers, primary/secondary HTAB walker, O(1) generation-tagged software TLB,
+  IEEE-754 FPU, POWER/601 legacy ops) running the unmodified 4 MiB Apple PDM ROM
+  (`9FEB69B3`) through Apple's Nanokernel and built-in 68LC040 emulator, HMC,
+  AMIC Mode 1 edge-triggered IRQ controller, CUDA, Ariel II RAMDAC + DRAM video
+  (`640×480` / `832×624` 1/2/4/8/16bpp via `--monitor 13|16`), SWIM3, NCR 53C96
+  ESP SCSI + AMIC SCSI DMA (and dual Fast SCSI-2 on Power Mac 8100), up to
+  **128 MiB RAM**, save/load snapshots, and full-color **Mac OS 7.5.3** Finder
+  (`tools/pm6100-test.sh`).
 
 Both Macintosh Plus and Macintosh SE/30 also boot directly to Finder from an
 emulated NCR 5380 SCSI-1 hard disk (`--scsi`, no floppy inserted; verified by
@@ -146,6 +157,9 @@ sh scripts/build.sh
 ./target/bloodmac --ram 16m --scsi "/path/to/MacOS 8.1.dsk" q700-play "/path/to/Macintosh PowerBook 140-170.rom"
 ./target/bloodmac --ram 16m --scsi "/path/to/MacOS 8.1.dsk" q650-play "/path/to/Macintosh Quadra 800.rom"
 ./target/bloodmac --ram 16m --monitor 16 --scsi "/path/to/MacOS 8.1.dsk" q800-play "/path/to/Macintosh Quadra 800.rom"
+./target/bloodmac --ram 16m --scsi "/path/to/System 7.5.3 HD.img" pm6100-play "/path/to/Power Macintosh 6100.rom"
+./target/bloodmac --ram 16m --scsi "/path/to/System 7.5.3 HD.img" pm7100-play "/path/to/Power Macintosh 6100.rom"
+./target/bloodmac --ram 16m --scsi "/path/to/System 7.5.3 HD.img" pm8100-play "/path/to/Power Macintosh 6100.rom"
 ./target/bloodmac --ram 16m --video-rom /path/to/Display-Card-8-24.rom --monitor 13 --scsi "/path/to/System 7.5.3 HD.img" iici-play "/path/to/Macintosh IIci.rom"
 ```
 

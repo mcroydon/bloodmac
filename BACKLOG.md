@@ -1,10 +1,10 @@
 # Bloodmac backlog
 
-Bloodmac covers **29 classic 68k Macs** across 1984–1994 (128K through Color
-Classic II, PowerBook 100/140/170/520c/540c, Macintosh IIfx, and **Quadra 700 /
-650 / 800 / 900 / 950**; System 1.0 through **Mac OS 8.1**, up to 128 MiB RAM
-and 24-bit Millions of Colors; see [ROADMAP.md](ROADMAP.md)). Upcoming work is
-organized by track:
+Bloodmac covers **32 classic Macintosh models** across 1984–1994 (128K through
+Color Classic II, PowerBook 100/140/170/520c/540c, Macintosh IIfx, **Quadra 700 /
+650 / 800 / 900 / 950**, and **Power Macintosh 6100 / 7100 / 8100**; System 1.0
+through **Mac OS 8.1**, up to 128 MiB RAM and 24-bit Millions of Colors; see
+[ROADMAP.md](ROADMAP.md)). Upcoming work is organized by track:
 
 ## Track 3 (complete) — Portables & Macintosh IIfx
 
@@ -82,8 +82,23 @@ organized by track:
   backed by `--share-dir DIR` with live read/write data forks, macOS native
   `..namedfork/rsrc` resource forks, `com.apple.FinderInfo` xattrs, and strict
   symlink/traversal confinement.
-- [ ] **0.3.0 PowerPC 601 & NuBus Power Mac** — PowerPC 601 CPU/MMU/FPU core
-  and Power Mac 6100/7100/8100 (Mac OS 8.6–9.1).
+- [x] **0.3.0 PowerPC 601 & NuBus Power Mac** — clean-room `pkg/macppc` PowerPC
+  601 CPU/MMU/FPU core and **Power Macintosh 6100 / 7100 / 8100** (PDM ROM
+  `9FEB69B3`, Apple Nanokernel + 68LC040 emulator, AMIC SCSI DMA + 8100 dual
+  Fast SCSI-2, SWIM3, Ariel II DRAM video, save/load state, interactive window,
+  and Native Launcher — verified booting full-color Mac OS 7.5.3 Finder at ~80+
+  PPC MIPS).
+
+## Track 8 — PowerPC Peripherals, Mac OS 8.1–9.1 & PCI Power Macs
+
+- [ ] **PDM AWACS Audio DMA & MACE Ethernet NAT** — wire PDM AMIC sound-out
+  DMA (`0x50F320C0`) for startup chimes & system alerts and Am79C940 MACE
+  Ethernet DMA into `--eth-nat` + AFP 2.2 (`10.0.2.2:548`).
+- [ ] **SWIM3 Floppy Media Support** — connect `pkg/macppc` SWIM3 registers to
+  `macplus.Drive` 800K/1.44MB floppy sector DMA.
+- [ ] **Universal PowerPC Mac OS 8.1 / 8.6 & PCI Power Macintosh** — verify
+  PowerPC Mac OS 8.1 & 8.6 boot on PDM and add PCI Power Macintosh (PowerPC
+  604/G3, Bandit PCI bridge, Grand Central / Heathrow I/O).
 
 ## Track 2 (complete — `0.2.0`) — 68040 Quadra family (Mac OS 7.5.3 – 8.1)
 

@@ -1,0 +1,408 @@
+namespace macppc
+
+// Clean-room PowerPC 601 IEEE-754 Floating-Point Unit (FPU):
+// - 32 x 64-bit FPRs stored as exact IEEE-754 u64 bit patterns
+// - Opcode 59 (single-precision arithmetic, rounded to f32 and stored as f64)
+// - Opcode 63 (double-precision arithmetic, compares, conversions, FPSCR ops)
+// - Exact bit manipulation for fmr/fneg/fabs/fnabs, FPSCR FPRF/FPCC/RN, and CR1 updates
+
+priv const F64_SIGN: u64 = 0x8000000000000000
+priv const F64_EXP: u64 = 0x7ff0000000000000
+priv const F64_FRAC: u64 = 0x000fffffffffffff
+priv const F64_QNAN: u64 = 0x7ff8000000000000
+
+priv const FPSCR_FX: u32 = 0x80000000
+priv const FPSCR_FEX: u32 = 0x40000000
+priv const FPSCR_VX: u32 = 0x20000000
+priv const FPSCR_OX: u32 = 0x10000000
+priv const FPSCR_UX: u32 = 0x08000000
+priv const FPSCR_ZX: u32 = 0x04000000
+priv const FPSCR_XX: u32 = 0x02000000
+priv const FPSCR_VXSNAN: u32 = 0x01000000
+priv const FPSCR_VXISI: u32 = 0x00800000
+priv const FPSCR_VXIDI: u32 = 0x00400000
+priv const FPSCR_VXZDZ: u32 = 0x00200000
+priv const FPSCR_VXIMZ: u32 = 0x00100000
+priv const FPSCR_VXVC: u32 = 0x00080000
+priv const FPSCR_VXCVI: u32 = 0x00000100
+priv const FPSCR_FPRF_MASK: u32 = 0x0001f000
+
+pub fn s32_to_fpr(bits: u32) -> u64 {
+    std.f64.to_bits(std.f32.to_f64(std.f32.from_bits(bits)))
+}
+
+pub fn fpr_to_s32(bits: u64) -> u32 {
+    std.f32.to_bits(std.f64.to_f32(std.f64.from_bits(bits)))
+}
+
+priv fn bits_is_nan(bits: u64) -> bool {
+    (bits & F64_EXP) == F64_EXP && (bits & F64_FRAC) != 0
+}
+
+priv fn bits_is_snan(bits: u64) -> bool {
+    bits_is_nan(bits) && (bits & 0x0008000000000000) == 0
+}
+
+priv fn bits_is_inf(bits: u64) -> bool {
+    (bits & F64_EXP) == F64_EXP && (bits & F64_FRAC) == 0
+}
+
+priv fn bits_is_zero(bits: u64) -> bool {
+    (bits & (F64_SIGN ^ 0xffffffffffffffff)) == 0
+}
+
+priv fn classify_fprf(bits: u64) -> u32 {
+    let neg = (bits & F64_SIGN) != 0
+    let exp = bits & F64_EXP
+    let frac = bits & F64_FRAC
+    if exp == F64_EXP {
+        if frac != 0 { return 0x11 } // QNaN
+        return if neg { 0x09 } else { 0x05 } // -Inf / +Inf
+    }
+    if exp == 0 {
+        if frac == 0 { return if neg { 0x12 } else { 0x02 } } // -0.0 / +0.0
+        return if neg { 0x18 } else { 0x14 } // -denorm / +denorm
+    }
+    if neg { 0x08 } else { 0x04 } // -norm / +norm
+}
+
+priv fn fpscr_refresh_summary(mut c: Cpu) {
+    let vx_any = (c.fpscr & (FPSCR_VXSNAN | FPSCR_VXISI | FPSCR_VXIDI | FPSCR_VXZDZ | FPSCR_VXIMZ | FPSCR_VXVC | FPSCR_VXCVI)) != 0
+    if vx_any { c.fpscr |= FPSCR_VX } else { c.fpscr &= FPSCR_VX ^ 0xffffffff }
+    // FEX = (VX & VE) | (OX & OE) | (UX & UE) | (ZX & ZE) | (XX & XE)
+    let ve = (c.fpscr & 0x80) != 0
+    let oe = (c.fpscr & 0x40) != 0
+    let ue = (c.fpscr & 0x20) != 0
+    let ze = (c.fpscr & 0x10) != 0
+    let xe = (c.fpscr & 0x08) != 0
+    let fex = ((c.fpscr & FPSCR_VX) != 0 && ve)
+        || ((c.fpscr & FPSCR_OX) != 0 && oe)
+        || ((c.fpscr & FPSCR_UX) != 0 && ue)
+        || ((c.fpscr & FPSCR_ZX) != 0 && ze)
+        || ((c.fpscr & FPSCR_XX) != 0 && xe)
+    if fex { c.fpscr |= FPSCR_FEX } else { c.fpscr &= FPSCR_FEX ^ 0xffffffff }
+}
+
+priv fn fpscr_set_exc(mut c: Cpu, flag: u32) {
+    if (c.fpscr & flag) == 0 {
+        c.fpscr |= flag | FPSCR_FX
+    }
+    fpscr_refresh_summary(mut c)
+}
+
+priv fn update_fprf(mut c: Cpu, bits: u64) {
+    let fprf = classify_fprf(bits)
+    c.fpscr = (c.fpscr & (FPSCR_FPRF_MASK ^ 0xffffffff)) | (fprf << 12)
+}
+
+priv fn update_cr1_if_rc(mut c: Cpu, insn: u32) {
+    if (insn & 1) != 0 {
+        let bits = (c.fpscr >> 28) & 15
+        set_cr_field(mut c, 1, bits)
+    }
+}
+
+priv fn round_to_single_bits(v: f64) -> u64 {
+    let f32v = std.f64.to_f32(v)
+    std.f64.to_bits(std.f32.to_f64(f32v))
+}
+
+priv fn fp_convert_i32(mut c: Cpu, bits: u64, trunc_zero: bool) -> u64 {
+    if bits_is_nan(bits) {
+        fpscr_set_exc(mut c, FPSCR_VXCVI)
+        if bits_is_snan(bits) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
+        return 0xfff8000080000000
+    }
+    let v = std.f64.from_bits(bits)
+    let rounded: f64 = if trunc_zero {
+        std.f64.trunc(v)
+    } else {
+        let rn = c.fpscr & 3
+        if rn == 0 { std.f64.round_ties_even(v) }
+        else if rn == 1 { std.f64.trunc(v) }
+        else if rn == 2 { std.f64.ceil(v) }
+        else { std.f64.floor(v) }
+    }
+    let res32: u32 = if rounded >= 2147483647.0 {
+        if rounded > 2147483647.0 { fpscr_set_exc(mut c, FPSCR_VXCVI) }
+        0x7fffffff
+    } else if rounded <= -2147483648.0 {
+        if rounded < -2147483648.0 { fpscr_set_exc(mut c, FPSCR_VXCVI) }
+        0x80000000
+    } else {
+        let i = rounded.to_i64()
+        (i & 0xffffffff).to_u32()
+    }
+    0xfff8000000000000 | res32.to_u64()
+}
+
+priv fn fp_compare(mut c: Cpu, insn: u32, ordered: bool) {
+    let crfd = ((insn >> 23) & 7).to_u64()
+    let fra = ((insn >> 16) & 31).to_u64()
+    let frb = ((insn >> 11) & 31).to_u64()
+    let ba = c.fpr[fra]
+    let bb = c.fpr[frb]
+    let cc: u32 = if bits_is_nan(ba) || bits_is_nan(bb) {
+        if bits_is_snan(ba) || bits_is_snan(bb) {
+            fpscr_set_exc(mut c, FPSCR_VXSNAN)
+            if ordered && (c.fpscr & 0x80) == 0 {
+                fpscr_set_exc(mut c, FPSCR_VXVC)
+            }
+        } else if ordered {
+            fpscr_set_exc(mut c, FPSCR_VXVC)
+        }
+        1 // Unordered
+    } else {
+        let a = std.f64.from_bits(ba)
+        let b = std.f64.from_bits(bb)
+        if a < b { 8 }
+        else if a > b { 4 }
+        else { 2 }
+    }
+    set_cr_field(mut c, crfd, cc)
+    c.fpscr = (c.fpscr & (0x0000f000 ^ 0xffffffff)) | (cc << 12)
+}
+
+pub fn exec_fp_single(mut c: Cpu, insn: u32) {
+    if (c.msr & MSR_FP) == 0 {
+        take_exception(mut c, EXC_FP_UNAVAIL, 0)
+        return
+    }
+    let frd = ((insn >> 21) & 31).to_u64()
+    let fra = ((insn >> 16) & 31).to_u64()
+    let frb = ((insn >> 11) & 31).to_u64()
+    let frc = ((insn >> 6) & 31).to_u64()
+    let xo = (insn >> 1) & 31
+    let ba = c.fpr[fra]
+    let bb = c.fpr[frb]
+    let bc = c.fpr[frc]
+    let a = std.f64.from_bits(ba)
+    let b = std.f64.from_bits(bb)
+    let cv = std.f64.from_bits(bc)
+
+    let res: u64 = match xo {
+        18 => {
+            // fdivs
+            if bits_is_zero(bb) && !bits_is_nan(ba) {
+                if bits_is_zero(ba) { fpscr_set_exc(mut c, FPSCR_VXZDZ) }
+                else { fpscr_set_exc(mut c, FPSCR_ZX) }
+            }
+            round_to_single_bits(a / b)
+        },
+        20 => round_to_single_bits(a - b), // fsubs
+        21 => round_to_single_bits(a + b), // fadds
+        22 => round_to_single_bits(std.f64.sqrt(b)), // fsqrts
+        24 => {
+            // fres
+            if bits_is_zero(bb) { fpscr_set_exc(mut c, FPSCR_ZX) }
+            round_to_single_bits(1.0 / b)
+        },
+        25 => round_to_single_bits(a * cv), // fmuls
+        28 => round_to_single_bits((a * cv) - b), // fmsubs
+        29 => round_to_single_bits((a * cv) + b), // fmadds
+        30 => round_to_single_bits(0.0 - ((a * cv) - b)), // fnmsubs
+        31 => round_to_single_bits(0.0 - ((a * cv) + b)), // fnmadds
+        _ => {
+            take_exception(mut c, EXC_PROGRAM, SRR1_PROG_ILL)
+            return
+        },
+    }
+    let final_bits = if bits_is_nan(res) { F64_QNAN } else { res }
+    c.fpr[frd] = final_bits
+    update_fprf(mut c, final_bits)
+    update_cr1_if_rc(mut c, insn)
+}
+
+pub fn exec_fp_double(mut c: Cpu, insn: u32) {
+    if (c.msr & MSR_FP) == 0 {
+        take_exception(mut c, EXC_FP_UNAVAIL, 0)
+        return
+    }
+    let frd = ((insn >> 21) & 31).to_u64()
+    let fra = ((insn >> 16) & 31).to_u64()
+    let frb = ((insn >> 11) & 31).to_u64()
+    let frc = ((insn >> 6) & 31).to_u64()
+    let xo5 = (insn >> 1) & 31
+    let xo10 = (insn >> 1) & 1023
+
+    // A-form 5-bit extended opcodes
+    if xo5 == 18 || (xo5 >= 20 && xo5 <= 23) || (xo5 >= 25 && xo5 <= 31) {
+        let ba = c.fpr[fra]
+        let bb = c.fpr[frb]
+        let bc = c.fpr[frc]
+        let a = std.f64.from_bits(ba)
+        let b = std.f64.from_bits(bb)
+        let cv = std.f64.from_bits(bc)
+        let res: u64 = match xo5 {
+            18 => {
+                // fdiv
+                if bits_is_zero(bb) && !bits_is_nan(ba) {
+                    if bits_is_zero(ba) { fpscr_set_exc(mut c, FPSCR_VXZDZ) }
+                    else { fpscr_set_exc(mut c, FPSCR_ZX) }
+                } else if bits_is_inf(ba) && bits_is_inf(bb) {
+                    fpscr_set_exc(mut c, FPSCR_VXIDI)
+                }
+                std.f64.to_bits(a / b)
+            },
+            20 => {
+                // fsub
+                if bits_is_inf(ba) && bits_is_inf(bb) && ((ba ^ bb) & F64_SIGN) == 0 {
+                    fpscr_set_exc(mut c, FPSCR_VXISI)
+                }
+                std.f64.to_bits(a - b)
+            },
+            21 => {
+                // fadd
+                if bits_is_inf(ba) && bits_is_inf(bb) && ((ba ^ bb) & F64_SIGN) != 0 {
+                    fpscr_set_exc(mut c, FPSCR_VXISI)
+                }
+                std.f64.to_bits(a + b)
+            },
+            22 => std.f64.to_bits(std.f64.sqrt(b)), // fsqrt
+            23 => {
+                // fsel: frD = (frA >= 0.0) ? frC : frB (NaN chooses frB; no FPSCR update)
+                c.fpr[frd] = if !bits_is_nan(ba) && a >= 0.0 { bc } else { bb }
+                update_cr1_if_rc(mut c, insn)
+                return
+            },
+            25 => {
+                // fmul
+                if (bits_is_inf(ba) && bits_is_zero(bc)) || (bits_is_zero(ba) && bits_is_inf(bc)) {
+                    fpscr_set_exc(mut c, FPSCR_VXIMZ)
+                }
+                std.f64.to_bits(a * cv)
+            },
+            26 => {
+                // frsqrte
+                if bits_is_zero(bb) { fpscr_set_exc(mut c, FPSCR_ZX) }
+                std.f64.to_bits(1.0 / std.f64.sqrt(b))
+            },
+            28 => std.f64.to_bits((a * cv) - b), // fmsub
+            29 => std.f64.to_bits((a * cv) + b), // fmadd
+            30 => std.f64.to_bits(0.0 - ((a * cv) - b)), // fnmsub
+            31 => std.f64.to_bits(0.0 - ((a * cv) + b)), // fnmadd
+            _ => F64_QNAN,
+        }
+        let final_bits = if bits_is_nan(res) { F64_QNAN } else { res }
+        c.fpr[frd] = final_bits
+        update_fprf(mut c, final_bits)
+        update_cr1_if_rc(mut c, insn)
+        return
+    }
+
+    // X-form 10-bit extended opcodes
+    match xo10 {
+        0 => { fp_compare(mut c, insn, false) }, // fcmpu
+        12 => {
+            // frsp
+            let res = round_to_single_bits(std.f64.from_bits(c.fpr[frb]))
+            let final_bits = if bits_is_nan(res) { F64_QNAN } else { res }
+            c.fpr[frd] = final_bits
+            update_fprf(mut c, final_bits)
+            update_cr1_if_rc(mut c, insn)
+        },
+        14 => {
+            // fctiw
+            c.fpr[frd] = fp_convert_i32(mut c, c.fpr[frb], false)
+            update_cr1_if_rc(mut c, insn)
+        },
+        15 => {
+            // fctiwz
+            c.fpr[frd] = fp_convert_i32(mut c, c.fpr[frb], true)
+            update_cr1_if_rc(mut c, insn)
+        },
+        32 => { fp_compare(mut c, insn, true) }, // fcmpo
+        38 => {
+            // mtfsb1 crbD
+            let bit = 31 - ((insn >> 21) & 31)
+            let mask: u32 = 1 << bit
+            if mask != FPSCR_FEX && mask != FPSCR_VX {
+                c.fpscr |= mask
+            }
+            fpscr_refresh_summary(mut c)
+            update_cr1_if_rc(mut c, insn)
+        },
+        40 => {
+            // fneg (bit-exact)
+            c.fpr[frd] = c.fpr[frb] ^ F64_SIGN
+            update_cr1_if_rc(mut c, insn)
+        },
+        64 => {
+            // mcrfs crfD, crfS
+            let crfd = ((insn >> 23) & 7).to_u64()
+            let crfs = (insn >> 18) & 7
+            let shift = (7 - crfs) * 4
+            let nibble = (c.fpscr >> shift) & 15
+            set_cr_field(mut c, crfd, nibble)
+            // Clear exception bits copied from FPSCR (except FEX/VX which are refreshed)
+            let clear_mask: u32 = match crfs {
+                0 => 0x90000000, // FX, OX
+                1 => 0x0f000000, // UX, ZX, XX, VXSNAN
+                2 => 0x00f00000, // VXISI, VXIDI, VXZDZ, VXIMZ
+                3 => 0x00080000, // VXVC
+                5 => 0x00000700, // VXSOFT, VXSQRT, VXCVI
+                _ => 0,
+            }
+            c.fpscr &= clear_mask ^ 0xffffffff
+            fpscr_refresh_summary(mut c)
+        },
+        70 => {
+            // mtfsb0 crbD
+            let bit = 31 - ((insn >> 21) & 31)
+            let mask: u32 = 1 << bit
+            if mask != FPSCR_FEX && mask != FPSCR_VX {
+                c.fpscr &= mask ^ 0xffffffff
+            }
+            fpscr_refresh_summary(mut c)
+            update_cr1_if_rc(mut c, insn)
+        },
+        72 => {
+            // fmr (bit-exact)
+            c.fpr[frd] = c.fpr[frb]
+            update_cr1_if_rc(mut c, insn)
+        },
+        134 => {
+            // mtfsfi crfD, IMM
+            let crfd = (insn >> 23) & 7
+            let imm = (insn >> 12) & 15
+            let shift = (7 - crfd) * 4
+            let mask: u32 = (15 << shift) & ((FPSCR_FEX | FPSCR_VX) ^ 0xffffffff)
+            c.fpscr = (c.fpscr & (mask ^ 0xffffffff)) | ((imm << shift) & mask)
+            fpscr_refresh_summary(mut c)
+            update_cr1_if_rc(mut c, insn)
+        },
+        136 => {
+            // fnabs (bit-exact)
+            c.fpr[frd] = c.fpr[frb] | F64_SIGN
+            update_cr1_if_rc(mut c, insn)
+        },
+        264 => {
+            // fabs (bit-exact)
+            c.fpr[frd] = c.fpr[frb] & (F64_SIGN ^ 0xffffffffffffffff)
+            update_cr1_if_rc(mut c, insn)
+        },
+        583 => {
+            // mffs
+            c.fpr[frd] = 0xfff8000000000000 | c.fpscr.to_u64()
+            update_cr1_if_rc(mut c, insn)
+        },
+        711 => {
+            // mtfsf FM, frB
+            let fm = (insn >> 17) & 255
+            let src = (c.fpr[frb] & 0xffffffff).to_u32()
+            let mask: u32 = 0
+            for i in 0..8 {
+                if (fm & (1 << i.to_u32())) != 0 {
+                    mask |= 15 << (i.to_u32() * 4)
+                }
+            }
+            let write_mask = mask & ((FPSCR_FEX | FPSCR_VX) ^ 0xffffffff)
+            c.fpscr = (c.fpscr & (write_mask ^ 0xffffffff)) | (src & write_mask)
+            fpscr_refresh_summary(mut c)
+            update_cr1_if_rc(mut c, insn)
+        },
+        _ => {
+            take_exception(mut c, EXC_PROGRAM, SRR1_PROG_ILL)
+        },
+    }
+}
