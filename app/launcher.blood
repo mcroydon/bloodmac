@@ -10,6 +10,8 @@ priv struct Preset {
     era: str,
     rom_file: str,
     vrom_file: str,
+    found_rom: str = "",
+    found_vrom: str = "",
     is_mac30: bool,
     has_eth: bool,
     has_scsi: bool,
@@ -73,6 +75,16 @@ priv struct LauncherState {
 priv fn make_presets() -> Vec<Preset> {
     let out: Vec<Preset> = []
     out.push(Preset {
+        id: "q950", name: "Macintosh Quadra 950", era: "1992 • 68040 • DAFB 24-bit • Dual IOP • ESP • SONIC",
+        rom_file: "Macintosh Quadra 950.rom", vrom_file: "", is_mac30: true, has_eth: true, has_scsi: true,
+        min_os: 4, max_os: 6, ram_mb: [4, 8, 16, 32, 64, 128], default_ram_idx: 2, monitors: [12, 13, 16, 21], default_mon_idx: 1,
+    })
+    out.push(Preset {
+        id: "q900", name: "Macintosh Quadra 900", era: "1991 • 68040 • DAFB 24-bit • Dual IOP • ESP • SONIC",
+        rom_file: "Macintosh PowerBook 140-170.rom", vrom_file: "", is_mac30: true, has_eth: true, has_scsi: true,
+        min_os: 4, max_os: 6, ram_mb: [4, 8, 16, 32, 64, 128], default_ram_idx: 2, monitors: [12, 13, 16, 21], default_mon_idx: 1,
+    })
+    out.push(Preset {
         id: "q800", name: "Macintosh Quadra 800", era: "1993 • 68040 • DAFB II 16-bit • ESP SCSI • SONIC",
         rom_file: "Macintosh Quadra 800.rom", vrom_file: "", is_mac30: true, has_eth: true, has_scsi: true,
         min_os: 4, max_os: 6, ram_mb: [4, 8, 16, 32, 64, 128], default_ram_idx: 2, monitors: [12, 13, 16, 21], default_mon_idx: 1,
@@ -86,6 +98,16 @@ priv fn make_presets() -> Vec<Preset> {
         id: "q700", name: "Macintosh Quadra 700", era: "1991 • 68040 • DAFB 24-bit • ESP SCSI • SONIC",
         rom_file: "Macintosh PowerBook 140-170.rom", vrom_file: "", is_mac30: true, has_eth: true, has_scsi: true,
         min_os: 4, max_os: 6, ram_mb: [4, 8, 16, 32, 64, 128], default_ram_idx: 2, monitors: [12, 13, 16, 21], default_mon_idx: 1,
+    })
+    out.push(Preset {
+        id: "pb540c", name: "Macintosh PowerBook 540c", era: "1994 • 68LC040 • CSC Active Color 640×480 • SONIC • PG&E",
+        rom_file: "Macintosh PowerBook 520c.rom", vrom_file: "", is_mac30: true, has_eth: true, has_scsi: true,
+        min_os: 5, max_os: 6, ram_mb: [4, 8, 12, 16, 20, 36], default_ram_idx: 3, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "pb520c", name: "Macintosh PowerBook 520c", era: "1994 • 68LC040 • CSC Color LCD 640×480 • SONIC • PG&E",
+        rom_file: "Macintosh PowerBook 520c.rom", vrom_file: "", is_mac30: true, has_eth: true, has_scsi: true,
+        min_os: 5, max_os: 6, ram_mb: [4, 8, 12, 16, 20, 36], default_ram_idx: 3, monitors: [], default_mon_idx: 0,
     })
     out.push(Preset {
         id: "iifx", name: "Macintosh IIfx", era: "1990 • 68030 + 68882 • Dual 65C02 IOPs • 8•24 Video",
@@ -252,11 +274,90 @@ priv fn discover_disks(media_dir: str) -> Vec<DiskChoice> needs { std.sys.Fs } {
     move out
 }
 
+priv fn rom_checksum_matches(id: str, size: u64, hdr: u64) -> bool {
+    if id == "128k" { size == 65536 && hdr == 0x28ba61ce }
+    else if id == "512k" { size == 65536 && hdr == 0x28ba4e50 }
+    else if id == "plus" || id == "512ke" { size == 131072 && (hdr == 0x4d1f8172 || hdr == 0x4d1eeee1 || hdr == 0x4d1eeae1) }
+    else if id == "se" { size == 262144 && hdr == 0xb2e362a8 }
+    else if id == "se-fdhd" { size == 262144 && hdr == 0xb306e171 }
+    else if id == "classic" { size == 524288 && hdr == 0xa49f9914 }
+    else if id == "pb100" { size == 262144 && hdr == 0x96645f9c }
+    else if id == "mac2" { size == 262144 && (hdr == 0x9779d2c4 || hdr == 0x97851db6) }
+    else if id == "se30" || id == "iix" || id == "iicx" { size == 262144 && hdr == 0x97221136 }
+    else if id == "iici" { size == 524288 && hdr == 0x368cadfe }
+    else if id == "iisi" { size == 524288 && hdr == 0x36b7fb6c }
+    else if id == "classic2" { size == 524288 && hdr == 0x3193670e }
+    else if id == "lc2" { size == 524288 && (hdr == 0x35c28f5f || hdr == 0x350eacf0) }
+    else if id == "cc" { size == 1048576 && hdr == 0xecd99dc0 }
+    else if id == "lc3" { size == 1048576 && hdr == 0xecbbc41c }
+    else if id == "cc2" { size == 1048576 && hdr == 0xede66cbd }
+    else if id == "iifx" { size == 524288 && hdr == 0x4147dd77 }
+    else if id == "q700" || id == "q900" || id == "pb140" || id == "pb170" { size == 1048576 && hdr == 0x420dbff3 }
+    else if id == "q950" { size == 1048576 && hdr == 0x3dc27823 }
+    else if id == "q650" || id == "q800" { size == 1048576 && hdr == 0xf1acad13 }
+    else if id == "pb520c" || id == "pb540c" { size == 2097152 && hdr == 0xb6909089 }
+    else { false }
+}
+
+priv fn vrom_matches(id: str, size: u64, has_nubus_sig: bool) -> bool {
+    if !has_nubus_sig { return false }
+    if id == "se30" { size == 8192 }
+    else if id == "iifx" { size == 32768 || size == 4096 }
+    else if id == "mac2" || id == "iix" || id == "iicx" { size == 4096 || size == 32768 }
+    else { false }
+}
+
+priv struct ScannedRom {
+    name: str,
+    size: u64,
+    hdr: u64,
+    has_nubus_sig: bool,
+}
+
+priv fn scan_roms(media_dir: str) -> Vec<ScannedRom> needs { std.sys.Fs } {
+    let out: Vec<ScannedRom> = []
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(media_dir)
+    if listed is .Some(entries) {
+        for ent in entries.view_of() {
+            if ent.kind != .File || ent.name.starts_with(".") { continue }
+            let low = std.text.ascii_lower_str(ent.name)
+            if !low.ends_with(".rom") && !low.ends_with(".bin") { continue }
+            let data = read_optional("$media_dir/${ent.name}", MAX_ROM_BYTES)
+            let sz = data.len()
+            if sz < 4096 { continue }
+            let hdr = be32(data.view_of(), 0)
+            let sig = sz >= 6 && be32(data.view_of(), sz - 6) == 0x5a932bc7
+            out.push(ScannedRom { name: ent.name.clone(), size: sz, hdr, has_nubus_sig: sig })
+        }
+    }
+    move out
+}
+
 priv fn rescan_media(mut st: LauncherState) needs { std.sys.Fs } {
+    let roms = scan_roms(st.media_dir)
     let first_ready: u64 = st.presets.len()
     for i in 0..st.presets.len() {
-        let has_rom = file_exists("${st.media_dir}/${st.presets[i].rom_file}")
-        let has_vrom = st.presets[i].vrom_file.is_empty() || file_exists("${st.media_dir}/${st.presets[i].vrom_file}")
+        let p_id = st.presets[i].id.clone()
+        let rom_name = if file_exists("${st.media_dir}/${st.presets[i].rom_file}") {
+            st.presets[i].rom_file.clone()
+        } else {
+            for r in roms.view_of() {
+                if rom_checksum_matches(p_id, r.size, r.hdr) { break r.name.clone() }
+            } else { "" }
+        }
+        let vrom_name = if st.presets[i].vrom_file.is_empty() {
+            ""
+        } else if file_exists("${st.media_dir}/${st.presets[i].vrom_file}") {
+            st.presets[i].vrom_file.clone()
+        } else {
+            for r in roms.view_of() {
+                if vrom_matches(p_id, r.size, r.has_nubus_sig) { break r.name.clone() }
+            } else { "" }
+        }
+        st.presets[i].found_rom = rom_name.clone()
+        st.presets[i].found_vrom = vrom_name.clone()
+        let has_rom = !rom_name.is_empty()
+        let has_vrom = st.presets[i].vrom_file.is_empty() || !vrom_name.is_empty()
         st.presets[i].ready = has_rom && has_vrom
         if st.presets[i].ready && first_ready == st.presets.len() { first_ready = i }
     }
@@ -475,7 +576,9 @@ priv fn draw_launcher(st: LauncherState, mut v: ui.View<LauncherMsg>) {
                 }
                 v.text("mc_dir_path", "Folder: ${display_dir(st.media_dir, st.home_dir)}", sub_st)
                 if p.ready {
-                    let rom_info = if p.vrom_file.is_empty() { "ROM: ${p.rom_file}" } else { "ROM: ${p.rom_file} + ${p.vrom_file}" }
+                    let rname = if !p.found_rom.is_empty() { p.found_rom } else { p.rom_file }
+                    let vname = if !p.found_vrom.is_empty() { p.found_vrom } else { p.vrom_file }
+                    let rom_info = if vname.is_empty() { "ROM: $rname" } else { "ROM: $rname + $vname" }
                     v.text("mc_rom", rom_info, sub_st)
                 } else {
                     let need = if p.vrom_file.is_empty() { p.rom_file } else { "${p.rom_file} & ${p.vrom_file}" }
@@ -500,7 +603,10 @@ priv fn draw_launcher(st: LauncherState, mut v: ui.View<LauncherMsg>) {
                     v.button_styled("btn_sh", share_label, if st.share_mode != 0 { pill_on } else { pill_btn }, .CycleShare)
                     if p.has_eth {
                         v.spacer("sp_net", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
-                        v.button_styled("btn_nat", if st.eth_nat { "Ethernet NAT: ON" } else { "Ethernet NAT: Off" }, if st.eth_nat { pill_on } else { pill_btn }, .ToggleNat)
+                        let nat_lbl = if st.eth_nat && st.share_mode != 0 { "NAT + AFP 10.0.2.2" }
+                            else if st.eth_nat { "Ethernet NAT: ON" }
+                            else { "Ethernet NAT: Off" }
+                        v.button_styled("btn_nat", nat_lbl, if st.eth_nat { pill_on } else { pill_btn }, .ToggleNat)
                     }
                 }
                 v.row("row_state", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
@@ -519,9 +625,13 @@ priv fn draw_launcher(st: LauncherState, mut v: ui.View<LauncherMsg>) {
 }
 
 priv fn mac30_model_for_id(id: str) -> mac30.Model {
-    if id == "q800" { .Quadra800 }
+    if id == "q950" { .Quadra950 }
+    else if id == "q900" { .Quadra900 }
+    else if id == "q800" { .Quadra800 }
     else if id == "q650" { .Quadra650 }
     else if id == "q700" { .Quadra700 }
+    else if id == "pb540c" { .PowerBook540c }
+    else if id == "pb520c" { .PowerBook520c }
     else if id == "iifx" { .IIfx }
     else if id == "cc2" { .ColorClassicII }
     else if id == "lc3" { .LCIII }
@@ -707,9 +817,11 @@ pub fn run_launcher(base_opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost,
             }
         }
     }
-    let rom = read_bounded("${st.media_dir}/${p.rom_file}", MAX_ROM_BYTES)?
+    let rom_name = if !p.found_rom.is_empty() { p.found_rom } else { p.rom_file }
+    let vrom_name = if !p.found_vrom.is_empty() { p.found_vrom } else { p.vrom_file }
+    let rom = read_bounded("${st.media_dir}/$rom_name", MAX_ROM_BYTES)?
     if p.is_mac30 {
-        let vrom: Vec<u8> = if p.vrom_file.is_empty() { [] } else { read_bounded("${st.media_dir}/${p.vrom_file}", MAX_VIDEO_ROM_BYTES)? }
+        let vrom: Vec<u8> = if vrom_name.is_empty() { [] } else { read_bounded("${st.media_dir}/$vrom_name", MAX_VIDEO_ROM_BYTES)? }
         return play_mac30(mac30_model_for_id(p.id), move rom, move vrom, floppy_data.view_of(), "", opts)?
     }
     play(move rom, macplus_model_for_id(p.id), floppy_data.view_of(), "", opts)?
@@ -717,12 +829,19 @@ pub fn run_launcher(base_opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost,
 
 test "launcher config round-trip and preset table sanity" {
     let presets = make_presets()
-    assert presets.len() == 25
-    assert presets[0].id == "q800" && presets[0].has_eth && presets[0].is_mac30
-    assert presets[24].id == "128k" && !presets[24].is_mac30
+    assert presets.len() == 29
+    assert presets[0].id == "q950" && presets[0].has_eth && presets[0].is_mac30
+    assert presets[28].id == "128k" && !presets[28].is_mac30
     let cfg = LauncherCfg { media_dir: "/tmp/mac_roms", machine_id: "q700", ram_mb: 32, monitor: 16, eth_nat: true, share_mode: 2, persist_state: true }
     let parsed = parse_launcher_cfg(format_launcher_cfg(cfg))
     assert parsed.media_dir == "/tmp/mac_roms" && parsed.machine_id == "q700" && parsed.ram_mb == 32 && parsed.monitor == 16
     assert parsed.eth_nat && parsed.share_mode == 2 && parsed.persist_state
     assert display_dir("/Users/alice/MacROMs", "/Users/alice") == "~/MacROMs"
+    assert rom_checksum_matches("q800", 1048576, 0xf1acad13)
+    assert rom_checksum_matches("q950", 1048576, 0x3dc27823)
+    assert rom_checksum_matches("q900", 1048576, 0x420dbff3)
+    assert rom_checksum_matches("pb540c", 2097152, 0xb6909089)
+    assert rom_checksum_matches("q700", 1048576, 0x420dbff3)
+    assert rom_checksum_matches("plus", 131072, 0x4d1f8172)
+    assert vrom_matches("iifx", 32768, true) && !vrom_matches("iifx", 32768, false)
 }

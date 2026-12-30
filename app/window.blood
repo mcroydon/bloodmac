@@ -32,6 +32,7 @@ pub extern service HostIo {
     fn pick_folder_init_byte(byte: u64) = "bloodmac_pick_folder_init_byte";
     fn pick_folder() -> u64 = "bloodmac_pick_folder";
     fn pick_folder_byte(index: u64) -> u64 = "bloodmac_pick_folder_byte";
+    fn pick_file() -> u64 = "bloodmac_pick_file";
     fn nat_dns_ip() -> u64 = "bloodmac_nat_dns_ip";
     fn nat_buf_reset() = "bloodmac_nat_buf_reset";
     fn nat_buf_push(byte: u64) = "bloodmac_nat_buf_push";
@@ -44,6 +45,15 @@ pub extern service HostIo {
     fn nat_tcp_send(slot: u64) -> u64 = "bloodmac_nat_tcp_send";
     fn nat_tcp_recv(slot: u64) -> u64 = "bloodmac_nat_tcp_recv";
     fn nat_tcp_close(slot: u64) = "bloodmac_nat_tcp_close";
+    fn afp_root_set() -> u64 = "bloodmac_afp_root_set";
+    fn afp_p1_reset() = "bloodmac_afp_p1_reset";
+    fn afp_p1_byte(byte: u64) = "bloodmac_afp_p1_byte";
+    fn afp_p2_reset() = "bloodmac_afp_p2_reset";
+    fn afp_p2_byte(byte: u64) = "bloodmac_afp_p2_byte";
+    fn afp_data_reset() = "bloodmac_afp_data_reset";
+    fn afp_data_push(byte: u64) = "bloodmac_afp_data_push";
+    fn afp_data_byte(idx: u64) -> u64 = "bloodmac_afp_data_byte";
+    fn afp_op(op: u64, a1: u64, a2: u64, a3: u64) -> u64 = "bloodmac_afp_op";
     fn close() = "bloodmac_hostio_close";
 }
 
@@ -68,6 +78,7 @@ priv enum ToolbarAction {
     None,
     TogglePause,
     ToggleTurbo,
+    InsertFloppy,
     SaveState,
     RestoreState,
     Screenshot,
@@ -140,6 +151,7 @@ priv fn draw_display(d: Display, mut v: ui.View<ToolbarAction>) {
         }) { mut v =>
             v.button_styled("tb_pause", if d.paused { "Resume" } else { "Pause" }, btn_pause, .TogglePause)
             v.button_styled("tb_turbo", if d.turbo { "Turbo ON" } else { "Turbo" }, btn_turbo, .ToggleTurbo)
+            v.button_styled("tb_floppy", "Floppy…", btn, .InsertFloppy)
             v.button_styled("tb_save", "Save", btn, .SaveState)
             v.button_styled("tb_load", "Restore", btn, .RestoreState)
             v.button_styled("tb_shot", "Shot", btn, .Screenshot)
@@ -418,7 +430,7 @@ impl WindowGuest for Se30Guest {
             let my_raw = mac30.instruction_word(g.cpu, g.bus, 0x828, 2) ?? 0
             let mx: u64 = if mx_raw >= 32768 { 0 } else { mx_raw }
             let my: u64 = if my_raw >= 32768 { 0 } else { my_raw }
-            let is_fast_os = g.bus.model == .Quadra700 || g.bus.model == .Quadra650 || g.bus.model == .Quadra800 || g.bus.model == .IIfx || g.bus.model == .LCIII || g.bus.model == .ColorClassicII
+            let is_fast_os = g.bus.model == .Quadra700 || g.bus.model == .Quadra650 || g.bus.model == .Quadra800 || g.bus.model == .Quadra900 || g.bus.model == .Quadra950 || g.bus.model == .PowerBook520c || g.bus.model == .PowerBook540c || g.bus.model == .IIfx || g.bus.model == .LCIII || g.bus.model == .ColorClassicII
             let tx = if pointer.buttons.is_empty() { pointer.x } else { pointer.buttons[0].x }
             let ty = if pointer.buttons.is_empty() { pointer.y } else { pointer.buttons[0].y }
             let ex = if tx > mx { tx - mx } else { mx - tx }
@@ -699,7 +711,7 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
     let gh: u64 = if model == .PowerBook100 { 400 } else { 342 }
     let guest = CompactGuest { bus: move b, cpu: move c }
     let swaps = load_swap_disks(opts.swap_disks, model.has_superdrive(), model.disk_size())
-    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, gw, gh, ram_len, swaps, serial_live, false, false, model.has_superdrive(), model.disk_size(), state_path)?
+    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, gw, gh, ram_len, swaps, serial_live, false, false, model.has_superdrive(), model.disk_size(), state_path, "")?
     if !opts.state_save_path.is_empty() {
         std.sys.Fs.write(opts.state_save_path, guest.save_snapshot())?
     }
@@ -734,6 +746,10 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
         .Quadra700 => mac30.quadra700(move image)?,
         .Quadra650 => mac30.quadra650(move image)?,
         .Quadra800 => mac30.quadra800(move image)?,
+        .Quadra900 => mac30.quadra900(move image)?,
+        .Quadra950 => mac30.quadra950(move image)?,
+        .PowerBook520c => mac30.pb520c(move image)?,
+        .PowerBook540c => mac30.pb540c(move image)?,
         .Se30 => mac30.machine(move image, move video)?,
     }
     if !mac30.set_ram(mut b, opts.ram_bytes) {
@@ -753,7 +769,7 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
     }
     let pram_in = read_optional(opts.pram_path, 4096)
     if !pram_in.is_empty() {
-        if model == .ClassicII || model == .IIsi || model == .LCII || model == .ColorClassic || model == .LCIII || model == .ColorClassicII { mac30.egret_load_pram(mut b.egret, pram_in) }
+        if model == .ClassicII || model == .IIsi || model == .LCII || model == .ColorClassic || model == .LCIII || model == .ColorClassicII || model == .Quadra900 || model == .Quadra950 { mac30.egret_load_pram(mut b.egret, pram_in) }
         else { macplus.load_pram(mut b.rtc, pram_in) }
     }
     let scsi_base: Vec<u8> = []
@@ -816,6 +832,10 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
         .Quadra700 => "Bloodmac — Macintosh Quadra 700",
         .Quadra650 => "Bloodmac — Macintosh Quadra 650",
         .Quadra800 => "Bloodmac — Macintosh Quadra 800",
+        .Quadra900 => "Bloodmac — Macintosh Quadra 900",
+        .Quadra950 => "Bloodmac — Macintosh Quadra 950",
+        .PowerBook520c => "Bloodmac — Macintosh PowerBook 520c",
+        .PowerBook540c => "Bloodmac — Macintosh PowerBook 540c",
         .Se30 => "Bloodmac — Macintosh SE/30",
     }
     let has_cd = for m in opts.scsi_mounts.view_of() { if m.cdrom { break true } } else { false }
@@ -829,12 +849,12 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
     let title = format_window_title(base_title, ram_len, b.scsi.has_targets, has_cd, has_eth, serial_live)
     let guest = Se30Guest { bus: move b, cpu: move c }
     let swaps = load_swap_disks(opts.swap_disks, model != .MacII, 819200)
-    let rc = play_window(mut guest, title, check, hd, false, true, gw, gh, ram_len, swaps, serial_live, eth_live, nat_live, model != .MacII, 819200, state_path)?
+    let rc = play_window(mut guest, title, check, hd, false, true, gw, gh, ram_len, swaps, serial_live, eth_live, nat_live, model != .MacII, 819200, state_path, opts.share_dir)?
     if !opts.state_save_path.is_empty() {
         std.sys.Fs.write(opts.state_save_path, guest.save_snapshot())?
     }
     if !opts.pram_path.is_empty() {
-        let data = if model == .ClassicII || model == .IIsi || model == .LCII || model == .ColorClassic || model == .LCIII || model == .ColorClassicII { mac30.egret_save_pram(guest.bus.egret) } else { macplus.save_pram(guest.bus.rtc) }
+        let data = if model == .ClassicII || model == .IIsi || model == .LCII || model == .ColorClassic || model == .LCIII || model == .ColorClassicII || model == .Quadra900 || model == .Quadra950 { mac30.egret_save_pram(guest.bus.egret) } else { macplus.save_pram(guest.bus.rtc) }
         std.sys.Fs.write(opts.pram_path, data)?
     }
     if !opts.overlay_path.is_empty() && !disk.is_empty() && guest.bus.drive.dirty {
@@ -863,7 +883,7 @@ priv fn load_swap_disks(paths: [str], superdrive: bool, base_size: u64) -> Vec<V
     out
 }
 
-priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64, ram_bytes: u64, swaps: [Vec<u8>], serial_live: bool, eth_live: bool, nat_live: bool, superdrive: bool, base_disk_size: u64, state_path: str) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64, ram_bytes: u64, swaps: [Vec<u8>], serial_live: bool, eth_live: bool, nat_live: bool, superdrive: bool, base_disk_size: u64, state_path: str, share_dir: str) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let init_scale: f32 = if guest_w > 512 { 1.5 } else { 2.0 }
     let init_w = guest_w.to_f32() * init_scale
     let init_h = guest_h.to_f32() * init_scale
@@ -900,7 +920,10 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
     let paste_code: u64 = 255
     let paste_shift = false
     let nat = new_nat_router(nat_live)
-    if nat_live { nat_init_host(mut nat) }
+    if nat_live {
+        nat_init_host(mut nat)
+        let _ = nat_enable_afp(mut nat, share_dir)
+    }
     loop {
         let now = std.perf.now_ns()
         let wait = if now < deadline { (deadline - now + 999999) / 1000000 } else { 0 }
@@ -947,6 +970,30 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                                 let _ = sh.set_title(if paused { "$title [Paused]" } else if turbo { "$title [Turbo]" } else { title })
                                 deadline = std.perf.now_ns()
                                 std.sys.Stdio.eprintln(if turbo { "turbo speed ON" } else { "real-time speed ON" })
+                            },
+                            .InsertFloppy => {
+                                let plen = HostIo.pick_file()
+                                if plen > 0 {
+                                    let pbytes: Vec<u8> = Vec.with_capacity<u8>(plen)
+                                    for pi in 0..plen { pbytes.push(HostIo.pick_folder_byte(pi).to_u8()) }
+                                    let decoded = try std.text.from_utf8_slice(pbytes.view_of())
+                                    if decoded is .Ok(fpath) {
+                                        let loaded: Option<Vec<u8>> = try read_floppy(fpath)
+                                        if loaded is .Some(raw) {
+                                            if raw.len() == base_disk_size || (superdrive && raw.len() == 1474560) {
+                                                guest.insert_floppy(raw)
+                                                had_disk = true
+                                                empty_frames = 0
+                                                std.sys.Stdio.eprintln("inserted floppy: $fpath")
+                                            } else {
+                                                std.sys.Stdio.eprintln("ignoring $fpath: incompatible floppy size")
+                                            }
+                                        } else {
+                                            std.sys.Stdio.eprintln("ignoring $fpath: not a valid raw or Disk Copy 4.2 floppy image")
+                                        }
+                                    }
+                                }
+                                deadline = std.perf.now_ns()
                             },
                             .SaveState => {
                                 let w = try std.sys.Fs.write(state_path, guest.save_snapshot())

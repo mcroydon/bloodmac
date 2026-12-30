@@ -17,11 +17,45 @@ pub struct Scc {
     rx_b: Vec<u8> = [],
     tx_a: Vec<u8> = [],
     tx_b: Vec<u8> = [],
+    brg_deadline: [u64; 2] = [0; 2],
     loopback: bool = false,
 }
 
 pub fn new_scc() -> Scc {
     Scc { registers: Vec.filled(32, 0) }
+}
+
+pub fn scc_sync(mut s: Scc, cycles: u64) {
+    for ch in 0..2 {
+        let base = ch * 16
+        let brg_en = (s.registers[base + 14].to_u64() & 1) != 0
+        let zc_ie = (s.registers[base + 15].to_u64() & 2) != 0
+        if brg_en && zc_ie {
+            let tc = s.registers[base + 12].to_u64() | (s.registers[base + 13].to_u64() << 8)
+            let period = (tc + 2) * 4
+            if s.brg_deadline[ch] == 0 {
+                s.brg_deadline[ch] = cycles + period
+            } else if cycles >= s.brg_deadline[ch] {
+                s.pending |= 1 << ch
+                s.brg_deadline[ch] = cycles + period
+            }
+        } else {
+            s.brg_deadline[ch] = 0
+        }
+    }
+}
+
+pub fn scc_next_irq(s: Scc) -> u64 {
+    if (s.master & 8) == 0 { return 0 }
+    let next: u64 = 0
+    for ch in 0..2 {
+        let base = ch * 16
+        let d = s.brg_deadline[ch]
+        if d != 0 && (s.registers[base + 1].to_u64() & 1) != 0 {
+            if next == 0 || d < next { next = d }
+        }
+    }
+    next
 }
 
 pub fn scc_irq_active(s: Scc) -> bool {
@@ -156,6 +190,7 @@ pub fn scc_access(mut s: Scc, addr: u64, write: bool, value: u64) -> u64 {
                 s.tx_underrun |= ch_bit
                 if ch == 0 { s.rx_b.clear(); s.tx_b.clear() }
                 else { s.rx_a.clear(); s.tx_a.clear() }
+                s.brg_deadline[ch] = 0
             }
         }
         s.master = value & 63
@@ -167,6 +202,7 @@ pub fn scc_access(mut s: Scc, addr: u64, write: bool, value: u64) -> u64 {
             if (value & 0x30) == 0x20 { s.hunt |= channel } else { s.hunt &= 3 ^ channel }
         }
         if reg == 1 && (value & 2) == 0 { s.tx_pending &= 3 ^ channel }
+        if reg == 14 && (value & 1) == 0 { s.brg_deadline[if is_a { 1 } else { 0 }] = 0 }
     }
     0
 }

@@ -11,7 +11,10 @@
 #import <string.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
+#import <sys/statvfs.h>
+#import <sys/xattr.h>
 #import <termios.h>
+#import <time.h>
 #import <unistd.h>
 #import <util.h>
 
@@ -52,6 +55,16 @@ static uint8_t g_nat_tx[1500];
 static uint32_t g_nat_tx_len = 0;
 static uint8_t g_nat_rx[1500];
 static uint32_t g_nat_rx_len = 0;
+
+#define AFP_BUF_MAX 65536
+static char g_afp_root[PATH_MAX];
+static uint32_t g_afp_root_len = 0;
+static char g_afp_p1[2048];
+static uint32_t g_afp_p1_len = 0;
+static char g_afp_p2[2048];
+static uint32_t g_afp_p2_len = 0;
+static uint8_t g_afp_buf[AFP_BUF_MAX];
+static uint32_t g_afp_buf_len = 0;
 
 static void set_nonblock_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -340,6 +353,30 @@ uint64_t bloodmac_pick_folder_byte(uint64_t index) {
     return 0;
 }
 
+uint64_t bloodmac_pick_file(void) {
+    g_pick_out_len = 0;
+    if (![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseFiles = YES;
+        panel.canChooseDirectories = NO;
+        panel.allowsMultipleSelection = NO;
+        panel.title = @"Insert Floppy Disk Image";
+        panel.prompt = @"Insert";
+        if ([panel runModal] == NSModalResponseOK && panel.URL != nil && panel.URL.path != nil) {
+            const char *utf8 = [panel.URL.path UTF8String];
+            if (utf8 != NULL) {
+                size_t len = strlen(utf8);
+                if (len > 0 && len < sizeof(g_pick_out)) {
+                    memcpy(g_pick_out, utf8, len);
+                    g_pick_out_len = (uint32_t)len;
+                }
+            }
+        }
+    }
+    return (uint64_t)g_pick_out_len;
+}
+
 static int nat_ip_blocked(uint32_t ip) {
     uint8_t a = (uint8_t)(ip >> 24);
     uint8_t b = (uint8_t)((ip >> 16) & 0xff);
@@ -475,6 +512,327 @@ void bloodmac_nat_tcp_close(uint64_t slot) {
     if (slot < NAT_MAX_SOCKS) close_fd(&g_nat_tcp[slot]);
 }
 
+// Strictly confined host-directory backend for clean-room AFP 2.2 over TCP (10.0.2.2:548).
+static int afp_valid_rel(const char *rel) {
+    if (!rel) return 0;
+    if (rel[0] == '\0') return 1; // volume root
+    if (rel[0] == '/') return 0;
+    const char *p = rel;
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        size_t seg_len = slash ? (size_t)(slash - p) : strlen(p);
+        if (seg_len == 0 || seg_len > 255) return 0;
+        if ((seg_len == 1 && p[0] == '.') || (seg_len == 2 && p[0] == '.' && p[1] == '.')) return 0;
+        if (p[0] == '.') return 0; // block hidden dotfiles and AppleDouble sidecars
+        if (!slash) break;
+        p = slash + 1;
+    }
+    return 1;
+}
+
+static int afp_resolve(const char *rel, char *out, size_t outsz, int allow_missing_leaf) {
+    if (g_afp_root_len == 0 || !afp_valid_rel(rel)) return 0;
+    if (rel[0] == '\0') {
+        if (g_afp_root_len + 1 > outsz) return 0;
+        memcpy(out, g_afp_root, g_afp_root_len + 1);
+        return 1;
+    }
+    char cur[PATH_MAX];
+    if (g_afp_root_len + 1 > sizeof(cur)) return 0;
+    memcpy(cur, g_afp_root, g_afp_root_len + 1);
+    const char *p = rel;
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        size_t seg_len = slash ? (size_t)(slash - p) : strlen(p);
+        size_t cur_len = strlen(cur);
+        if (cur_len + 1 + seg_len + 1 > sizeof(cur)) return 0;
+        cur[cur_len] = '/';
+        memcpy(cur + cur_len + 1, p, seg_len);
+        cur[cur_len + 1 + seg_len] = '\0';
+        struct stat st;
+        if (lstat(cur, &st) == 0) {
+            if (S_ISLNK(st.st_mode)) return 0; // never follow symlinks
+            if (slash && !S_ISDIR(st.st_mode)) return 0;
+        } else {
+            if (slash || !allow_missing_leaf) return 0;
+        }
+        if (!slash) break;
+        p = slash + 1;
+    }
+    size_t final_len = strlen(cur);
+    if (final_len + 1 > outsz) return 0;
+    memcpy(out, cur, final_len + 1);
+    return 1;
+}
+
+static void afp_put_be32(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)((v >> 24) & 0xff);
+    dst[1] = (uint8_t)((v >> 16) & 0xff);
+    dst[2] = (uint8_t)((v >> 8) & 0xff);
+    dst[3] = (uint8_t)(v & 0xff);
+}
+
+static uint32_t afp_epoch_2000(time_t t) {
+    int64_t diff = (int64_t)t - 946684800LL;
+    if (diff < -2147483647LL) diff = -2147483647LL;
+    if (diff > 2147483647LL) diff = 2147483647LL;
+    return (uint32_t)(int32_t)diff;
+}
+
+static void afp_default_finfo(const char *path, uint8_t finfo[32]) {
+    memset(finfo, 0, 32);
+    ssize_t xn = getxattr(path, "com.apple.FinderInfo", finfo, 32, 0, XATTR_NOFOLLOW);
+    if (xn == 32) return;
+    memset(finfo, 0, 32);
+    const char *dot = strrchr(path, '.');
+    const char *ft = "????";
+    const char *fc = "????";
+    if (dot) {
+        if (strcasecmp(dot, ".txt") == 0 || strcasecmp(dot, ".md") == 0 ||
+            strcasecmp(dot, ".c") == 0 || strcasecmp(dot, ".h") == 0 ||
+            strcasecmp(dot, ".blood") == 0) {
+            ft = "TEXT"; fc = "ttxt";
+        } else if (strcasecmp(dot, ".sit") == 0 || strcasecmp(dot, ".hqx") == 0) {
+            ft = "SIT!"; fc = "SIT!";
+        } else if (strcasecmp(dot, ".img") == 0 || strcasecmp(dot, ".dsk") == 0 ||
+                   strcasecmp(dot, ".image") == 0) {
+            ft = "dImg"; fc = "ddsk";
+        } else if (strcasecmp(dot, ".bin") == 0) {
+            ft = "BINA"; fc = "hDmp";
+        } else if (strcasecmp(dot, ".pict") == 0 || strcasecmp(dot, ".pct") == 0) {
+            ft = "PICT"; fc = "ttxt";
+        }
+    }
+    memcpy(finfo, ft, 4);
+    memcpy(finfo + 4, fc, 4);
+}
+
+uint64_t bloodmac_afp_root_set(void) {
+    g_afp_root[0] = '\0';
+    g_afp_root_len = 0;
+    if (g_share_dir_len == 0) return 0;
+    char resolved[PATH_MAX];
+    if (!realpath(g_share_dir, resolved)) return 0;
+    struct stat st;
+    if (stat(resolved, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+    size_t len = strlen(resolved);
+    if (len == 0 || len >= sizeof(g_afp_root)) return 0;
+    while (len > 1 && resolved[len - 1] == '/') resolved[--len] = '\0';
+    memcpy(g_afp_root, resolved, len + 1);
+    g_afp_root_len = (uint32_t)len;
+    return 1;
+}
+
+void bloodmac_afp_p1_reset(void) { g_afp_p1_len = 0; g_afp_p1[0] = '\0'; }
+void bloodmac_afp_p1_byte(uint64_t byte) {
+    if (g_afp_p1_len + 1 < sizeof(g_afp_p1) && byte != 0 && byte < 256) {
+        g_afp_p1[g_afp_p1_len++] = (char)byte;
+        g_afp_p1[g_afp_p1_len] = '\0';
+    }
+}
+void bloodmac_afp_p2_reset(void) { g_afp_p2_len = 0; g_afp_p2[0] = '\0'; }
+void bloodmac_afp_p2_byte(uint64_t byte) {
+    if (g_afp_p2_len + 1 < sizeof(g_afp_p2) && byte != 0 && byte < 256) {
+        g_afp_p2[g_afp_p2_len++] = (char)byte;
+        g_afp_p2[g_afp_p2_len] = '\0';
+    }
+}
+void bloodmac_afp_data_reset(void) { g_afp_buf_len = 0; }
+void bloodmac_afp_data_push(uint64_t byte) {
+    if (g_afp_buf_len < AFP_BUF_MAX) g_afp_buf[g_afp_buf_len++] = (uint8_t)(byte & 0xff);
+}
+uint64_t bloodmac_afp_data_byte(uint64_t idx) {
+    if (idx < g_afp_buf_len) return (uint64_t)g_afp_buf[idx];
+    return 0;
+}
+
+static int afp_open_fork_path(const char *full, int is_rsrc, char *out, size_t outsz) {
+    if (!is_rsrc) {
+        size_t n = strlen(full);
+        if (n + 1 > outsz) return 0;
+        memcpy(out, full, n + 1);
+        return 1;
+    }
+    int n = snprintf(out, outsz, "%s/..namedfork/rsrc", full);
+    return (n > 0 && (size_t)n < outsz) ? 1 : 0;
+}
+
+uint64_t bloodmac_afp_op(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3) {
+    char full[PATH_MAX];
+    char full2[PATH_MAX];
+    char fpath[PATH_MAX + 32];
+    if (op == 1) { // STAT
+        if (!afp_resolve(g_afp_p1, full, sizeof(full), 0)) return 0;
+        struct stat st;
+        if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) return 0;
+        memset(g_afp_buf, 0, 64);
+        g_afp_buf_len = 64;
+        uint32_t dlen = 0, rlen = 0, offspring = 0;
+        uint64_t kind = 0;
+        if (S_ISREG(st.st_mode)) {
+            kind = 1;
+            dlen = st.st_size > 0x7fffffff ? 0x7fffffffU : (uint32_t)st.st_size;
+            if (afp_open_fork_path(full, 1, fpath, sizeof(fpath))) {
+                struct stat rst;
+                if (stat(fpath, &rst) == 0 && rst.st_size > 0) {
+                    rlen = rst.st_size > 0x7fffffff ? 0x7fffffffU : (uint32_t)rst.st_size;
+                }
+            }
+            afp_default_finfo(full, g_afp_buf + 20);
+        } else if (S_ISDIR(st.st_mode)) {
+            kind = 2;
+            DIR *d = opendir(full);
+            if (d) {
+                struct dirent *ent;
+                while ((ent = readdir(d)) != NULL && offspring < 65535) {
+                    if (ent->d_name[0] == '.') continue;
+                    int cn = snprintf(fpath, sizeof(fpath), "%s/%s", full, ent->d_name);
+                    if (cn <= 0 || (size_t)cn >= sizeof(fpath)) continue;
+                    struct stat cst;
+                    if (lstat(fpath, &cst) == 0 && (S_ISREG(cst.st_mode) || S_ISDIR(cst.st_mode))) offspring++;
+                }
+                closedir(d);
+            }
+            ssize_t xn = getxattr(full, "com.apple.FinderInfo", g_afp_buf + 20, 32, 0, XATTR_NOFOLLOW);
+            if (xn != 32) memset(g_afp_buf + 20, 0, 32);
+        } else {
+            return 0;
+        }
+        afp_put_be32(g_afp_buf + 0, dlen);
+        afp_put_be32(g_afp_buf + 4, rlen);
+        afp_put_be32(g_afp_buf + 8, afp_epoch_2000(st.st_birthtimespec.tv_sec ? st.st_birthtimespec.tv_sec : st.st_mtime));
+        afp_put_be32(g_afp_buf + 12, afp_epoch_2000(st.st_mtime));
+        afp_put_be32(g_afp_buf + 16, offspring);
+        afp_put_be32(g_afp_buf + 52, afp_epoch_2000(time(NULL)));
+        return kind;
+    }
+    if (op == 2) { // LIST
+        if (!afp_resolve(g_afp_p1, full, sizeof(full), 0)) return 0;
+        DIR *d = opendir(full);
+        if (!d) return 0;
+        char names[512][256];
+        uint32_t count = 0;
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL && count < 512) {
+            if (ent->d_name[0] == '.') continue;
+            size_t nlen = strlen(ent->d_name);
+            if (nlen == 0 || nlen > 250) continue;
+            int cn = snprintf(fpath, sizeof(fpath), "%s/%s", full, ent->d_name);
+            if (cn <= 0 || (size_t)cn >= sizeof(fpath)) continue;
+            struct stat cst;
+            if (lstat(fpath, &cst) != 0 || !(S_ISREG(cst.st_mode) || S_ISDIR(cst.st_mode))) continue;
+            memcpy(names[count], ent->d_name, nlen + 1);
+            count++;
+        }
+        closedir(d);
+        if (count > 1) qsort(names, count, sizeof(names[0]), cmp_share_names);
+        uint32_t pos = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            size_t nlen = strlen(names[i]);
+            if (pos + 1 + nlen >= AFP_BUF_MAX) break;
+            g_afp_buf[pos++] = (uint8_t)nlen;
+            memcpy(g_afp_buf + pos, names[i], nlen);
+            pos += (uint32_t)nlen;
+        }
+        g_afp_buf_len = pos;
+        return (uint64_t)pos;
+    }
+    if (op == 3) { // READ (a1=is_rsrc, a2=offset, a3=count)
+        if (!afp_resolve(g_afp_p1, full, sizeof(full), 0)) return 0x100000000ULL;
+        if (!afp_open_fork_path(full, a1 != 0, fpath, sizeof(fpath))) return 0x100000000ULL;
+        uint32_t req = a3 > AFP_BUF_MAX ? AFP_BUF_MAX : (uint32_t)a3;
+        int fd = open(fpath, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            if (a1 != 0 && errno == ENOENT) { g_afp_buf_len = 0; return 0; }
+            return 0x100000000ULL;
+        }
+        ssize_t n = pread(fd, g_afp_buf, req, (off_t)a2);
+        close(fd);
+        if (n < 0) { g_afp_buf_len = 0; return 0x100000000ULL; }
+        g_afp_buf_len = (uint32_t)n;
+        return (uint64_t)n;
+    }
+    if (op == 4) { // WRITE (a1=is_rsrc, a2=offset, a3=from_eof)
+        if (!afp_resolve(g_afp_p1, full, sizeof(full), 0)) return 0xffffffffffffffffULL;
+        if (!afp_open_fork_path(full, a1 != 0, fpath, sizeof(fpath))) return 0xffffffffffffffffULL;
+        int fd = open(fpath, O_RDWR | O_CLOEXEC);
+        if (fd < 0 && a1 != 0) fd = open(fpath, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0) return 0xffffffffffffffffULL;
+        off_t off = (off_t)a2;
+        if (a3 != 0) {
+            off_t end = lseek(fd, 0, SEEK_END);
+            if (end < 0) { close(fd); return 0xffffffffffffffffULL; }
+            off = end + (off_t)(int64_t)a2;
+            if (off < 0) off = 0;
+        }
+        ssize_t n = g_afp_buf_len > 0 ? pwrite(fd, g_afp_buf, g_afp_buf_len, off) : 0;
+        close(fd);
+        if (n < 0) return 0xffffffffffffffffULL;
+        return (uint64_t)(off + n);
+    }
+    if (op == 5) { // TRUNCATE (a1=is_rsrc, a2=new_size)
+        if (!afp_resolve(g_afp_p1, full, sizeof(full), 0)) return 0;
+        if (!afp_open_fork_path(full, a1 != 0, fpath, sizeof(fpath))) return 0;
+        int fd = open(fpath, O_RDWR | O_CLOEXEC);
+        if (fd < 0) return (a1 != 0 && a2 == 0) ? 1 : 0;
+        int rc = ftruncate(fd, (off_t)a2);
+        close(fd);
+        return rc == 0 ? 1 : 0;
+    }
+    if (op == 6) { // CREATE_FILE (a1=hard/overwrite)
+        if (g_afp_p1_len == 0 || !afp_resolve(g_afp_p1, full, sizeof(full), 1)) return 2;
+        int flags = O_RDWR | O_CREAT | O_CLOEXEC | (a1 ? O_TRUNC : O_EXCL);
+        int fd = open(full, flags, 0644);
+        if (fd < 0) return (errno == EEXIST) ? 1 : 2;
+        close(fd);
+        return 0;
+    }
+    if (op == 7) { // CREATE_DIR
+        if (g_afp_p1_len == 0 || !afp_resolve(g_afp_p1, full, sizeof(full), 1)) return 2;
+        if (mkdir(full, 0755) != 0) return (errno == EEXIST) ? 1 : 2;
+        return 0;
+    }
+    if (op == 8) { // DELETE
+        if (g_afp_p1_len == 0 || !afp_resolve(g_afp_p1, full, sizeof(full), 0)) return 1;
+        struct stat st;
+        if (lstat(full, &st) != 0) return 1;
+        if (S_ISDIR(st.st_mode)) {
+            if (rmdir(full) == 0) return 0;
+            return (errno == ENOTEMPTY || errno == EEXIST) ? 2 : 3;
+        }
+        return unlink(full) == 0 ? 0 : 3;
+    }
+    if (op == 9) { // RENAME (p1 -> p2)
+        if (g_afp_p1_len == 0 || g_afp_p2_len == 0) return 3;
+        if (!afp_resolve(g_afp_p1, full, sizeof(full), 0)) return 2;
+        if (!afp_resolve(g_afp_p2, full2, sizeof(full2), 1)) return 3;
+        struct stat st2;
+        if (lstat(full2, &st2) == 0) return 1; // target exists
+        return rename(full, full2) == 0 ? 0 : 3;
+    }
+    if (op == 10) { // SET_FINFO
+        if (g_afp_buf_len < 32 || !afp_resolve(g_afp_p1, full, sizeof(full), 0)) return 0;
+        return setxattr(full, "com.apple.FinderInfo", g_afp_buf, 32, 0, XATTR_NOFOLLOW) == 0 ? 1 : 0;
+    }
+    if (op == 11) { // VOL_STAT
+        if (g_afp_root_len == 0) return 0;
+        struct statvfs sv;
+        uint32_t free_b = 0x40000000U, total_b = 0x7fffffffU;
+        if (statvfs(g_afp_root, &sv) == 0) {
+            uint64_t f = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+            uint64_t t = (uint64_t)sv.f_blocks * (uint64_t)sv.f_frsize;
+            free_b = f > 0x7fffffffULL ? 0x7fffffffU : (uint32_t)f;
+            total_b = t > 0x7fffffffULL ? 0x7fffffffU : (uint32_t)t;
+        }
+        g_afp_buf_len = 12;
+        afp_put_be32(g_afp_buf + 0, free_b);
+        afp_put_be32(g_afp_buf + 4, total_b);
+        afp_put_be32(g_afp_buf + 8, afp_epoch_2000(time(NULL)));
+        return 1;
+    }
+    return 0;
+}
+
 void bloodmac_hostio_close(void) {
     close_fd(&g_serial_pty);
     close_fd(&g_serial_client);
@@ -491,4 +849,7 @@ void bloodmac_hostio_close(void) {
     if (g_share_rsrc) { free(g_share_rsrc); g_share_rsrc = NULL; }
     g_share_rsrc_len = 0;
     g_share_count = 0;
+    g_afp_root_len = 0;
+    g_afp_root[0] = '\0';
+    g_afp_buf_len = 0;
 }

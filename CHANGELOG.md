@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.2.3
+
+- Add **Macintosh Quadra 900 & Quadra 950** (`q900-*`, `q950-*`): dual-channel
+  NCR 53C96 ESP SCSI, SCC/SWIM 65C02 IOPs, Z8530 SCC BRG zero-count interrupts
+  (`pkg/macplus/devices.blood`), Egret ADB/PRAM, and DAFB 640×480–1152×870
+  video, verified on unmodified `420DBFF3` (Q900) and `3DC27823` (Q950) ROMs
+  booting no-disk, Mac OS 7.5.3, and Mac OS 8.1 (`tools/q900-test.sh`).
+- Add **Macintosh PowerBook 520c & 540c (Blackbird)** (`pb520c-*`, `pb540c-*`):
+  68LC040 (`has_fpu = false`), 2 MiB `B6909089` ROM, clean-room CSC 640×480
+  8bpp color LCD (`pkg/mac30/csc.blood`), and PG&E serial PMU fixed/variable
+  reply framing + `0x6f` dual-bay EMM smart battery status
+  (`pkg/macplus/pmu.blood`, gated to `is_pge` so PowerBook 100/140/170 stay
+  bit-exact), verified with full brightness, 100% dual batteries, and AC icon
+  on Mac OS 7.5.3 and Mac OS 8.1 (`tools/pb500-test.sh`).
+- Upgrade **Launcher & Toolbar**: ROM auto-matching by 4-byte checksum and file
+  size across all 29 classic Macs (`app/launcher.blood`) plus a live `Floppy…`
+  file picker (`NSOpenPanel`) in the emulator toolbar (`app/window.blood`,
+  `app/hostio.m`).
+- Add **Two-Way Host ↔ Classic Mac File Sharing (AFP 2.2 over TCP / DSI)**:
+  clean-room AFP 2.2 / DSI server (`app/afp.blood`) inside `--eth-nat` at
+  `10.0.2.2:548` (`app/net.blood`) backed by `--share-dir DIR` with strictly
+  confined host directory ops (`app/hostio.m`: canonical root checks, `lstat`
+  symlink refusal, dotfile/`..` rejection), native macOS resource forks
+  (`..namedfork/rsrc`), `com.apple.FinderInfo` xattrs, and end-to-end TCP + DSI
+  + AFP read/write unit test.
+- Accelerate **68040 Execution & Deep Conformance (`vectors30`)**: Quadra 800
+  Mac OS 8.1 (360M steps) improved from `6.34s` (`56.8 MIPS`) to **`4.97–5.06s`
+  (`72.9 MIPS`, `-18.5%` cycles, bit-exact)** via O(1) generation-tagged TLB
+  with 8K dual-slot fills and `ITT0 != DTT0` safety, hot/cold
+  `fetch16`/`load`/`store`/`address` split, leaf `store()`, inline opcode fetch,
+  and `--lto full` (`scripts/build.sh`). Extended `tools/conformance.py --mac30`
+  to run all **127/127** `SingleStepTests/m68000` fixtures (**317,500 cases**)
+  through `pkg/mac30` + real 3-level 68040 8K MMU tables, catching and fixing
+  4 CPU bugs (`BTST Dn, #imm`, `NEGX` `V` flag with `X=1`, `DIVU`/`DIVS`
+  overflow flags) and 5 unaligned register-shift `u64` underflows in
+  `pkg/mac30/bus.blood`.
+
 ## 0.2.2
 
 - Upgrade workspace toolchain, `package.lock`, and CI to **Blood `0.0.28`**,

@@ -23,10 +23,26 @@ pub enum Model {
     Quadra700,
     Quadra650,
     Quadra800,
+    Quadra900,
+    Quadra950,
+    PowerBook520c,
+    PowerBook540c,
+}
+
+priv fn is_quadra(m: Model) -> bool {
+    m == .Quadra700 || m == .Quadra650 || m == .Quadra800 || m == .Quadra900 || m == .Quadra950
+}
+
+priv fn is_pb500(m: Model) -> bool {
+    m == .PowerBook520c || m == .PowerBook540c
 }
 
 priv fn has_040(m: Model) -> bool {
-    m == .Quadra700 || m == .Quadra650 || m == .Quadra800
+    is_quadra(m) || is_pb500(m)
+}
+
+priv fn is_q900(m: Model) -> bool {
+    m == .Quadra900 || m == .Quadra950
 }
 
 priv fn has_iosb(m: Model) -> bool {
@@ -62,7 +78,7 @@ priv fn has_toby(m: Model) -> bool {
 }
 
 priv fn has_egret(m: Model) -> bool {
-    m == .IIsi || has_v8(m) || has_sonora(m)
+    m == .IIsi || has_v8(m) || has_sonora(m) || is_q900(m)
 }
 
 priv fn has_nubus_eth(m: Model) -> bool {
@@ -153,10 +169,42 @@ priv fn timers_write(mut t: ViaTimers, reg: u64, value: u64, tick: u64, acr: u64
 }
 
 pub struct Bus {
-    model: Model = .Se30,
-    rom: Vec<u8>,
-    video_rom: Vec<u8>,
+    // Hot interpreter fields packed into the first cache lines of Bus for ARM64 immediate addressing.
     ram: Vec<u8>,
+    rom: Vec<u8>,
+    cycles: u64 = 0,
+    next_irq_cycle: u64 = 0,
+    last_irq_cycle: u64 = 0,
+    overlay: bool = true,
+    tc: u64 = 0,
+    tt0: u64 = 0,
+    tt1: u64 = 0,
+    tlb_gen: u64 = 0x200000,
+    fetch_tag: u64 = 0,
+    fetch_base: u64 = 0,
+    fetch_is_rom: bool = false,
+    pt_lo: u64 = 0xffffffffffffffff,
+    pt_hi: u64 = 0,
+    model: Model = .Se30,
+    tlb_r_tag: [u64; 256] = [0; 256],
+    tlb_w_tag: [u64; 256] = [0; 256],
+    tlb_phys: [u64; 256] = [0; 256],
+    scc: macplus.Scc = macplus.new_scc(),
+    dafb: Dafb = empty_dafb(),
+    csc: Csc = empty_csc(),
+    crp: u64 = 0,
+    srp: u64 = 0,
+    tc040: u64 = 0,
+    urp: u64 = 0,
+    srp040: u64 = 0,
+    itt0: u64 = 0,
+    itt1: u64 = 0,
+    dtt0: u64 = 0,
+    dtt1: u64 = 0,
+    video_frame: u64 = 0,
+    video_irq: bool = false,
+    legacy_vblank: bool = true,
+    video_rom: Vec<u8>,
     video_ram: Vec<u8>,
     toby: Toby = empty_toby(),
     rbv: Rbv = new_rbv(6),
@@ -170,13 +218,12 @@ pub struct Bus {
     scsi_dma_ctrl: u64 = 0,
     scsi_dma_count: u64 = 0,
     scsi_dma_addr: u64 = 0,
-    dafb: Dafb = empty_dafb(),
     esp: Esp = Esp {},
+    esp1: Esp = Esp {},
     sonic: Sonic = empty_sonic(),
     djmemc_regs: [u64; 64] = [0; 64],
     iosb_regs: [u64; 32] = [0; 32],
     eth: Ethernet = Ethernet {},
-    overlay: bool = true,
     via1_a: u64 = 0,
     via1_ddra: u64 = 0,
     adb_via: macplus.Via = macplus.Via {},
@@ -198,47 +245,21 @@ pub struct Bus {
     via2_timers: ViaTimers = ViaTimers {},
     via2_sr: u64 = 0,
     scsi: macplus.Scsi = macplus.Scsi {},
-    scc: macplus.Scc = macplus.new_scc(),
     sound: Sound = Sound {},
     iwm: macplus.Iwm = macplus.Iwm {},
     swim: macplus.Swim = macplus.Swim {},
     drive: macplus.Drive = macplus.Drive { media: [], superdrive: true },
-    cycles: u64 = 0,
-    tc: u64 = 0,
-    crp: u64 = 0,
-    srp: u64 = 0,
-    tt0: u64 = 0,
-    tt1: u64 = 0,
-    tc040: u64 = 0,
-    urp: u64 = 0,
-    srp040: u64 = 0,
-    itt0: u64 = 0,
-    itt1: u64 = 0,
-    dtt0: u64 = 0,
-    dtt1: u64 = 0,
-    video_frame: u64 = 0,
-    video_irq: bool = false,
-    legacy_vblank: bool = true,
-    tlb_r_tag: [u64; 256] = [0xffffffffffffffff; 256],
-    tlb_w_tag: [u64; 256] = [0xffffffffffffffff; 256],
-    tlb_phys: [u64; 256] = [0; 256],
-    pt_lo: u64 = 0xffffffffffffffff,
-    pt_hi: u64 = 0,
-    next_irq_cycle: u64 = 0,
-    last_irq_cycle: u64 = 0,
-    fetch_tag: u64 = 0xffffffffffffffff,
-    fetch_base: u64 = 0,
-    fetch_is_rom: bool = false,
 }
 
 pub fn flush_tlb(mut b: Bus) {
-    for i in 0..256 {
-        b.tlb_r_tag[i] = 0xffffffffffffffff
-        b.tlb_w_tag[i] = 0xffffffffffffffff
+    b.tlb_gen += 0x200000
+    if b.tlb_gen >= 0xffffffffff000000 {
+        for i in 0..256 { b.tlb_r_tag[i] = 0; b.tlb_w_tag[i] = 0 }
+        b.tlb_gen = 0x200000
     }
     b.pt_lo = 0xffffffffffffffff
     b.pt_hi = 0
-    b.fetch_tag = 0xffffffffffffffff
+    b.fetch_tag = 0
 }
 
 // The ROM's 24- and 32-bit maps use short tables and early-termination
@@ -357,7 +378,7 @@ priv fn physical_040(b: Bus, address: u64, access: Translation) -> u64 fails { F
 priv fn translate_040(mut b: Bus, address: u64, access: Translation) -> u64 fails { Fault } {
     let vpn = address >> 12
     let slot = vpn & 255
-    let tag = (vpn << 1) | (if access.supervisor { 1 } else { 0 })
+    let tag = b.tlb_gen | (vpn << 1) | (if access.supervisor { 1 } else { 0 })
     if access.writing {
         if b.tlb_w_tag[slot] == tag { return b.tlb_phys[slot] | (address & 0xfff) }
     } else {
@@ -371,7 +392,7 @@ priv fn translate_040(mut b: Bus, address: u64, access: Translation) -> u64 fail
         if b.itt0 == b.dtt0 && b.itt1 == b.dtt1 {
             b.tlb_phys[slot] = address & 0xfffff000
             b.tlb_r_tag[slot] = tag
-            b.tlb_w_tag[slot] = if wp { 0xffffffffffffffff } else { tag }
+            b.tlb_w_tag[slot] = if wp { 0 } else { tag }
         }
         return address
     }
@@ -381,7 +402,7 @@ priv fn translate_040(mut b: Bus, address: u64, access: Translation) -> u64 fail
         if b.itt0 == b.dtt0 && b.itt1 == b.dtt1 {
             b.tlb_phys[slot] = address & 0xfffff000
             b.tlb_r_tag[slot] = tag
-            b.tlb_w_tag[slot] = if wp { 0xffffffffffffffff } else { tag }
+            b.tlb_w_tag[slot] = if wp { 0 } else { tag }
         }
         return address
     }
@@ -426,10 +447,21 @@ priv fn translate_040(mut b: Bus, address: u64, access: Translation) -> u64 fail
     }
     let phys = if page_8k { (page_entry & 0xffffe000) | (address & 0x1fff) }
         else { (page_entry & 0xfffff000) | (address & 0xfff) }
-    if b.itt0 == b.dtt0 && b.itt1 == b.dtt1 {
-        b.tlb_phys[slot] = phys & 0xfffff000
+    let same_it = (b.itt0 == b.dtt0 && b.itt1 == b.dtt1) ||
+        (!ttr040_matches(b.itt0, address, access.supervisor) && !ttr040_matches(b.itt1, address, access.supervisor))
+    if same_it {
+        let p4k = phys & 0xfffff000
+        let wtag = if wp || !dirty_now { 0 } else { tag }
+        b.tlb_phys[slot] = p4k
         b.tlb_r_tag[slot] = tag
-        b.tlb_w_tag[slot] = if wp || !dirty_now { 0xffffffffffffffff } else { tag }
+        b.tlb_w_tag[slot] = wtag
+        if page_8k {
+            let slot2 = slot ^ 1
+            let tag2 = tag ^ 2
+            b.tlb_phys[slot2] = p4k ^ 0x1000
+            b.tlb_r_tag[slot2] = tag2
+            b.tlb_w_tag[slot2] = if wp || !dirty_now { 0 } else { tag2 }
+        }
     }
     phys
 }
@@ -613,7 +645,7 @@ pub fn translate(mut b: Bus, address: u64, access: Translation) -> u64 fails { F
     if ((b.tt0 | b.tt1) & 0x8000) != 0 && (tt_matches(b.tt0, address, access) || tt_matches(b.tt1, address, access)) { return address }
     let vpn = address >> 12
     let slot = vpn & 255
-    let tag = (vpn << 1) | (if access.supervisor { 1 } else { 0 })
+    let tag = b.tlb_gen | (vpn << 1) | (if access.supervisor { 1 } else { 0 })
     if access.writing {
         if b.tlb_w_tag[slot] == tag { return b.tlb_phys[slot] | (address & 0xfff) }
     } else {
@@ -681,7 +713,7 @@ pub fn translate(mut b: Bus, address: u64, access: Translation) -> u64 fails { F
             if remaining >= 12 && ps >= 12 {
                 b.tlb_phys[slot] = phys & 0xfffff000
                 b.tlb_r_tag[slot] = tag
-                b.tlb_w_tag[slot] = if protected || !dirty_now { 0xffffffffffffffff } else { tag }
+                b.tlb_w_tag[slot] = if protected || !dirty_now { 0 } else { tag }
             }
             return phys
         }
@@ -709,7 +741,7 @@ pub fn translate(mut b: Bus, address: u64, access: Translation) -> u64 fails { F
             if remaining >= 12 && ps >= 12 {
                 b.tlb_phys[slot] = phys & 0xfffff000
                 b.tlb_r_tag[slot] = tag
-                b.tlb_w_tag[slot] = if protected || !dirty_now { 0xffffffffffffffff } else { tag }
+                b.tlb_w_tag[slot] = if protected || !dirty_now { 0 } else { tag }
             }
             return phys
         }
@@ -742,15 +774,10 @@ priv fn schedule_irq(mut b: Bus) {
         if b.egret.poll_due != 0 && b.egret.autopoll && b.egret.phase == 0 && b.egret.treq && b.egret.poll_due < next {
             next = b.egret.poll_due
         }
-    } else if is_pb(b.model) {
+    } else if is_pb(b.model) || is_pb500(b.model) {
         let pt = macplus.pmu_next_event(b.pmu)
         if pt != 0 && pt < next { next = pt }
-    } else if b.model == .IIfx {
-        if !b.scc_iop.in_reset || !b.swim_iop.in_reset {
-            let t = b.cycles + 4096
-            if t < next { next = t }
-        }
-    } else {
+    } else if b.model != .IIfx {
         if b.adb.due != 0 {
             let t = b.adb.due * 2
             if t < next { next = t }
@@ -764,8 +791,16 @@ priv fn schedule_irq(mut b: Bus) {
             if t < next { next = t }
         }
     }
+    if b.model == .IIfx || is_q900(b.model) {
+        if !b.scc_iop.in_reset || !b.swim_iop.in_reset {
+            let t = b.cycles + 4096
+            if t < next { next = t }
+        }
+    }
     let asc_t = sound_next_irq(b.sound)
     if asc_t != 0 && asc_t < next { next = asc_t }
+    let scc_t = macplus.scc_next_irq(b.scc)
+    if scc_t != 0 && scc_t < next { next = scc_t }
     b.next_irq_cycle = next
     b.last_irq_cycle = b.cycles
 }
@@ -896,13 +931,24 @@ pub fn interrupt_level(mut b: Bus) -> u64 {
         }
     }
     video_sync(mut b)
-    if has_040(b.model) {
+    macplus.scc_sync(mut b.scc, b.cycles)
+    if is_quadra(b.model) {
+        if is_q900(b.model) { iifx_sync_iops(mut b) }
         if !b.sonic.rx_queue.is_empty() { let _ = sonic_deliver_rx(mut b.sonic, mut b.ram) }
-        if b.esp.irq { b.via2_timers.flags |= 0x08 }
+        if b.esp.irq || b.esp1.irq { b.via2_timers.flags |= 0x08 }
         else { b.via2_timers.flags &= 0xf7 }
-        if b.esp.drq { b.via2_timers.flags |= 0x01 }
-        else { b.via2_timers.flags &= 0xfe }
+        if is_q900(b.model) {
+            if b.swim_iop.hint { b.via2_timers.flags |= 0x01 }
+            else { b.via2_timers.flags &= 0xfe }
+        } else {
+            if b.esp.drq { b.via2_timers.flags |= 0x01 }
+            else { b.via2_timers.flags &= 0xfe }
+        }
         if b.dafb.int_status != 0 || b.sonic.irq { b.via2_timers.flags |= 0x02 }
+    }
+    if is_pb500(b.model) {
+        if !b.sonic.rx_queue.is_empty() { let _ = sonic_deliver_rx(mut b.sonic, mut b.ram) }
+        if b.sonic.irq { b.via2_timers.flags |= 0x02 }
     }
     if b.eth.enabled {
         let irq = eth_irq_active(b.eth)
@@ -910,7 +956,7 @@ pub fn interrupt_level(mut b: Bus) -> u64 {
         else if has_toby(b.model) && irq { b.via2_timers.flags |= 2 }
     }
     schedule_irq(mut b)
-    if macplus.scc_irq_active(b.scc) { return 4 }
+    if macplus.scc_irq_active(b.scc) || (is_q900(b.model) && b.scc_iop.hint) { return 4 }
     if has_rbv(b.model) {
         if rbv_irq_active(b.rbv) { 2 }
         else if (b.via1_timers.flags & b.via1_ier) != 0 { 1 }
@@ -930,7 +976,16 @@ priv fn video_sync(mut b: Bus) {
         }
         return
     }
-    if has_040(b.model) {
+    if is_pb500(b.model) {
+        if field != b.video_frame {
+            b.via1_timers.flags |= 2
+            if field / 60 != b.video_frame / 60 { b.via1_timers.flags |= 1 }
+            let _ = csc_vbl_tick(mut b.csc)
+            b.video_frame = field
+        }
+        return
+    }
+    if is_quadra(b.model) {
         if field != b.video_frame {
             b.via1_timers.flags |= 2
             if field / 60 != b.video_frame / 60 { b.via1_timers.flags |= 1 }
@@ -1003,6 +1058,7 @@ pub fn frame_bits(b: Bus) -> [u8] {
 pub fn screen(b: Bus) -> Vec<u8> {
     if b.toby.present { return toby_screen_ppm(b.toby) }
     if b.dafb.present { return dafb_screen_ppm(b.dafb) }
+    if b.csc.present { return csc_screen_ppm(b.csc) }
     if has_vdac(b.model) { return rbv_screen_ppm(b.rbv, b.ram) }
     if has_sonora(b.model) { return sonora_screen_ppm(b.rbv, b.video_ram) }
     if has_ariel(b.model) { return v8_screen_ppm(b.rbv, b.video_ram) }
@@ -1016,6 +1072,7 @@ pub fn screen(b: Bus) -> Vec<u8> {
 pub fn display_width(b: Bus) -> u64 {
     if b.toby.present { if b.toby.is_jmfb { jmfb_width(b.toby) } else { 640 } }
     else if b.dafb.present { dafb_width(b.dafb) }
+    else if b.csc.present { csc_width(b.csc) }
     else if is_pb(b.model) { 640 }
     else if has_vdac(b.model) { 640 }
     else if has_ariel(b.model) { v8_width(b.rbv) }
@@ -1025,6 +1082,7 @@ pub fn display_width(b: Bus) -> u64 {
 pub fn display_height(b: Bus) -> u64 {
     if b.toby.present { if b.toby.is_jmfb { jmfb_height(b.toby) } else { 480 } }
     else if b.dafb.present { dafb_height(b.dafb) }
+    else if b.csc.present { csc_height(b.csc) }
     else if is_pb(b.model) { 400 }
     else if has_vdac(b.model) { 480 }
     else if has_ariel(b.model) { v8_height(b.rbv) }
@@ -1034,6 +1092,7 @@ pub fn display_height(b: Bus) -> u64 {
 pub fn render_rgba(b: Bus, mut rgba: Vec<u8>) {
     if b.toby.present { toby_render_rgba(b.toby, mut rgba) }
     else if b.dafb.present { dafb_render_rgba(b.dafb, mut rgba) }
+    else if b.csc.present { csc_render_rgba(b.csc, mut rgba) }
     else if has_vdac(b.model) { rbv_render_rgba(b.rbv, b.ram, mut rgba) }
     else if has_sonora(b.model) { sonora_render_rgba(b.rbv, b.video_ram, mut rgba) }
     else if has_ariel(b.model) { v8_render_rgba(b.rbv, b.video_ram, mut rgba) }
@@ -1044,11 +1103,11 @@ priv fn adb_sync(mut b: Bus) {
         egret_sync(mut b.egret, mut b.adb_via.shift, mut b.via1_timers.flags, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
         return
     }
-    if is_pb(b.model) {
+    if is_pb(b.model) || is_pb500(b.model) {
         macplus.pmu_sync(mut b.pmu, mut b.via1_timers.flags, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
         return
     }
-    if b.model == .IIfx { return }
+    if b.model == .IIfx || is_q900(b.model) { return }
     macplus.adb_port_sync(mut b.adb, mut b.adb_via, mut b.keys, mut b.key_index, b.cycles / 2)
     b.via1_timers.flags |= b.adb_via.ifr & 4
 }
@@ -1098,7 +1157,8 @@ pub fn iisi(move rom: Vec<u8>) -> Bus fails { Fault } {
 pub fn Model.valid_ram(m: Model, bytes: u64) -> bool {
     if m == .ClassicII { bytes == 2097152 || bytes == 4194304 || bytes == 6291456 }
     else if is_pb(m) { bytes == 2097152 || bytes == 4194304 || bytes == 6291456 || bytes == 8388608 }
-    else if m == .IIfx || has_040(m) { bytes == 4194304 || bytes == 8388608 || bytes == 16777216 || bytes == 33554432 || bytes == 67108864 || bytes == 134217728 }
+    else if is_pb500(m) { bytes == 4194304 || bytes == 8388608 || bytes == 12582912 || bytes == 16777216 || bytes == 20971520 || bytes == 37748736 }
+    else if m == .IIfx || is_quadra(m) { bytes == 4194304 || bytes == 8388608 || bytes == 16777216 || bytes == 33554432 || bytes == 67108864 || bytes == 134217728 }
     else if has_sonora(m) { bytes == 4194304 || bytes == 8388608 || bytes == 16777216 || bytes == 37748736 }
     else if has_ariel(m) { bytes == 2097152 || bytes == 4194304 || bytes == 6291456 || bytes == 8388608 || bytes == 10485760 }
     else { bytes == 4194304 || bytes == 8388608 || bytes == 16777216 }
@@ -1220,6 +1280,50 @@ pub fn quadra800(move rom: Vec<u8>) -> Bus fails { Fault } {
         sonic: new_sonic(false) }
 }
 
+pub fn quadra900(move rom: Vec<u8>) -> Bus fails { Fault } {
+    if rom.len() != 1048576 { fail .InvalidRom }
+    Bus { model: .Quadra900, rom: move rom, video_rom: [],
+        ram: Vec.filled(8388608, 0), video_ram: [],
+        drive: macplus.Drive { media: [], superdrive: true, fast_step: true },
+        scc_iop: new_iop(false),
+        swim_iop: new_iop(true),
+        sound: Sound { is_easc: true },
+        dafb: new_dafb(false),
+        sonic: new_sonic(true) }
+}
+
+pub fn quadra950(move rom: Vec<u8>) -> Bus fails { Fault } {
+    if rom.len() != 1048576 { fail .InvalidRom }
+    Bus { model: .Quadra950, rom: move rom, video_rom: [],
+        ram: Vec.filled(8388608, 0), video_ram: [],
+        drive: macplus.Drive { media: [], superdrive: true, fast_step: true },
+        scc_iop: new_iop(false),
+        swim_iop: new_iop(true),
+        sound: Sound { is_easc: true },
+        dafb: new_dafb(false),
+        sonic: new_sonic(true) }
+}
+
+pub fn pb520c(move rom: Vec<u8>) -> Bus fails { Fault } {
+    if rom.len() != 2097152 { fail .InvalidRom }
+    Bus { model: .PowerBook520c, rom: move rom, video_rom: [],
+        ram: Vec.filled(8388608, 0), video_ram: [],
+        drive: macplus.Drive { media: [], superdrive: true, fast_step: true },
+        pmu: macplus.new_pge(25000000),
+        csc: new_csc(0x30),
+        sonic: new_sonic(false) }
+}
+
+pub fn pb540c(move rom: Vec<u8>) -> Bus fails { Fault } {
+    if rom.len() != 2097152 { fail .InvalidRom }
+    Bus { model: .PowerBook540c, rom: move rom, video_rom: [],
+        ram: Vec.filled(8388608, 0), video_ram: [],
+        drive: macplus.Drive { media: [], superdrive: true, fast_step: true },
+        pmu: macplus.new_pge(33000000),
+        csc: new_csc(0x50),
+        sonic: new_sonic(false) }
+}
+
 priv fn check_transfer(addr: u64, size: u64) fails { Fault } {
     if size != 1 && size != 2 && size != 4 { fail .Alignment(addr) }
     if addr > 0xffffffff || addr + size > 0x100000000 { fail .Unmapped(addr) }
@@ -1231,11 +1335,13 @@ priv fn via1_port_a(b: Bus) -> u64 {
         .LCII => 0xfd,         // PA6|PA4|PA2 (0x54 under 0x56 mask) = Macintosh LC / LC II
         .ColorClassic => 0xab, // PA1 (0x02 under 0x56 mask) = Macintosh Color Classic
         .LCIII | .ColorClassicII => 0x80,
-        .PowerBook140 | .PowerBook170 => 0x93, // 0x81 | 0x12 (PB 140/170 CPU ID)
+        .PowerBook140 | .PowerBook170 | .PowerBook520c | .PowerBook540c => 0x93, // 0x81 | 0x12 (PowerBook CPU ID)
         .IIfx => 0xd3, // PA6 | PA4 | PA1 (Macintosh IIfx)
         .Quadra700 => 0xc1, // PA7 | PA6 | PA0 (Macintosh Quadra 700)
         .Quadra650 => 0xd2, // 0x80 | 0x52 (Macintosh Quadra 650)
         .Quadra800 => 0x92, // 0x80 | 0x12 (Macintosh Quadra 800)
+        .Quadra900 => 0xd1, // 0x80 | 0x50 | PA0=1 normal boot (Macintosh Quadra 900)
+        .Quadra950 => 0x91, // 0x80 | 0x10 | PA0=1 normal boot (Macintosh Quadra 950)
         .IIsi => 0x97, // PA4|PA2|PA1 = Macintosh IIsi (0x16 under 0x56 mask), PA0=1 normal boot
         .IIci => 0xef, // PA6|PA2|PA1 = standard non-parity IIci (PA4=0)
         .IIx | .MacII => 0xbf, // PA6=0 (with VIA2 PB3=1 Mac II, PB3=0 Mac IIx)
@@ -1248,6 +1354,11 @@ priv fn is_v8_vram(b: Bus, addr: u64, size: u64) -> bool {
     if !has_v8(b.model) || !has_ariel(b.model) { return false }
     (addr >= 0x50f40000 && addr + size <= 0x50fc0000) ||
         (addr >= 0x00f40000 && addr + size <= 0x00fc0000)
+}
+
+priv fn reg_shift(addr: u64, size: u64) -> u64 {
+    let end = (addr & 3) + size
+    if end <= 4 { (4 - end) * 8 } else { 0 }
 }
 
 priv fn sonora_vram_off(addr: u64) -> u64 {
@@ -1322,14 +1433,26 @@ pub fn read(b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
         }
         if addr >= 0x5ffffffc && addr + size <= 0x60000000 {
             let id = sonora_hw_id(b.model)
-            let shift = (4 - ((addr & 3) + size)) * 8
-            return (id >> shift) & ((1 << (size * 8)) - 1)
+            return (id >> reg_shift(addr, size)) & ((1 << (size * 8)) - 1)
+        }
+    }
+    if is_pb500(b.model) {
+        if (addr >= 0x60000000 && addr + size <= 0x60100000) || (addr >= 0x60b00000 && addr + size <= 0x60c00000) {
+            let off = addr & 0xfffff
+            if off + size <= b.csc.vram.len() { return read_be(b.csc.vram, off, size) }
+        }
+        if addr >= 0xfee00000 && addr + size <= 0xfef00000 {
+            if addr == 0xfeefe004 && size == 1 { return 0x70 } // no external monitor attached
+            return 0
+        }
+        if addr >= 0x5fff0000 && addr + size <= 0x60000000 {
+            let id: u64 = 0xa55a1808
+            return (id >> reg_shift(addr, size)) & ((1 << (size * 8)) - 1)
         }
     }
     if has_iosb(b.model) && addr >= 0x5fff0000 && addr + size <= 0x60000000 {
         let id: u64 = 0xa55a2bad
-        let shift = (4 - ((addr & 3) + size)) * 8
-        return (id >> shift) & ((1 << (size * 8)) - 1)
+        return (id >> reg_shift(addr, size)) & ((1 << (size * 8)) - 1)
     }
     if b.dafb.present && addr >= 0xf9000000 && addr < 0xf9800000 {
         return dafb_vram_read(b.dafb, addr & 0x7fffff, size)
@@ -1389,7 +1512,7 @@ pub fn read(b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
                 0 => {
                     let inputs = if has_egret(b.model) { egret_port_b_inputs(b.egret) }
                         else if is_pb(b.model) { 0x08 | b.rtc.data_out }
-                        else if b.model == .IIfx { b.rtc.data_out }
+                        else if b.model == .IIfx || is_q900(b.model) { b.rtc.data_out }
                         else { (b.adb_via.inputs_b & 254) | b.rtc.data_out }
                     return (b.adb_via.output_b & b.adb_via.direction_b) |
                         (inputs & (255 ^ b.adb_via.direction_b))
@@ -1401,17 +1524,21 @@ pub fn read(b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
                 12 => { return b.via1_pcr },
                 14 => { return b.via1_ier | 128 },
                 16 => {
-                    if is_pb(b.model) {
+                    if is_pb(b.model) || is_pb500(b.model) {
                         return (if b.pmu.ack { 2 } else { 0 }) | (if b.pmu.req { 4 } else { 0 })
                     }
-                    let inputs_b: u64 = if has_040(b.model) { 0xcf } else if b.model == .IIx { 0xf7 } else { 255 }
+                    let inputs_b: u64 = if is_quadra(b.model) { 0xcf } else if b.model == .IIx { 0xf7 } else { 255 }
                     return (b.via2_b & b.via2_ddrb) | (inputs_b & (255 ^ b.via2_ddrb))
                 },
                 17 | 31 => {
                     if is_pb(b.model) { return macplus.pmu_read_data(b.pmu) }
-                    let slot_irqs: u64 = if has_040(b.model) {
+                    let slot_irqs: u64 = if is_quadra(b.model) {
                         let s: u64 = 0xff
                         if b.dafb.int_status != 0 { s &= 0xbf } // Slot F (bit 6) active-low
+                        if b.sonic.irq { s &= 0xfe }            // Slot 9 (bit 0) active-low
+                        s
+                    } else if is_pb500(b.model) {
+                        let s: u64 = 0xff
                         if b.sonic.irq { s &= 0xfe }            // Slot 9 (bit 0) active-low
                         s
                     } else if has_toby(b.model) {
@@ -1498,7 +1625,14 @@ pub fn read_data(mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
         b.cycles += 3
         return iifx_scsidma_read(mut b, addr, size)
     }
-    if has_040(b.model) {
+    if is_pb500(b.model) && (addr >> 24) == 0x50 {
+        let io = addr & 0x3ffff
+        if io >= 0x0a000 && io < 0x0c000 {
+            b.cycles += 3
+            return sonic_read(b.sonic, io - 0x0a000, size)
+        }
+    }
+    if is_quadra(b.model) {
         if b.dafb.present && addr >= 0xf9800000 && addr < 0xf9800400 {
             b.cycles += 3
             video_sync(mut b)
@@ -1516,8 +1650,7 @@ pub fn read_data(mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
                 b.cycles += 3
                 let idx = (io - 0x0e000) >> 2
                 let rv: u64 = if idx < 64 { b.djmemc_regs[idx] } else { 0 }
-                let shift = (4 - ((addr & 3) + size)) * 8
-                return (rv >> shift) & ((1 << (size * 8)) - 1)
+                return (rv >> reg_shift(addr, size)) & ((1 << (size * 8)) - 1)
             }
             let esp_base: u64 = if has_iosb(b.model) { 0x10000 } else { 0x0f000 }
             if io >= esp_base && io < esp_base + 0x100 {
@@ -1531,6 +1664,17 @@ pub fn read_data(mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
                 let v = esp_dma_read(mut b.esp, mut b.scsi, size)
                 b.next_irq_cycle = 0
                 return v
+            }
+            if is_q900(b.model) && io >= 0x0f400 && io < 0x0f500 {
+                b.cycles += 3
+                let empty_scsi = macplus.Scsi {}
+                let v = esp_read(mut b.esp1, (io - 0x0f400) >> 4, empty_scsi)
+                b.next_irq_cycle = 0
+                return v
+            }
+            if is_q900(b.model) && io >= 0x0f500 && io < 0x0f600 {
+                b.cycles += 3
+                return 0
             }
         }
     }
@@ -1582,11 +1726,28 @@ priv fn read_io(mut b: Bus, addr: u64) -> u64 fails { Fault } {
         if (io & 0x7e000) == 0x40000 { io &= 0x1fff }
         else if io >= 0x02000 { return 0 }
     }
-    if has_040(b.model) {
+    if is_pb500(b.model) {
+        if io >= 0x20000 && io < 0x22000 {
+            video_sync(mut b)
+            return csc_read(mut b.csc, io - 0x20000)
+        }
+        if io >= 0x24000 && io < 0x28000 { fail .EmptySlot(addr) }
+        if io >= 0x08000 && io < 0x0a000 { return sonic_prom_read(b.sonic, io & 7) }
+        if io >= 0x18000 { return 0 }
+    }
+    if is_quadra(b.model) {
         if io >= 0x20000 { fail .EmptySlot(addr) }
         if io >= 0x08000 && io < 0x0a000 { return sonic_prom_read(b.sonic, io & 7) }
-        if io >= 0x0c000 && io < 0x0e000 { return macplus.scc_access(mut b.scc, addr, false, 0) }
-        if io >= 0x0e000 && io < 0x0f000 { return 0 } // Orwell on Q700
+        if io >= 0x0c000 && io < 0x0e000 {
+            if is_q900(b.model) {
+                let pa = via1_port_a(b)
+                iop_sync(mut b.scc_iop, b.cycles, mut b.scc, mut b.iwm, mut b.swim, mut b.drive, mut b.adb, mut b.keys, mut b.key_index, pa)
+                b.next_irq_cycle = 0
+                return iop_host_read(mut b.scc_iop, (addr >> 1) & 0x1f, mut b.scc, mut b.iwm, mut b.swim, mut b.drive, b.cycles, pa)
+            }
+            return macplus.scc_access(mut b.scc, addr, false, 0)
+        }
+        if io >= 0x0e000 && io < 0x0f000 { return 0 } // Orwell on Q700/Q900/Q950
         if !has_iosb(b.model) && io >= 0x10000 && io < 0x14000 { fail .EmptySlot(addr) }
         if has_iosb(b.model) && io >= 0x18000 && io < 0x1a000 { return b.iosb_regs[(io >> 8) & 15] }
         if io >= 0x14000 && io < 0x16000 {
@@ -1595,6 +1756,12 @@ priv fn read_io(mut b: Bus, addr: u64) -> u64 fails { Fault } {
             return val
         }
         if io >= 0x1e000 && io < 0x20000 {
+            if is_q900(b.model) {
+                let pa = via1_port_a(b)
+                iop_sync(mut b.swim_iop, b.cycles, mut b.scc, mut b.iwm, mut b.swim, mut b.drive, mut b.adb, mut b.keys, mut b.key_index, pa)
+                b.next_irq_cycle = 0
+                return iop_host_read(mut b.swim_iop, (addr >> 1) & 0x1f, mut b.scc, mut b.iwm, mut b.swim, mut b.drive, b.cycles, pa)
+            }
             return macplus.floppy_access(mut b.iwm, mut b.swim, mut b.drive, b.cycles / 2, addr, false, 0, via1_port_a(b))
         }
         if io >= 0x04000 { return 0 }
@@ -1611,7 +1778,7 @@ priv fn read_io(mut b: Bus, addr: u64) -> u64 fails { Fault } {
     }
     let reg = io >> 9
     if reg < 16 { adb_sync(mut b); b.next_irq_cycle = 0 }
-    if is_pb(b.model) && reg == 16 {
+    if (is_pb(b.model) || is_pb500(b.model)) && reg == 16 {
         let ack = macplus.pmu_read_ack(mut b.pmu, b.cycles)
         return (if ack { 2 } else { 0 }) | (if b.pmu.req { 4 } else { 0 })
     }
@@ -1622,9 +1789,14 @@ priv fn read_io(mut b: Bus, addr: u64) -> u64 fails { Fault } {
     let tick = b.cycles / 20
     if (reg < 16 || (!has_rbv(b.model) && reg < 32)) && ((port_reg >= 4 && port_reg <= 9) || port_reg == 13) {
         if reg < 16 { return timers_read(mut b.via1_timers, port_reg, tick, b.via1_acr, b.via1_ier) }
-        if has_040(b.model) && port_reg == 13 {
-            if b.esp.irq { b.via2_timers.flags |= 0x08 } else { b.via2_timers.flags &= 0xf7 }
-            if b.esp.drq { b.via2_timers.flags |= 0x01 } else { b.via2_timers.flags &= 0xfe }
+        if is_quadra(b.model) && port_reg == 13 {
+            if is_q900(b.model) { iifx_sync_iops(mut b) }
+            if b.esp.irq || b.esp1.irq { b.via2_timers.flags |= 0x08 } else { b.via2_timers.flags &= 0xf7 }
+            if is_q900(b.model) {
+                if b.swim_iop.hint { b.via2_timers.flags |= 0x01 } else { b.via2_timers.flags &= 0xfe }
+            } else {
+                if b.esp.drq { b.via2_timers.flags |= 0x01 } else { b.via2_timers.flags &= 0xfe }
+            }
             if b.dafb.int_status != 0 || b.sonic.irq { b.via2_timers.flags |= 0x02 }
         }
         return timers_read(mut b.via2_timers, port_reg, tick, b.via2_acr, b.via2_ier)
@@ -1704,7 +1876,32 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
         iifx_scsidma_write(mut b, addr, size, value)
         return
     }
-    if has_040(b.model) {
+    if is_pb500(b.model) {
+        if (addr >= 0x60000000 && addr + size <= 0x60100000) || (addr >= 0x60b00000 && addr + size <= 0x60c00000) {
+            b.cycles += 3
+            let off = addr & 0xfffff
+            if off + size <= b.csc.vram.len() { write_be(mut b.csc.vram, off, size, value) }
+            return
+        }
+        if addr >= 0xfee00000 && addr + size <= 0xfef00000 {
+            b.cycles += 3
+            return
+        }
+        if addr >= 0x5fff0000 && addr + size <= 0x60000000 {
+            b.cycles += 3
+            return
+        }
+        if (addr >> 24) == 0x50 {
+            let io = addr & 0x3ffff
+            if io >= 0x0a000 && io < 0x0c000 {
+                b.cycles += 3
+                sonic_write(mut b.sonic, io - 0x0a000, size, value, mut b.ram)
+                b.next_irq_cycle = 0
+                return
+            }
+        }
+    }
+    if is_quadra(b.model) {
         if b.dafb.present && addr >= 0xf9000000 && addr < 0xf9800000 {
             b.cycles += 3
             dafb_vram_write(mut b.dafb, addr & 0x7fffff, size, value)
@@ -1732,8 +1929,9 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
                 b.cycles += 3
                 let idx = (io - 0x0e000) >> 2
                 if idx < 64 {
-                    let mask: u64 = ((1 << (size * 8)) - 1) << ((4 - ((addr & 3) + size)) * 8)
-                    let shifted = (value & ((1 << (size * 8)) - 1)) << ((4 - ((addr & 3) + size)) * 8)
+                    let sh = reg_shift(addr, size)
+                    let mask: u64 = ((1 << (size * 8)) - 1) << sh
+                    let shifted = (value & ((1 << (size * 8)) - 1)) << sh
                     b.djmemc_regs[idx] = (b.djmemc_regs[idx] & (0xffffffff ^ mask)) | (shifted & mask)
                 }
                 return
@@ -1749,6 +1947,17 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
                 b.cycles += 3
                 esp_dma_write(mut b.esp, mut b.scsi, size, value)
                 b.next_irq_cycle = 0
+                return
+            }
+            if is_q900(b.model) && io >= 0x0f400 && io < 0x0f500 {
+                b.cycles += 3
+                let empty_scsi = macplus.Scsi {}
+                esp_write(mut b.esp1, (io - 0x0f400) >> 4, value, mut empty_scsi)
+                b.next_irq_cycle = 0
+                return
+            }
+            if is_q900(b.model) && io >= 0x0f500 && io < 0x0f600 {
+                b.cycles += 3
                 return
             }
         }
@@ -1791,12 +2000,31 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
             if (io & 0x7e000) == 0x40000 { io &= 0x1fff }
             else if io >= 0x02000 { return }
         }
-        if has_040(b.model) && io < 0x40000 {
+        if is_pb500(b.model) {
+            if io >= 0x20000 && io < 0x22000 {
+                csc_write(mut b.csc, io - 0x20000, value & 255)
+                b.next_irq_cycle = 0
+                return
+            }
+            if io >= 0x24000 && io < 0x28000 { fail .EmptySlot(addr) }
+            if io >= 0x08000 && io < 0x0a000 { return }
+            if io >= 0x18000 { return }
+        }
+        if is_quadra(b.model) && io < 0x40000 {
             if io >= 0x20000 { fail .EmptySlot(addr) }
             if io >= 0x08000 && io < 0x0a000 { return }
             if io >= 0x0c000 && io < 0x0e000 {
+                if is_q900(b.model) {
+                    let pa = via1_port_a(b)
+                    iop_sync(mut b.scc_iop, b.cycles, mut b.scc, mut b.iwm, mut b.swim, mut b.drive, mut b.adb, mut b.keys, mut b.key_index, pa)
+                    iop_host_write(mut b.scc_iop, (addr >> 1) & 0x1f, value & 255, mut b.scc, mut b.iwm, mut b.swim, mut b.drive, b.cycles, pa)
+                    macplus.scc_sync(mut b.scc, b.cycles)
+                    b.next_irq_cycle = 0
+                    return
+                }
                 let _ = macplus.scc_access(mut b.scc, addr, true, value & 255)
-                if macplus.scc_irq_active(b.scc) { b.next_irq_cycle = 0 }
+                macplus.scc_sync(mut b.scc, b.cycles)
+                if macplus.scc_irq_active(b.scc) || macplus.scc_next_irq(b.scc) != 0 { b.next_irq_cycle = 0 }
                 return
             }
             if io >= 0x0e000 && io < 0x0f000 { return }
@@ -1811,6 +2039,13 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
                 return
             }
             if io >= 0x1e000 && io < 0x20000 {
+                if is_q900(b.model) {
+                    let pa = via1_port_a(b)
+                    iop_sync(mut b.swim_iop, b.cycles, mut b.scc, mut b.iwm, mut b.swim, mut b.drive, mut b.adb, mut b.keys, mut b.key_index, pa)
+                    iop_host_write(mut b.swim_iop, (addr >> 1) & 0x1f, value & 255, mut b.scc, mut b.iwm, mut b.swim, mut b.drive, b.cycles, pa)
+                    b.next_irq_cycle = 0
+                    return
+                }
                 let _ = macplus.floppy_access(mut b.iwm, mut b.swim, mut b.drive, b.cycles / 2, addr, true, value & 255, via1_port_a(b))
                 return
             }
@@ -1855,7 +2090,7 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
             let pins = b.adb_via.output_b | (255 ^ b.adb_via.direction_b)
             if has_egret(b.model) {
                 egret_port_b_write(mut b.egret, pins, b.via1_acr, b.adb_via.shift, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
-            } else if is_pb(b.model) || b.model == .IIfx {
+            } else if is_pb(b.model) || is_pb500(b.model) || b.model == .IIfx || is_q900(b.model) {
                 macplus.rtc_pins(mut b.rtc, pins, b.cycles / 2)
             } else {
                 macplus.rtc_pins(mut b.rtc, pins, b.cycles / 2)
@@ -1868,7 +2103,7 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
         if reg == 1 || reg == 3 || reg == 15 {
             if reg == 3 { b.via1_ddra = value & 255 }
             else { b.via1_a = value & 255 }
-            if !has_rbv(b.model) && !is_pb(b.model) && b.model != .IIfx && !has_040(b.model) && (via1_port_a(b) & 16) == 0 { b.overlay = false; b.fetch_tag = 0xffffffffffffffff }
+            if !has_rbv(b.model) && !is_pb(b.model) && b.model != .IIfx && !has_040(b.model) && (via1_port_a(b) & 16) == 0 { b.overlay = false; b.fetch_tag = 0 }
             return
         }
         if !has_rbv(b.model) && (reg == 17 || reg == 19 || reg == 31) {
@@ -1884,6 +2119,8 @@ pub fn write(mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
                 b.via2_b = value & 255
                 if is_pb(b.model) {
                     macplus.pmu_write_req(mut b.pmu, (value & 4) != 0, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
+                } else if is_pb500(b.model) {
+                    macplus.pmu_pge_req(mut b.pmu, (value & 4) != 0, b.via1_acr, mut b.adb_via.shift, mut b.via1_timers.flags, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
                 }
             } else { b.via2_ddrb = value & 255 }
             b.next_irq_cycle = 0

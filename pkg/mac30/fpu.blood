@@ -385,6 +385,43 @@ priv fn fpu_alu(mut c: Cpu, opmode: u64, dst: u64, src_val: f64, op: u64) fails 
         0x58 => { let r = f64_from_s32(f64_to_s32(if src_val < 0.0 { 0.0 - src_val } else { src_val })); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSABS
         0x1a | 0x5e => { let r = 0.0 - src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FNEG / FDNEG
         0x5a => { let r = f64_from_s32(f64_to_s32(0.0 - src_val)); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSNEG
+        0x1e => {
+            // FGETEXP: unbiased binary exponent of src_val
+            let r: f64 = if src_val != src_val { src_val }
+                else if src_val == 0.0 { 0.0 }
+                else {
+                    let (hi, _) = f64_to_d64_hi_lo(src_val)
+                    let exp = (hi >> 20) & 0x7ff
+                    if exp == 0x7ff { 0.0 / 0.0 }
+                    else if exp == 0 {
+                        let v = if src_val < 0.0 { 0.0 - src_val } else { src_val }
+                        let e: i64 = -1022
+                        let m = v * pow2(1022)
+                        while m < 1.0 && e > -1075 { m *= 2.0; e -= 1 }
+                        e.to_f64()
+                    } else { (exp.to_i64() - 1023).to_f64() }
+                }
+            c.fp[dst] = r
+            fpu_set_cc(mut c, r)
+        },
+        0x1f => {
+            // FGETMAN: signed significand in [1.0, 2.0) (or (-2.0, -1.0])
+            let r: f64 = if src_val != src_val { src_val }
+                else if src_val == 0.0 { src_val }
+                else {
+                    let (hi, lo) = f64_to_d64_hi_lo(src_val)
+                    let exp = (hi >> 20) & 0x7ff
+                    if exp == 0x7ff { 0.0 / 0.0 }
+                    else if exp == 0 {
+                        let sign = if src_val < 0.0 { -1.0 } else { 1.0 }
+                        let m = (if src_val < 0.0 { 0.0 - src_val } else { src_val }) * pow2(1022)
+                        while m < 1.0 { m *= 2.0 }
+                        sign * m
+                    } else { f64_from_d64((hi & 0x800fffff) | 0x3ff00000, lo) }
+                }
+            c.fp[dst] = r
+            fpu_set_cc(mut c, r)
+        },
         0x20 | 0x64 => { let r = cur / src_val; c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FDIV / FDDIV
         0x60 => { let r = f64_from_s32(f64_to_s32(cur / src_val)); c.fp[dst] = r; fpu_set_cc(mut c, r) }, // FSDIV
         0x21 => {

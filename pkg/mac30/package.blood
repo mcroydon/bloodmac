@@ -1,6 +1,6 @@
 Package {
     name: "mac30"
-    version: "0.2.2"
+    version: "0.2.3"
     caps: []
     deps: [Dep { name: "macplus" }]
 }

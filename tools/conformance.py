@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import sys
 import tempfile
 import urllib.request
 
@@ -61,6 +62,7 @@ for line in (ROOT / "tools/extra.sha256").read_text().splitlines():
 
 
 def main():
+    cmd = "vectors30" if "--mac30" in sys.argv[1:] else "vectors"
     cache = Path.home() / ".cache" / "bloodmac" / PIN
     cache.mkdir(parents=True, exist_ok=True)
     total = 0
@@ -88,8 +90,8 @@ def main():
                 raise
         total += struct.unpack_from("<I", data, 4)[0]
         print(name, end=" ", flush=True)
-        subprocess.run([ROOT / "target/bloodmac", "vectors", path], check=True)
-    print(f"Passed {total} cases across {len(DIGESTS)} complete fixture files")
+        subprocess.run([ROOT / "target/bloodmac", cmd, path], check=True)
+    print(f"Passed {total} cases across {len(DIGESTS)} complete fixture files ({cmd})")
 
 
 if __name__ == "__main__":

@@ -251,9 +251,35 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   SONIC DMA ↔ `NatRouter`**, **IIci NuBus DP8390 ↔ `NatRouter`**, **128 MiB RAM**,
   and **Quadra 800 EASC stereo FIFO audio** + VIA2 CB1 IRQ.
 
+## Upcoming / In Progress (0.2.3)
+
+- [x] **Macintosh Quadra 900 & Quadra 950** (`q900-*`, `q950-*`): unmodified
+  1 MiB ROMs (`420DBFF3` / `3DC27823`), 68040 CPU/MMU/FPU (`MOVEP`, `FGETEXP`/
+  `FGETMAN`, Level-4 IRQ at IPL 3), Dual 65C02 IOPs (SCC + ISM/SWIM/ADB),
+  Caboose/Egret, DAFB 2 MiB, Dual ESP SCSI, EASC `0xB0`, 32-bit SONIC, Z8530
+  BRG zero-count IRQ, verified on Mac OS 7.5.3 & 8.1 (`tools/q900-test.sh`).
+- [x] **Macintosh PowerBook 520c & 540c (Blackbird)** (`pb520c-*`, `pb540c-*`):
+  unmodified 2 MiB ROM (`B6909089`), 68LC040 CPU/MMU, Apple CSC 640×480 color
+  LCD (`pkg/mac30/csc.blood`), PG&E serial PMU with dual smart batteries
+  (`0x6f`), NCR 53C80 SCSI, 16-bit SONIC, verified on Mac OS 7.5.3 & 8.1
+  (`tools/pb500-test.sh`).
+- [x] **Launcher ROM checksum auto-matching & live toolbar `Floppy…` picker**
+  (`NSOpenPanel` runtime floppy insertion across all 29 classic Macs).
+- [x] **Two-way Host ↔ Classic Mac file sharing (AFP 2.2 over TCP/DSI)** inside
+  `--eth-nat` (`10.0.2.2:548`, `app/afp.blood`) backed by `--share-dir DIR` with
+  live read/write data forks, native macOS `..namedfork/rsrc` resource forks,
+  `com.apple.FinderInfo` xattr preservation, and strict path confinement.
+- [x] **68040 hot-path speedups & deep 68020/68030/68040 verification**:
+  profiled Quadra 800 Mac OS 8.1 with `blood profile`, reaching **72+ MIPS**
+  (wall time `6.34s → 4.97s`, `-18.5%` CPU cycles via O(1) generation-tagged
+  TLB, 8K dual-slot fills with `ITT0 != DTT0` safety, hot/cold `fetch16`/`load`/
+  `store`/`address` split, leaf `store()`, inline opcode fetch, and full LTO),
+  and verified **127/127** `SingleStepTests/m68000` fixture files (**102,000+**
+  cases through the real 68040 8K MMU via `vectors30` / `conformance.py --mac30`),
+  fixing `BTST Dn, #imm`, `NEGX` overflow (`V`), `DIVU`/`DIVS` overflow flags,
+  and 5 djMEMC/hw-id unaligned register shift underflows.
+
 ## Future milestones
 
-- [ ] **Remaining Track 4**: external 68020/68030/68040 SingleStepTests corpus
-  and physical hardware-trace timing calibration.
-- [ ] **Track 7**: Quadra 900/950, PowerBook 520c/540c, and `0.3.0` PowerPC 601
-  / NuBus Power Mac (6100/7100/8100).
+- [ ] **0.3.0 PowerPC 601 & NuBus Power Mac (6100/7100/8100)** — PowerPC 601
+  CPU/MMU/FPU core and Mac OS 8.6–9.1 support.

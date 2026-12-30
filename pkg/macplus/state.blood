@@ -134,6 +134,7 @@ pub fn load_scc_state(mut r: StateReader, data: [u8], mut s: Scc) {
     s.pending = sr_u64(mut r, data); s.tx_pending = sr_u64(mut r, data); s.rx_pending = sr_u64(mut r, data)
     s.hunt = sr_u64(mut r, data); s.tx_underrun = sr_u64(mut r, data)
     s.rx_a.clear(); s.rx_b.clear(); s.tx_a.clear(); s.tx_b.clear()
+    s.brg_deadline = [0; 2]
 }
 
 pub fn save_adb_state(mut w: StateWriter, a: Adb) {

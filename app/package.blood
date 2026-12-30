@@ -1,6 +1,6 @@
 Package {
     name: "bloodmac"
-    version: "0.2.2"
+    version: "0.2.3"
     entry: "bloodmac.main"
     ffi: .Some { value: Ffi {
         symbols: [
@@ -29,6 +29,7 @@ Package {
             "bloodmac_pick_folder_init_byte",
             "bloodmac_pick_folder",
             "bloodmac_pick_folder_byte",
+            "bloodmac_pick_file",
             "bloodmac_nat_dns_ip",
             "bloodmac_nat_buf_reset",
             "bloodmac_nat_buf_push",
@@ -41,6 +42,15 @@ Package {
             "bloodmac_nat_tcp_send",
             "bloodmac_nat_tcp_recv",
             "bloodmac_nat_tcp_close",
+            "bloodmac_afp_root_set",
+            "bloodmac_afp_p1_reset",
+            "bloodmac_afp_p1_byte",
+            "bloodmac_afp_p2_reset",
+            "bloodmac_afp_p2_byte",
+            "bloodmac_afp_data_reset",
+            "bloodmac_afp_data_push",
+            "bloodmac_afp_data_byte",
+            "bloodmac_afp_op",
             "bloodmac_hostio_close",
         ]
         macos: Link {

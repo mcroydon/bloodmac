@@ -1,0 +1,999 @@
+namespace bloodmac
+
+// Clean-room Apple Filing Protocol 2.2 (AFP 2.2) over DSI/TCP server (10.0.2.2:548).
+// Exposes the user's --share-dir host folder for live two-way read/write access
+// (data forks, macOS native ..namedfork/rsrc resource forks, and com.apple.FinderInfo)
+// from Classic Mac OS 7.5.3–8.1 Chooser -> AppleShare -> Server IP Address (10.0.2.2).
+
+priv const AFP_MAX_SESSIONS: u64 = 4
+priv const AFP_MAX_FORKS: u64 = 64
+priv const AFP_MAX_RX_BUF: u64 = 262144
+priv const AFP_QUANTUM: u64 = 65536
+
+// AFP error codes (signed 32-bit, encoded as u64 two's complement lower 32 bits).
+priv const AFP_OK: u64 = 0
+priv const AFP_ACCESS_DENIED: u64 = 0xffffec78     // -5000
+priv const AFP_BAD_UAM: u64 = 0xffffec76           // -5002
+priv const AFP_BAD_VERS: u64 = 0xffffec75          // -5003
+priv const AFP_DIR_NOT_EMPTY: u64 = 0xffffec71     // -5007
+priv const AFP_EOF_ERR: u64 = 0xffffec6f           // -5009
+priv const AFP_MISC_ERR: u64 = 0xffffec6a          // -5014
+priv const AFP_OBJ_EXISTS: u64 = 0xffffec67        // -5017
+priv const AFP_OBJ_NOT_FOUND: u64 = 0xffffec66     // -5018
+priv const AFP_PARAM_ERR: u64 = 0xffffec65         // -5019
+priv const AFP_OBJ_TYPE_ERR: u64 = 0xffffec5f      // -5025
+priv const AFP_TOO_MANY_FILES: u64 = 0xffffec5e    // -5026
+priv const AFP_ITEM_NOT_FOUND: u64 = 0xffffec56    // -5034
+
+priv struct AfpFork {
+    open: bool = false,
+    sid: u64 = 0,
+    rel_path: str = "",
+    is_rsrc: bool = false,
+    writable: bool = false,
+}
+
+priv struct AfpSession {
+    active: bool = false,
+    logged_in: bool = false,
+    rx: Vec<u8> = [],
+    tx: Vec<u8> = [],
+    tx_off: u64 = 0,
+}
+
+pub struct AfpServer {
+    enabled: bool = false,
+    vol_name: str = "Bloodmac Share",
+    cnids: Vec<str> = [], // cnids[i] -> DirID/NodeID (16 + i); root DirID = 2 -> ""
+    forks: Vec<AfpFork> = [],
+    sessions: Vec<AfpSession> = [],
+}
+
+pub fn new_afp_server() -> AfpServer {
+    let forks: Vec<AfpFork> = []
+    for _ in 0..AFP_MAX_FORKS { forks.push(AfpFork {}) }
+    let sessions: Vec<AfpSession> = []
+    for _ in 0..AFP_MAX_SESSIONS { sessions.push(AfpSession {}) }
+    AfpServer { forks: move forks, sessions: move sessions }
+}
+
+pub fn afp_init_root(mut srv: AfpServer, dir: str) -> bool needs { HostIo } {
+    srv.enabled = false
+    srv.cnids.clear()
+    for i in 0..AFP_MAX_FORKS { srv.forks[i] = AfpFork {} }
+    for i in 0..AFP_MAX_SESSIONS { srv.sessions[i] = AfpSession {} }
+    if dir.is_empty() { return false }
+    HostIo.share_path_reset()
+    for i in 0..dir.len() { HostIo.share_path_byte(dir.byte(i).to_u64()) }
+    if HostIo.afp_root_set() == 0 { return false }
+    srv.enabled = true
+    true
+}
+
+pub fn afp_open_session(mut srv: AfpServer) -> u64 {
+    for i in 0..AFP_MAX_SESSIONS {
+        if !srv.sessions[i].active {
+            srv.sessions[i] = AfpSession { active: true }
+            return i
+        }
+    }
+    AFP_MAX_SESSIONS
+}
+
+pub fn afp_close_session(mut srv: AfpServer, sid: u64) {
+    if sid >= AFP_MAX_SESSIONS { return }
+    for i in 0..AFP_MAX_FORKS {
+        if srv.forks[i].open && srv.forks[i].sid == sid {
+            srv.forks[i] = AfpFork {}
+        }
+    }
+    srv.sessions[sid] = AfpSession {}
+}
+
+pub fn afp_take_tx(mut srv: AfpServer, sid: u64, max_bytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if sid >= AFP_MAX_SESSIONS || !srv.sessions[sid].active || max_bytes == 0 { return move out }
+    let avail = srv.sessions[sid].tx.len() - srv.sessions[sid].tx_off
+    if avail == 0 { return move out }
+    let n = if avail < max_bytes { avail } else { max_bytes }
+    let base = srv.sessions[sid].tx_off
+    for i in 0..n { out.push(srv.sessions[sid].tx[base + i]) }
+    srv.sessions[sid].tx_off += n
+    if srv.sessions[sid].tx_off >= srv.sessions[sid].tx.len() {
+        srv.sessions[sid].tx.clear()
+        srv.sessions[sid].tx_off = 0
+    }
+    move out
+}
+
+priv fn push_u8(mut out: Vec<u8>, v: u64) { out.push((v & 255).to_u8()) }
+priv fn push_be16(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+priv fn push_be32(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 24) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+priv fn push_pstr(mut out: Vec<u8>, s: str) {
+    let n = if s.len() > 255 { 255 } else { s.len() }
+    out.push(n.to_u8())
+    for i in 0..n { out.push(s.byte(i)) }
+}
+
+priv fn afp_rd16(b: [u8], off: u64) -> u64 {
+    if off + 2 > b.len() { return 0 }
+    (b[off].to_u64() << 8) | b[off + 1].to_u64()
+}
+
+priv fn afp_rd32(b: [u8], off: u64) -> u64 {
+    if off + 4 > b.len() { return 0 }
+    (b[off].to_u64() << 24) | (b[off + 1].to_u64() << 16) |
+        (b[off + 2].to_u64() << 8) | b[off + 3].to_u64()
+}
+
+priv fn host_set_p1(rel: str) needs { HostIo } {
+    HostIo.afp_p1_reset()
+    for i in 0..rel.len() { HostIo.afp_p1_byte(rel.byte(i).to_u64()) }
+}
+
+priv fn host_set_p2(rel: str) needs { HostIo } {
+    HostIo.afp_p2_reset()
+    for i in 0..rel.len() { HostIo.afp_p2_byte(rel.byte(i).to_u64()) }
+}
+
+priv fn host_buf_be32(off: u64) -> u64 needs { HostIo } {
+    (HostIo.afp_data_byte(off) << 24) | (HostIo.afp_data_byte(off + 1) << 16) |
+        (HostIo.afp_data_byte(off + 2) << 8) | HostIo.afp_data_byte(off + 3)
+}
+
+priv fn cnid_for(mut srv: AfpServer, rel: str) -> u64 {
+    if rel.is_empty() { return 2 }
+    for i in 0..srv.cnids.len() {
+        if srv.cnids[i] == rel { return 16 + i }
+    }
+    if srv.cnids.len() < 4096 {
+        let id = 16 + srv.cnids.len()
+        srv.cnids.push(rel.clone())
+        return id
+    }
+    16
+}
+
+priv fn path_for_cnid(srv: AfpServer, id: u64) -> Option<str> {
+    if id == 2 { return .Some("") }
+    if id >= 16 && id - 16 < srv.cnids.len() { return .Some(srv.cnids[id - 16].clone()) }
+    .None
+}
+
+priv fn parent_rel_of(rel: str) -> str {
+    let last: u64 = 0
+    let found = false
+    for i in 0..rel.len() {
+        if rel.byte(i) == 47 { last = i; found = true }
+    }
+    if !found { return "" }
+    rel[0..last].clone()
+}
+
+priv fn leaf_name_of(rel: str, vol_name: str) -> str {
+    if rel.is_empty() { return vol_name.clone() }
+    let start: u64 = 0
+    for i in 0..rel.len() {
+        if rel.byte(i) == 47 { start = i + 1 }
+    }
+    // Map POSIX ':' back to Mac '/' in leaf name for Classic Mac Finder.
+    let out: Vec<u8> = []
+    for i in start..rel.len() {
+        let b = rel.byte(i)
+        out.push(if b == 58 { 47 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Parse AFP path (1-byte pathType + 1-byte len + bytes; NUL separates path components).
+priv fn parse_afp_path(buf: [u8], off: u64) -> (Option<Vec<str>>, u64) {
+    if off + 2 > buf.len() { return (.None, off) }
+    let ptype = buf[off].to_u64()
+    if ptype != 1 && ptype != 2 { return (.None, off) } // 1=ShortName, 2=LongName
+    let plen = buf[off + 1].to_u64()
+    if off + 2 + plen > buf.len() { return (.None, off) }
+    let segs: Vec<str> = []
+    if plen == 0 { return (.Some(move segs), off + 2) }
+    let cur: Vec<u8> = []
+    for i in 0..plen {
+        let b = buf[off + 2 + i]
+        if b == 0 {
+            if !cur.is_empty() {
+                segs.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+            }
+        } else {
+            // Map Mac '/' to POSIX ':' so filenames with slashes stay single path segments.
+            cur.push(if b == 47 { 58 } else { b })
+        }
+    }
+    if !cur.is_empty() { segs.push(std.text.from_utf8_lossy(cur.view_of())) }
+    (.Some(move segs), off + 2 + plen)
+}
+
+priv fn join_rel(base: str, segs: [str]) -> Option<str> {
+    let acc = base.clone()
+    for seg in segs {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.byte(0) == 46 { return .None }
+        for i in 0..seg.len() {
+            let b = seg.byte(i)
+            if b == 47 || b == 0 { return .None }
+        }
+        if acc.is_empty() { acc = seg.clone() }
+        else { acc = "${acc}/${seg}" }
+    }
+    .Some(move acc)
+}
+
+priv fn resolve_target(srv: AfpServer, dir_id: u64, buf: [u8], path_off: u64) -> (Option<str>, u64) {
+    let base_opt = path_for_cnid(srv, dir_id)
+    if base_opt is .None { return (.None, path_off) }
+    let base = if base_opt is .Some(s) { s } else { "" }
+    let (segs_opt, next_off) = parse_afp_path(buf, path_off)
+    if segs_opt is .Some(segs) {
+        return (join_rel(base, segs.view_of()), next_off)
+    }
+    (.None, next_off)
+}
+
+priv fn build_srvr_info() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(10, 0)
+    push_pstr(mut out, "Bloodmac")
+    if (out.len() & 1) != 0 { out.push(0) }
+    let mach_off = out.len()
+    push_pstr(mut out, "Macintosh")
+    let vers_off = out.len()
+    out.push(2)
+    push_pstr(mut out, "AFPVersion 2.1")
+    push_pstr(mut out, "AFP2.2")
+    let uam_off = out.len()
+    out.push(1)
+    push_pstr(mut out, "No User Authent")
+    // Fill 10-byte header offsets and flags (kSupportsTCPIP = 0x0010)
+    out[0] = ((mach_off >> 8) & 255).to_u8(); out[1] = (mach_off & 255).to_u8()
+    out[2] = ((vers_off >> 8) & 255).to_u8(); out[3] = (vers_off & 255).to_u8()
+    out[4] = ((uam_off >> 8) & 255).to_u8(); out[5] = (uam_off & 255).to_u8()
+    out[6] = 0; out[7] = 0 // VolumeIconAndMaskOffset = none
+    out[8] = 0x00; out[9] = 0x10 // Flags: kSupportsTCPIP
+    move out
+}
+
+priv fn encode_vol_parms(srv: AfpServer, bitmap: u64) -> Vec<u8> needs { HostIo } {
+    let _ = HostIo.afp_op(11, 0, 0, 0)
+    let free_b = host_buf_be32(0)
+    let total_b = host_buf_be32(4)
+    let now = host_buf_be32(8)
+    let out: Vec<u8> = []
+    push_be16(mut out, bitmap)
+    let name_patch: u64 = 0
+    if (bitmap & 0x0001) != 0 { push_be16(mut out, 0x0000) }        // Attributes: read/write
+    if (bitmap & 0x0002) != 0 { push_be16(mut out, 0x0002) }        // Signature: Fixed DirIDs
+    if (bitmap & 0x0004) != 0 { push_be32(mut out, now) }           // Creation date
+    if (bitmap & 0x0008) != 0 { push_be32(mut out, now) }           // Modification date
+    if (bitmap & 0x0010) != 0 { push_be32(mut out, 0x80000000) }    // Backup date (never)
+    if (bitmap & 0x0020) != 0 { push_be16(mut out, 1) }             // Volume ID = 1
+    if (bitmap & 0x0040) != 0 { push_be32(mut out, free_b) }        // Bytes free
+    if (bitmap & 0x0080) != 0 { push_be32(mut out, total_b) }       // Bytes total
+    if (bitmap & 0x0100) != 0 { name_patch = out.len(); push_be16(mut out, 0) }
+    if (bitmap & 0x0800) != 0 { push_be32(mut out, 4096) }          // Block size
+    if name_patch != 0 {
+        // Offset is measured from byte after bitmap (index 2).
+        let rel_off = out.len() - 2
+        out[name_patch] = ((rel_off >> 8) & 255).to_u8()
+        out[name_patch + 1] = (rel_off & 255).to_u8()
+        push_pstr(mut out, srv.vol_name)
+    }
+    move out
+}
+
+priv fn encode_fdir_parms(mut srv: AfpServer, rel: str, is_dir: bool, bitmap: u64) -> Vec<u8> needs { HostIo } {
+    host_set_p1(rel)
+    let _ = HostIo.afp_op(1, 0, 0, 0)
+    let dlen = host_buf_be32(0)
+    let rlen = host_buf_be32(4)
+    let ctime = host_buf_be32(8)
+    let mtime = host_buf_be32(12)
+    let offspring = host_buf_be32(16)
+    let finfo: Vec<u8> = Vec.filled(32, 0)
+    for i in 0..32 { finfo[i] = HostIo.afp_data_byte(20 + i).to_u8() }
+    let node_id = cnid_for(mut srv, rel)
+    let parent_id: u64 = if rel.is_empty() { 1 } else { cnid_for(mut srv, parent_rel_of(rel)) }
+    let name = leaf_name_of(rel, srv.vol_name)
+    let out: Vec<u8> = []
+    let long_patch: u64 = 0
+    let short_patch: u64 = 0
+    if (bitmap & 0x0001) != 0 { push_be16(mut out, 0x0000) }        // Attributes
+    if (bitmap & 0x0002) != 0 { push_be32(mut out, parent_id) }     // Parent DirID
+    if (bitmap & 0x0004) != 0 { push_be32(mut out, ctime) }         // Create date
+    if (bitmap & 0x0008) != 0 { push_be32(mut out, mtime) }         // Mod date
+    if (bitmap & 0x0010) != 0 { push_be32(mut out, 0x80000000) }    // Backup date
+    if (bitmap & 0x0020) != 0 { for i in 0..32 { out.push(finfo[i]) } } // FinderInfo
+    if (bitmap & 0x0040) != 0 { long_patch = out.len(); push_be16(mut out, 0) }
+    if (bitmap & 0x0080) != 0 { short_patch = out.len(); push_be16(mut out, 0) }
+    if (bitmap & 0x0100) != 0 { push_be32(mut out, node_id) }       // Node ID
+    if is_dir {
+        if (bitmap & 0x0200) != 0 { push_be16(mut out, offspring & 0xffff) }
+        if (bitmap & 0x0400) != 0 { push_be32(mut out, 0) }         // Owner ID
+        if (bitmap & 0x0800) != 0 { push_be32(mut out, 0) }         // Group ID
+        if (bitmap & 0x1000) != 0 { push_be32(mut out, 0x07070707) } // Full R/W/Search access
+    } else {
+        if (bitmap & 0x0200) != 0 { push_be32(mut out, dlen) }      // Data fork len
+        if (bitmap & 0x0400) != 0 { push_be32(mut out, rlen) }      // Resource fork len
+    }
+    if long_patch != 0 {
+        let off = out.len()
+        out[long_patch] = ((off >> 8) & 255).to_u8()
+        out[long_patch + 1] = (off & 255).to_u8()
+        push_pstr(mut out, name)
+    }
+    if short_patch != 0 {
+        let off = out.len()
+        out[short_patch] = ((off >> 8) & 255).to_u8()
+        out[short_patch + 1] = (off & 255).to_u8()
+        let sn = if name.len() > 12 { name[0..12].clone() } else { name.clone() }
+        push_pstr(mut out, sn)
+    }
+    move out
+}
+
+priv fn apply_set_parms(rel: str, bitmap: u64, payload: [u8], parm_off: u64) -> u64 needs { HostIo } {
+    let p = parm_off
+    if (p & 1) != 0 { p += 1 } // AFP aligns parameter block to even offset
+    if (bitmap & 0x0001) != 0 { p += 2 } // Attributes
+    if (bitmap & 0x0004) != 0 { p += 4 } // Create date
+    if (bitmap & 0x0008) != 0 { p += 4 } // Mod date
+    if (bitmap & 0x0010) != 0 { p += 4 } // Backup date
+    if (bitmap & 0x0020) != 0 {
+        if p + 32 > payload.len() { return AFP_PARAM_ERR }
+        host_set_p1(rel)
+        HostIo.afp_data_reset()
+        for i in 0..32 { HostIo.afp_data_push(payload[p + i].to_u64()) }
+        let _ = HostIo.afp_op(10, 0, 0, 0) // SET_FINFO (best-effort)
+        p += 32
+    }
+    AFP_OK
+}
+
+priv fn handle_afp_cmd(mut srv: AfpServer, sid: u64, cmd_buf: [u8], write_data: [u8]) -> (u64, Vec<u8>) needs { HostIo } {
+    let empty: Vec<u8> = []
+    if cmd_buf.is_empty() { return (AFP_PARAM_ERR, move empty) }
+    let op = cmd_buf[0].to_u64()
+    match op {
+        // 13: FPGetSrvrInfo
+        13 => (AFP_OK, build_srvr_info()),
+        // 14: FPGetSrvrParms
+        14 => {
+            let _ = HostIo.afp_op(11, 0, 0, 0)
+            let now = host_buf_be32(8)
+            let out: Vec<u8> = []
+            push_be32(mut out, now)
+            push_u8(mut out, 1) // 1 volume
+            push_u8(mut out, 0) // flags: no password
+            push_pstr(mut out, srv.vol_name)
+            (AFP_OK, move out)
+        },
+        // 16: FPLogin
+        16 => {
+            if cmd_buf.len() < 3 { return (AFP_PARAM_ERR, move empty) }
+            let vlen = cmd_buf[1].to_u64()
+            if 2 + vlen + 1 > cmd_buf.len() { return (AFP_PARAM_ERR, move empty) }
+            let vstr = std.text.from_utf8_lossy(cmd_buf[2..(2 + vlen)])
+            if vstr != "AFPVersion 2.1" && vstr != "AFP2.2" { return (AFP_BAD_VERS, move empty) }
+            let uoff = 2 + vlen
+            let ulen = cmd_buf[uoff].to_u64()
+            if uoff + 1 + ulen > cmd_buf.len() { return (AFP_PARAM_ERR, move empty) }
+            let ustr = std.text.from_utf8_lossy(cmd_buf[(uoff + 1)..(uoff + 1 + ulen)])
+            if ustr != "No User Authent" { return (AFP_BAD_UAM, move empty) }
+            srv.sessions[sid].logged_in = true
+            (AFP_OK, move empty)
+        },
+        // 18: FPLogout
+        18 => {
+            for i in 0..AFP_MAX_FORKS {
+                if srv.forks[i].open && srv.forks[i].sid == sid { srv.forks[i] = AfpFork {} }
+            }
+            srv.sessions[sid].logged_in = false
+            (AFP_OK, move empty)
+        },
+        // 22: FPOpenVol
+        22 => {
+            if cmd_buf.len() < 5 { return (AFP_PARAM_ERR, move empty) }
+            let bitmap = afp_rd16(cmd_buf, 2)
+            let nlen = cmd_buf[4].to_u64()
+            if 5 + nlen > cmd_buf.len() { return (AFP_PARAM_ERR, move empty) }
+            let vname = std.text.from_utf8_lossy(cmd_buf[5..(5 + nlen)])
+            if vname != srv.vol_name { return (AFP_OBJ_NOT_FOUND, move empty) }
+            (AFP_OK, encode_vol_parms(srv, bitmap))
+        },
+        // 2: FPCloseVol, 3: FPCloseDir, 10: FPFlush, 11: FPFlushFork, 30: FPSetVolParms, 49: FPCloseDT
+        2 | 3 | 10 | 11 | 30 | 49 => (AFP_OK, move empty),
+        // 15: FPGetVolParms
+        15 => {
+            if cmd_buf.len() < 6 { return (AFP_PARAM_ERR, move empty) }
+            if afp_rd16(cmd_buf, 2) != 1 { return (AFP_PARAM_ERR, move empty) }
+            (AFP_OK, encode_vol_parms(srv, afp_rd16(cmd_buf, 4)))
+        },
+        // 35: FPGetUserInfo
+        35 => {
+            if cmd_buf.len() < 8 { return (AFP_PARAM_ERR, move empty) }
+            let bm = afp_rd16(cmd_buf, 6)
+            let out: Vec<u8> = []
+            push_be16(mut out, bm)
+            if (bm & 1) != 0 { push_be32(mut out, 0) } // UserID
+            if (bm & 2) != 0 { push_be32(mut out, 0) } // Primary GroupID
+            (AFP_OK, move out)
+        },
+        // 36: FPGetSrvrMsg
+        36 => {
+            let out: Vec<u8> = []
+            push_be16(mut out, if cmd_buf.len() >= 4 { afp_rd16(cmd_buf, 2) } else { 0 })
+            push_be16(mut out, 0) // bitmap
+            push_u8(mut out, 0)   // empty message
+            (AFP_OK, move out)
+        },
+        // 48: FPOpenDT
+        48 => {
+            let out: Vec<u8> = []
+            push_be16(mut out, 1) // DTRefNum = 1
+            (AFP_OK, move out)
+        },
+        // 51..58: Desktop DB comments/icons/APPL
+        51 | 52 | 55 | 58 => (AFP_ITEM_NOT_FOUND, move empty),
+        53 | 54 | 56 | 57 => (AFP_OK, move empty),
+        // 23: FPOpenDir
+        23 => {
+            if cmd_buf.len() < 10 || afp_rd16(cmd_buf, 2) != 1 { return (AFP_PARAM_ERR, move empty) }
+            let (rel_opt, _) = resolve_target(srv, afp_rd32(cmd_buf, 4), cmd_buf, 8)
+            if rel_opt is .None { return (AFP_OBJ_NOT_FOUND, move empty) }
+            let rel = if rel_opt is .Some(s) { s } else { "" }
+            host_set_p1(rel)
+            if HostIo.afp_op(1, 0, 0, 0) != 2 { return (AFP_OBJ_TYPE_ERR, move empty) }
+            let out: Vec<u8> = []
+            push_be32(mut out, cnid_for(mut srv, rel))
+            (AFP_OK, move out)
+        },
+        // 32: FPGetFileDirParms
+        32 => {
+            if cmd_buf.len() < 14 || afp_rd16(cmd_buf, 2) != 1 { return (AFP_PARAM_ERR, move empty) }
+            let dir_id = afp_rd32(cmd_buf, 4)
+            let fbm = afp_rd16(cmd_buf, 8)
+            let dbm = afp_rd16(cmd_buf, 10)
+            let (rel_opt, _) = resolve_target(srv, dir_id, cmd_buf, 12)
+            if rel_opt is .None { return (AFP_OBJ_NOT_FOUND, move empty) }
+            let rel = if rel_opt is .Some(s) { s } else { "" }
+            host_set_p1(rel)
+            let kind = HostIo.afp_op(1, 0, 0, 0)
+            if kind == 0 { return (AFP_OBJ_NOT_FOUND, move empty) }
+            let is_dir = kind == 2
+            let parms = encode_fdir_parms(mut srv, rel, is_dir, if is_dir { dbm } else { fbm })
+            let out: Vec<u8> = []
+            push_be16(mut out, fbm)
+            push_be16(mut out, dbm)
+            push_u8(mut out, if is_dir { 0x80 } else { 0x00 })
+            push_u8(mut out, 0)
+            for b in parms.view_of() { out.push(b) }
+            (AFP_OK, move out)
+        },
+        // 9: FPEnumerate
+        9 => {
+            if cmd_buf.len() < 20 || afp_rd16(cmd_buf, 2) != 1 { return (AFP_PARAM_ERR, move empty) }
+            let dir_id = afp_rd32(cmd_buf, 4)
+            let fbm = afp_rd16(cmd_buf, 8)
+            let dbm = afp_rd16(cmd_buf, 10)
+            let req_count = afp_rd16(cmd_buf, 12)
+            let start_idx = afp_rd16(cmd_buf, 14) // 1-based!
+            let max_reply = afp_rd16(cmd_buf, 16)
+            if start_idx == 0 { return (AFP_PARAM_ERR, move empty) }
+            let (rel_opt, _) = resolve_target(srv, dir_id, cmd_buf, 18)
+            if rel_opt is .None { return (AFP_OBJ_NOT_FOUND, move empty) }
+            let dir_rel = if rel_opt is .Some(s) { s } else { "" }
+            host_set_p1(dir_rel)
+            let kind = HostIo.afp_op(1, 0, 0, 0)
+            if kind != 2 { return (if kind == 0 { AFP_OBJ_NOT_FOUND } else { AFP_OBJ_TYPE_ERR }, move empty) }
+            let total_bytes = HostIo.afp_op(2, 0, 0, 0) // LIST
+            let names: Vec<str> = []
+            let pos: u64 = 0
+            while pos < total_bytes {
+                let nlen = HostIo.afp_data_byte(pos)
+                pos += 1
+                if nlen == 0 || pos + nlen > total_bytes { break }
+                let nb: Vec<u8> = Vec.with_capacity<u8>(nlen)
+                for j in 0..nlen { nb.push(HostIo.afp_data_byte(pos + j).to_u8()) }
+                pos += nlen
+                names.push(std.text.from_utf8_lossy(nb.view_of()))
+            }
+            if start_idx - 1 >= names.len() { return (AFP_OBJ_NOT_FOUND, move empty) }
+            let out: Vec<u8> = []
+            push_be16(mut out, fbm)
+            push_be16(mut out, dbm)
+            push_be16(mut out, 0) // actualCount placeholder at [4..5]
+            let actual: u64 = 0
+            let idx = start_idx - 1
+            while idx < names.len() && actual < req_count {
+                let child_rel = if dir_rel.is_empty() { names[idx].clone() } else { "${dir_rel}/${names[idx]}" }
+                host_set_p1(child_rel)
+                let ck = HostIo.afp_op(1, 0, 0, 0)
+                if ck == 1 || ck == 2 {
+                    let is_dir = ck == 2
+                    let bm = if is_dir { dbm } else { fbm }
+                    if bm != 0 {
+                        let parms = encode_fdir_parms(mut srv, child_rel, is_dir, bm)
+                        let entry_len = 2 + parms.len()
+                        let padded = if (entry_len & 1) != 0 { entry_len + 1 } else { entry_len }
+                        if padded > 255 || out.len() + padded > max_reply {
+                            if actual == 0 { return (AFP_PARAM_ERR, move empty) }
+                            break
+                        }
+                        push_u8(mut out, padded)
+                        push_u8(mut out, if is_dir { 0x80 } else { 0x00 })
+                        for b in parms.view_of() { out.push(b) }
+                        if (entry_len & 1) != 0 { push_u8(mut out, 0) }
+                        actual += 1
+                    }
+                }
+                idx += 1
+            }
+            if actual == 0 { return (AFP_OBJ_NOT_FOUND, move empty) }
+            out[4] = ((actual >> 8) & 255).to_u8()
+            out[5] = (actual & 255).to_u8()
+            (AFP_OK, move out)
+        },
+        // 7: FPCreateFile
+        7 => {
+            if cmd_buf.len() < 10 || afp_rd16(cmd_buf, 2) != 1 { return (AFP_PARAM_ERR, move empty) }
+            let hard = (cmd_buf[1] & 0x80) != 0
+            let (rel_opt, _) = resolve_target(srv, afp_rd32(cmd_buf, 4), cmd_buf, 8)
+            if rel_opt is .None { return (AFP_ACCESS_DENIED, move empty) }
+            let rel = if rel_opt is .Some(s) { s } else { "" }
+            host_set_p1(rel)
+            let rc = HostIo.afp_op(6, if hard { 1 } else { 0 }, 0, 0)
+            if rc == 0 { let _ = cnid_for(mut srv, rel); return (AFP_OK, move empty) }
+            if rc == 1 { return (AFP_OBJ_EXISTS, move empty) }
+            (AFP_ACCESS_DENIED, move empty)
+        },
+        // 6: FPCreateDir
+        6 => {
+            if cmd_buf.len() < 10 || afp_rd16(cmd_buf, 2) != 1 { return (AFP_PARAM_ERR, move empty) }
+            let (rel_opt, _) = resolve_target(srv, afp_rd32(cmd_buf, 4), cmd_buf, 8)
+            if rel_opt is .None { return (AFP_ACCESS_DENIED, move empty) }
+            let rel = if rel_opt is .Some(s) { s } else { "" }
+            host_set_p1(rel)
+            let rc = HostIo.afp_op(7, 0, 0, 0)
+            if rc == 0 {
+                let out: Vec<u8> = []
+                push_be32(mut out, cnid_for(mut srv, rel))
+                return (AFP_OK, move out)
+            }
+            if rc == 1 { return (AFP_OBJ_EXISTS, move empty) }
+            (AFP_ACCESS_DENIED, move empty)
+        },
+        // 8: FPDelete
+        8 => {
+            if cmd_buf.len() < 10 || afp_rd16(cmd_buf, 2) != 1 { return (AFP_PARAM_ERR, move empty) }
+            let (rel_opt, _) = resolve_target(srv, afp_rd32(cmd_buf, 4), cmd_buf, 8)
+            if rel_opt is .None { return (AFP_OBJ_NOT_FOUND, move empty) }
+            let rel = if rel_opt is .Some(s) { s } else { "" }
+            host_set_p1(rel)
+            let rc = HostIo.afp_op(8, 0, 0, 0)
+            if rc == 0 { return (AFP_OK, move empty) }
+            if rc == 1 { return (AFP_OBJ_NOT_FOUND, move empty) }
+            if rc == 2 { return (AFP_DIR_NOT_EMPTY, move empty) }
+            (AFP_ACCESS_DENIED, move empty)
+        },
+        // 26: FPRename
+        26 => {
+            if cmd_buf.len() < 12 || afp_rd16(cmd_buf, 2) != 1 { return (AFP_PARAM_ERR, move empty) }
+            let dir_id = afp_rd32(cmd_buf, 4)
+            let (src_opt, next_off) = resolve_target(srv, dir_id, cmd_buf, 8)
+            let (dst_opt, _) = resolve_target(srv, dir_id, cmd_buf, next_off)
+            if src_opt is .None || dst_opt is .None { return (AFP_PARAM_ERR, move empty) }
+            let src = if src_opt is .Some(s) { s } else { "" }
+            let dst = if dst_opt is .Some(s) { s } else { "" }
+            host_set_p1(src); host_set_p2(dst)
+            let rc = HostIo.afp_op(9, 0, 0, 0)
+            if rc == 0 {
+                for i in 0..srv.cnids.len() { if srv.cnids[i] == src { srv.cnids[i] = dst.clone() } }
+                return (AFP_OK, move empty)
+            }
+            if rc == 1 { return (AFP_OBJ_EXISTS, move empty) }
+            if rc == 2 { return (AFP_OBJ_NOT_FOUND, move empty) }
+            (AFP_ACCESS_DENIED, move empty)
+        },
+        // 21: FPMoveAndRename
+        21 => {
+            if cmd_buf.len() < 16 || afp_rd16(cmd_buf, 2) != 1 { return (AFP_PARAM_ERR, move empty) }
+            let src_dir = afp_rd32(cmd_buf, 4)
+            let dst_dir = afp_rd32(cmd_buf, 8)
+            let (src_opt, o1) = resolve_target(srv, src_dir, cmd_buf, 12)
+            let (dst_dir_opt, o2) = resolve_target(srv, dst_dir, cmd_buf, o1)
+            let (new_segs_opt, _) = parse_afp_path(cmd_buf, o2)
+            if src_opt is .None || dst_dir_opt is .None { return (AFP_PARAM_ERR, move empty) }
+            let src = if src_opt is .Some(s) { s } else { "" }
+            let dst_base = if dst_dir_opt is .Some(s) { s } else { "" }
+            let dst_opt: Option<str> = if new_segs_opt is .Some(segs) && !segs.is_empty() {
+                join_rel(dst_base, segs.view_of())
+            } else {
+                // Keep original leaf name inside dst_base
+                let start: u64 = 0
+                for i in 0..src.len() { if src.byte(i) == 47 { start = i + 1 } }
+                let leaf = src[start..src.len()].clone()
+                let one: Vec<str> = [leaf]
+                join_rel(dst_base, one.view_of())
+            }
+            if dst_opt is .None { return (AFP_PARAM_ERR, move empty) }
+            let dst = if dst_opt is .Some(s) { s } else { "" }
+            host_set_p1(src); host_set_p2(dst)
+            let rc = HostIo.afp_op(9, 0, 0, 0)
+            if rc == 0 {
+                for i in 0..srv.cnids.len() { if srv.cnids[i] == src { srv.cnids[i] = dst.clone() } }
+                return (AFP_OK, move empty)
+            }
+            if rc == 1 { return (AFP_OBJ_EXISTS, move empty) }
+            if rc == 2 { return (AFP_OBJ_NOT_FOUND, move empty) }
+            (AFP_ACCESS_DENIED, move empty)
+        },
+        // 27: FPSetDirParms, 28: FPSetFileParms, 33: FPSetFileDirParms
+        27 | 28 | 33 => {
+            if cmd_buf.len() < 12 || afp_rd16(cmd_buf, 2) != 1 { return (AFP_PARAM_ERR, move empty) }
+            let dir_id = afp_rd32(cmd_buf, 4)
+            let bm = afp_rd16(cmd_buf, 8)
+            let (rel_opt, next_off) = resolve_target(srv, dir_id, cmd_buf, 10)
+            if rel_opt is .None { return (AFP_OBJ_NOT_FOUND, move empty) }
+            let rel = if rel_opt is .Some(s) { s } else { "" }
+            (apply_set_parms(rel, bm, cmd_buf, next_off), move empty)
+        },
+        // 24: FPOpenFork
+        24 => {
+            if cmd_buf.len() < 14 || afp_rd16(cmd_buf, 2) != 1 { return (AFP_PARAM_ERR, move empty) }
+            let is_rsrc = (cmd_buf[1] & 0x80) != 0
+            let dir_id = afp_rd32(cmd_buf, 4)
+            let bm = afp_rd16(cmd_buf, 8)
+            let access = afp_rd16(cmd_buf, 10)
+            let (rel_opt, _) = resolve_target(srv, dir_id, cmd_buf, 12)
+            if rel_opt is .None { return (AFP_OBJ_NOT_FOUND, move empty) }
+            let rel = if rel_opt is .Some(s) { s } else { "" }
+            host_set_p1(rel)
+            let kind = HostIo.afp_op(1, 0, 0, 0)
+            if kind == 0 { return (AFP_OBJ_NOT_FOUND, move empty) }
+            if kind != 1 { return (AFP_OBJ_TYPE_ERR, move empty) }
+            let fslot = AFP_MAX_FORKS
+            for i in 0..AFP_MAX_FORKS { if !srv.forks[i].open { fslot = i; break } }
+            if fslot >= AFP_MAX_FORKS { return (AFP_TOO_MANY_FILES, move empty) }
+            srv.forks[fslot] = AfpFork { open: true, sid, rel_path: rel.clone(), is_rsrc, writable: (access & 2) != 0 }
+            let parms = encode_fdir_parms(mut srv, rel, false, bm)
+            let out: Vec<u8> = []
+            push_be16(mut out, bm)
+            push_be16(mut out, fslot + 1) // OForkRefNum (1-based)
+            for b in parms.view_of() { out.push(b) }
+            (AFP_OK, move out)
+        },
+        // 4: FPCloseFork
+        4 => {
+            if cmd_buf.len() < 4 { return (AFP_PARAM_ERR, move empty) }
+            let fref = afp_rd16(cmd_buf, 2)
+            if fref == 0 || fref > AFP_MAX_FORKS || !srv.forks[fref - 1].open { return (AFP_PARAM_ERR, move empty) }
+            srv.forks[fref - 1] = AfpFork {}
+            (AFP_OK, move empty)
+        },
+        // 12: FPGetForkParms
+        12 => {
+            if cmd_buf.len() < 6 { return (AFP_PARAM_ERR, move empty) }
+            let fref = afp_rd16(cmd_buf, 2)
+            let bm = afp_rd16(cmd_buf, 4)
+            if fref == 0 || fref > AFP_MAX_FORKS || !srv.forks[fref - 1].open { return (AFP_PARAM_ERR, move empty) }
+            let rel = srv.forks[fref - 1].rel_path.clone()
+            let parms = encode_fdir_parms(mut srv, rel, false, bm)
+            let out: Vec<u8> = []
+            push_be16(mut out, bm)
+            for b in parms.view_of() { out.push(b) }
+            (AFP_OK, move out)
+        },
+        // 29: FPSetForkParms
+        29 => {
+            if cmd_buf.len() < 10 { return (AFP_PARAM_ERR, move empty) }
+            let fref = afp_rd16(cmd_buf, 2)
+            let bm = afp_rd16(cmd_buf, 4)
+            let new_len = afp_rd32(cmd_buf, 6)
+            if fref == 0 || fref > AFP_MAX_FORKS || !srv.forks[fref - 1].open { return (AFP_PARAM_ERR, move empty) }
+            if (bm & 0x0600) != 0 {
+                let fk = srv.forks[fref - 1]
+                host_set_p1(fk.rel_path)
+                let ok = HostIo.afp_op(5, if fk.is_rsrc { 1 } else { 0 }, new_len, 0)
+                if ok == 0 { return (AFP_ACCESS_DENIED, move empty) }
+            }
+            (AFP_OK, move empty)
+        },
+        // 1: FPByteRangeLock
+        1 => {
+            if cmd_buf.len() < 12 { return (AFP_PARAM_ERR, move empty) }
+            let out: Vec<u8> = []
+            push_be32(mut out, afp_rd32(cmd_buf, 4)) // range start
+            (AFP_OK, move out)
+        },
+        // 25: FPRead
+        25 => {
+            if cmd_buf.len() < 12 { return (AFP_PARAM_ERR, move empty) }
+            let fref = afp_rd16(cmd_buf, 2)
+            let offset = afp_rd32(cmd_buf, 4)
+            let req = afp_rd32(cmd_buf, 8)
+            let nl_mask: u64 = if cmd_buf.len() >= 14 { cmd_buf[12].to_u64() } else { 0 }
+            let nl_char: u64 = if cmd_buf.len() >= 14 { cmd_buf[13].to_u64() } else { 0 }
+            if fref == 0 || fref > AFP_MAX_FORKS || !srv.forks[fref - 1].open { return (AFP_PARAM_ERR, move empty) }
+            let fk = srv.forks[fref - 1]
+            let capped = if req > AFP_QUANTUM { AFP_QUANTUM } else { req }
+            host_set_p1(fk.rel_path)
+            let n = HostIo.afp_op(3, if fk.is_rsrc { 1 } else { 0 }, offset, capped)
+            if n == 0x100000000 { return (AFP_MISC_ERR, move empty) }
+            let out: Vec<u8> = Vec.with_capacity<u8>(n)
+            for i in 0..n {
+                let b = HostIo.afp_data_byte(i)
+                out.push(b.to_u8())
+                if nl_mask != 0 && (b & nl_mask) == (nl_char & nl_mask) { break }
+            }
+            let status = if out.len() < req { AFP_EOF_ERR } else { AFP_OK }
+            (status, move out)
+        },
+        // 31: FPWrite
+        31 => {
+            if cmd_buf.len() < 12 { return (AFP_PARAM_ERR, move empty) }
+            let from_eof = (cmd_buf[1] & 0x80) != 0
+            let fref = afp_rd16(cmd_buf, 2)
+            let offset = afp_rd32(cmd_buf, 4)
+            let req = afp_rd32(cmd_buf, 8)
+            if fref == 0 || fref > AFP_MAX_FORKS || !srv.forks[fref - 1].open { return (AFP_PARAM_ERR, move empty) }
+            let fk = srv.forks[fref - 1]
+            let wlen = if write_data.len() < req { write_data.len() } else { req }
+            let capped = if wlen > AFP_QUANTUM { AFP_QUANTUM } else { wlen }
+            host_set_p1(fk.rel_path)
+            HostIo.afp_data_reset()
+            for i in 0..capped { HostIo.afp_data_push(write_data[i].to_u64()) }
+            let new_off = HostIo.afp_op(4, if fk.is_rsrc { 1 } else { 0 }, offset, if from_eof { 1 } else { 0 })
+            if new_off == 0xffffffffffffffff { return (AFP_ACCESS_DENIED, move empty) }
+            let out: Vec<u8> = []
+            push_be32(mut out, new_off & 0xffffffff)
+            (AFP_OK, move out)
+        },
+        _ => (AFP_PARAM_ERR, move empty),
+    }
+}
+
+priv fn push_dsi_reply(mut tx: Vec<u8>, cmd: u64, req_id: u64, err_code: u64, payload: [u8]) {
+    push_u8(mut tx, 1) // flags = DSI Reply
+    push_u8(mut tx, cmd)
+    push_be16(mut tx, req_id)
+    push_be32(mut tx, err_code)
+    push_be32(mut tx, payload.len())
+    push_be32(mut tx, 0)
+    for b in payload { tx.push(b) }
+}
+
+pub fn afp_feed_rx(mut srv: AfpServer, sid: u64, data: [u8]) needs { HostIo } {
+    if sid >= AFP_MAX_SESSIONS || !srv.sessions[sid].active { return }
+    for b in data {
+        if srv.sessions[sid].rx.len() < AFP_MAX_RX_BUF {
+            srv.sessions[sid].rx.push(b)
+        }
+    }
+    while srv.sessions[sid].rx.len() >= 16 {
+        let rxv = srv.sessions[sid].rx.view_of()
+        let flags = rxv[0].to_u64()
+        let dsi_cmd = rxv[1].to_u64()
+        let req_id = afp_rd16(rxv, 2)
+        let data_off = afp_rd32(rxv, 4)
+        let total_len = afp_rd32(rxv, 8)
+        if total_len > AFP_MAX_RX_BUF - 16 {
+            srv.sessions[sid].rx.clear()
+            return
+        }
+        if srv.sessions[sid].rx.len() < 16 + total_len { break }
+        let body: Vec<u8> = Vec.with_capacity<u8>(total_len)
+        for i in 0..total_len { body.push(srv.sessions[sid].rx[16 + i]) }
+        // Shift remaining rx bytes forward
+        let rem = srv.sessions[sid].rx.len() - (16 + total_len)
+        let next_rx: Vec<u8> = Vec.with_capacity<u8>(rem)
+        for i in 0..rem { next_rx.push(srv.sessions[sid].rx[16 + total_len + i]) }
+        srv.sessions[sid].rx = move next_rx
+        if flags != 0 { continue } // Ignore stray reply packets
+        match dsi_cmd {
+            // 1: DSICloseSession
+            1 => {
+                let empty: Vec<u8> = []
+                push_dsi_reply(mut srv.sessions[sid].tx, 1, req_id, AFP_OK, empty.view_of())
+            },
+            // 3: DSIGetStatus
+            3 => {
+                let info = build_srvr_info()
+                push_dsi_reply(mut srv.sessions[sid].tx, 3, req_id, AFP_OK, info.view_of())
+            },
+            // 4: DSIOpenSession
+            4 => {
+                let opts: Vec<u8> = []
+                push_u8(mut opts, 0) // kRequestQuanta
+                push_u8(mut opts, 4)
+                push_be32(mut opts, AFP_QUANTUM)
+                push_dsi_reply(mut srv.sessions[sid].tx, 4, req_id, AFP_OK, opts.view_of())
+            },
+            // 5: DSITickle
+            5 => {
+                let empty: Vec<u8> = []
+                push_dsi_reply(mut srv.sessions[sid].tx, 5, req_id, AFP_OK, empty.view_of())
+            },
+            // 2: DSICommand
+            2 => {
+                let empty: Vec<u8> = []
+                let (rc, rep) = handle_afp_cmd(mut srv, sid, body.view_of(), empty.view_of())
+                push_dsi_reply(mut srv.sessions[sid].tx, 2, req_id, rc, rep.view_of())
+            },
+            // 6: DSIWrite (cmd header is body[0..data_off], write payload is body[data_off..])
+            6 => {
+                let split = if data_off <= body.len() { data_off } else { body.len() }
+                let (rc, rep) = handle_afp_cmd(mut srv, sid, body[0..split], body[split..body.len()])
+                push_dsi_reply(mut srv.sessions[sid].tx, 6, req_id, rc, rep.view_of())
+            },
+            _ => {
+                let empty: Vec<u8> = []
+                push_dsi_reply(mut srv.sessions[sid].tx, dsi_cmd, req_id, AFP_PARAM_ERR, empty.view_of())
+            },
+        }
+    }
+}
+
+priv fn make_dsi_req(cmd: u64, req_id: u64, data_off: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u8(mut out, 0) // Request
+    push_u8(mut out, cmd)
+    push_be16(mut out, req_id)
+    push_be32(mut out, data_off)
+    push_be32(mut out, body.len())
+    push_be32(mut out, 0)
+    for b in body { out.push(b) }
+    move out
+}
+
+priv fn tcp_send_to_afp(mut r: NatRouter, gmac: [u8; 6], mut gseq: u64, mut gack: u64, payload: [u8]) -> Vec<u8> needs { HostIo } {
+    let pkt = build_tcp_frame(mut r, r.gw_mac, NAT_GUEST_IP, 49548, NAT_GW_IP, 548, gseq, gack, 0x18, false, payload)
+    for i in 0..6 { pkt[6 + i] = gmac[i] }
+    gseq = (gseq + payload.len()) & 0xffffffff
+    let reps = nat_tx_frame(mut r, pkt.view_of())
+    let rx: Vec<u8> = []
+    for rep in reps.view_of() {
+        let doff = (rep[34 + 12].to_u64() >> 4) * 4
+        let ip_len = rd16(rep.view_of(), 16)
+        let pay_off = 34 + doff
+        let end = 14 + ip_len
+        if end > pay_off {
+            for j in pay_off..end { rx.push(rep[j]) }
+            gack = (gack + (end - pay_off)) & 0xffffffff
+        }
+    }
+    move rx
+}
+
+test "AFP 2.2 over DSI/TCP (10.0.2.2:548) end-to-end read/write, resource forks, FinderInfo, and path confinement" {
+    provide { std.sys.Host, HostIo } {
+    let tmp = "/tmp/bloodmac-afp-test"
+    let _ = try std.sys.Fs.make_dir_all(tmp)
+    let r = new_nat_router(true)
+    assert nat_enable_afp(mut r, tmp)
+    let gmac: [u8; 6] = [0x08, 0x00, 0x07, 0x42, 0x6c, 0x54]
+    r.guest_mac = gmac
+    // 1. TCP 3-way handshake to 10.0.2.2:548
+    let empty: Vec<u8> = []
+    let syn = build_tcp_frame(mut r, r.gw_mac, NAT_GUEST_IP, 49548, NAT_GW_IP, 548, 1000, 0, 0x02, true, empty.view_of())
+    for i in 0..6 { syn[6 + i] = gmac[i] }
+    let syn_reps = nat_tx_frame(mut r, syn.view_of())
+    assert syn_reps.len() == 1 && (syn_reps[0][47] & 0x12) == 0x12
+    let gseq: u64 = 1001
+    let gack: u64 = (rd32(syn_reps[0].view_of(), 38) + 1) & 0xffffffff
+    // 2. DSIGetStatus + DSIOpenSession
+    let st_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(3, 1, 0, empty.view_of()).view_of())
+    assert st_rep.len() > 26 && st_rep[0] == 1 && st_rep[1] == 3 && afp_rd32(st_rep.view_of(), 4) == 0
+    let os_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(4, 2, 0, empty.view_of()).view_of())
+    assert os_rep.len() == 22 && afp_rd32(os_rep.view_of(), 18) == AFP_QUANTUM
+    // 3. FPLogin ("AFP2.2" + "No User Authent") + FPGetSrvrParms + FPOpenVol ("Bloodmac Share")
+    let login: Vec<u8> = []
+    push_u8(mut login, 16); push_pstr(mut login, "AFP2.2"); push_pstr(mut login, "No User Authent")
+    let l_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 3, 0, login.view_of()).view_of())
+    assert l_rep.len() == 16 && afp_rd32(l_rep.view_of(), 4) == 0
+    let sp_cmd: Vec<u8> = [14, 0]
+    let sp_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 4, 0, sp_cmd.view_of()).view_of())
+    assert sp_rep.len() > 22 && sp_rep[20] == 1
+    let ov_cmd: Vec<u8> = []
+    push_u8(mut ov_cmd, 22); push_u8(mut ov_cmd, 0); push_be16(mut ov_cmd, 0x0063); push_pstr(mut ov_cmd, "Bloodmac Share")
+    let ov_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 5, 0, ov_cmd.view_of()).view_of())
+    assert ov_rep.len() >= 28 && afp_rd32(ov_rep.view_of(), 4) == 0 && afp_rd16(ov_rep.view_of(), 22) == 1
+    // 4. Reject path traversal ("../escape")
+    let bad: Vec<u8> = []
+    push_u8(mut bad, 7); push_u8(mut bad, 0); push_be16(mut bad, 1); push_be32(mut bad, 2); push_u8(mut bad, 2); push_pstr(mut bad, "..")
+    let bad_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 6, 0, bad.view_of()).view_of())
+    assert afp_rd32(bad_rep.view_of(), 4) == AFP_ACCESS_DENIED
+    // 5. FPCreateDir("Sub") + FPCreateFile("Note.txt" inside Sub)
+    let mkd: Vec<u8> = []
+    push_u8(mut mkd, 6); push_u8(mut mkd, 0); push_be16(mut mkd, 1); push_be32(mut mkd, 2); push_u8(mut mkd, 2); push_pstr(mut mkd, "Sub")
+    let mkd_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 7, 0, mkd.view_of()).view_of())
+    assert afp_rd32(mkd_rep.view_of(), 4) == 0 && mkd_rep.len() == 20
+    let sub_id = afp_rd32(mkd_rep.view_of(), 16)
+    let mkf: Vec<u8> = []
+    push_u8(mut mkf, 7); push_u8(mut mkf, 0x80); push_be16(mut mkf, 1); push_be32(mut mkf, sub_id); push_u8(mut mkf, 2); push_pstr(mut mkf, "Note.txt")
+    let mkf_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 8, 0, mkf.view_of()).view_of())
+    assert afp_rd32(mkf_rep.view_of(), 4) == 0
+    // 6. Data fork: FPOpenFork -> DSIWrite("Hello Classic Mac!") -> FPRead -> FPCloseFork
+    let ofd: Vec<u8> = []
+    push_u8(mut ofd, 24); push_u8(mut ofd, 0); push_be16(mut ofd, 1); push_be32(mut ofd, sub_id); push_be16(mut ofd, 0); push_be16(mut ofd, 3); push_u8(mut ofd, 2); push_pstr(mut ofd, "Note.txt")
+    let ofd_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 9, 0, ofd.view_of()).view_of())
+    assert afp_rd32(ofd_rep.view_of(), 4) == 0
+    let dfref = afp_rd16(ofd_rep.view_of(), 18)
+    let wbody: Vec<u8> = []
+    push_u8(mut wbody, 31); push_u8(mut wbody, 0); push_be16(mut wbody, dfref); push_be32(mut wbody, 0); push_be32(mut wbody, 18)
+    let msg = "Hello Classic Mac!"
+    for i in 0..msg.len() { wbody.push(msg.byte(i)) }
+    let wr_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(6, 10, 12, wbody.view_of()).view_of())
+    assert afp_rd32(wr_rep.view_of(), 4) == 0 && afp_rd32(wr_rep.view_of(), 16) == 18
+    let rd_cmd: Vec<u8> = []
+    push_u8(mut rd_cmd, 25); push_u8(mut rd_cmd, 0); push_be16(mut rd_cmd, dfref); push_be32(mut rd_cmd, 0); push_be32(mut rd_cmd, 64); push_u8(mut rd_cmd, 0); push_u8(mut rd_cmd, 0)
+    let rd_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 11, 0, rd_cmd.view_of()).view_of())
+    assert afp_rd32(rd_rep.view_of(), 4) == AFP_EOF_ERR && rd_rep.len() == 16 + 18
+    assert std.text.from_utf8_lossy(rd_rep[16..34]) == "Hello Classic Mac!"
+    let cf_cmd: Vec<u8> = [4, 0, 0, dfref.to_u8()]
+    let _ = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 12, 0, cf_cmd.view_of()).view_of())
+    // 7. Resource fork + FinderInfo xattr round-trip
+    let ofr: Vec<u8> = []
+    push_u8(mut ofr, 24); push_u8(mut ofr, 0x80); push_be16(mut ofr, 1); push_be32(mut ofr, sub_id); push_be16(mut ofr, 0); push_be16(mut ofr, 3); push_u8(mut ofr, 2); push_pstr(mut ofr, "Note.txt")
+    let ofr_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 13, 0, ofr.view_of()).view_of())
+    assert afp_rd32(ofr_rep.view_of(), 4) == 0
+    let rfref = afp_rd16(ofr_rep.view_of(), 18)
+    let rwbody: Vec<u8> = []
+    push_u8(mut rwbody, 31); push_u8(mut rwbody, 0); push_be16(mut rwbody, rfref); push_be32(mut rwbody, 0); push_be32(mut rwbody, 4)
+    push_u8(mut rwbody, 0xde); push_u8(mut rwbody, 0xad); push_u8(mut rwbody, 0xbe); push_u8(mut rwbody, 0xef)
+    let rwr = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(6, 14, 12, rwbody.view_of()).view_of())
+    assert afp_rd32(rwr.view_of(), 4) == 0 && afp_rd32(rwr.view_of(), 16) == 4
+    let rrd: Vec<u8> = []
+    push_u8(mut rrd, 25); push_u8(mut rrd, 0); push_be16(mut rrd, rfref); push_be32(mut rrd, 0); push_be32(mut rrd, 4); push_u8(mut rrd, 0); push_u8(mut rrd, 0)
+    let rrd_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 15, 0, rrd.view_of()).view_of())
+    assert afp_rd32(rrd_rep.view_of(), 4) == 0 && rrd_rep.len() == 20 && rrd_rep[16] == 0xde && rrd_rep[19] == 0xef
+    let cfr: Vec<u8> = [4, 0, 0, rfref.to_u8()]
+    let _ = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 16, 0, cfr.view_of()).view_of())
+    // 7b. FPSetFileParms (32-byte FinderInfo "TEXT"/"ttxt") + FPGetFileDirParms verification
+    let sfp: Vec<u8> = []
+    push_u8(mut sfp, 28); push_u8(mut sfp, 0); push_be16(mut sfp, 1); push_be32(mut sfp, sub_id)
+    push_be16(mut sfp, 0x0020); push_u8(mut sfp, 2); push_pstr(mut sfp, "Note.txt")
+    if (sfp.len() & 1) != 0 { push_u8(mut sfp, 0) }
+    for b in [84u8, 69u8, 88u8, 84u8, 116u8, 116u8, 120u8, 116u8] { sfp.push(b) } // TEXT / ttxt
+    for _ in 0..24 { push_u8(mut sfp, 0) }
+    assert afp_rd32(tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 21, 0, sfp.view_of()).view_of()).view_of(), 4) == 0
+    let gfp: Vec<u8> = []
+    push_u8(mut gfp, 32); push_u8(mut gfp, 0); push_be16(mut gfp, 1); push_be32(mut gfp, sub_id)
+    push_be16(mut gfp, 0x0620); push_be16(mut gfp, 0); push_u8(mut gfp, 2); push_pstr(mut gfp, "Note.txt")
+    let gfp_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 22, 0, gfp.view_of()).view_of())
+    assert afp_rd32(gfp_rep.view_of(), 4) == 0 && gfp_rep.len() >= 16 + 6 + 32 + 8
+    // Params start at offset 22: 32 bytes FinderInfo, then 4 bytes data len (18), then 4 bytes rsrc len (4)
+    assert gfp_rep[22] == 84 && gfp_rep[25] == 84 && gfp_rep[26] == 116 && gfp_rep[29] == 116
+    assert afp_rd32(gfp_rep.view_of(), 22 + 32) == 18 && afp_rd32(gfp_rep.view_of(), 22 + 36) == 4
+    // 8. FPEnumerate + FPRename + FPDelete cleanup
+    let en: Vec<u8> = []
+    push_u8(mut en, 9); push_u8(mut en, 0); push_be16(mut en, 1); push_be32(mut en, sub_id)
+    push_be16(mut en, 0x0640); push_be16(mut en, 0x0040); push_be16(mut en, 10); push_be16(mut en, 1); push_be16(mut en, 1024)
+    push_u8(mut en, 2); push_u8(mut en, 0)
+    let en_rep = tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 17, 0, en.view_of()).view_of())
+    assert afp_rd32(en_rep.view_of(), 4) == 0 && afp_rd16(en_rep.view_of(), 20) == 1
+    let ren: Vec<u8> = []
+    push_u8(mut ren, 26); push_u8(mut ren, 0); push_be16(mut ren, 1); push_be32(mut ren, sub_id)
+    push_u8(mut ren, 2); push_pstr(mut ren, "Note.txt"); push_u8(mut ren, 2); push_pstr(mut ren, "Done.txt")
+    assert afp_rd32(tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 18, 0, ren.view_of()).view_of()).view_of(), 4) == 0
+    let del1: Vec<u8> = []
+    push_u8(mut del1, 8); push_u8(mut del1, 0); push_be16(mut del1, 1); push_be32(mut del1, sub_id); push_u8(mut del1, 2); push_pstr(mut del1, "Done.txt")
+    assert afp_rd32(tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 19, 0, del1.view_of()).view_of()).view_of(), 4) == 0
+    let del2: Vec<u8> = []
+    push_u8(mut del2, 8); push_u8(mut del2, 0); push_be16(mut del2, 1); push_be32(mut del2, 2); push_u8(mut del2, 2); push_pstr(mut del2, "Sub")
+    assert afp_rd32(tcp_send_to_afp(mut r, gmac, mut gseq, mut gack, make_dsi_req(2, 20, 0, del2.view_of()).view_of()).view_of(), 4) == 0
+    HostIo.close()
+    }
+}

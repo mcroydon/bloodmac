@@ -23,11 +23,11 @@ check "$vrom" e2e763a6b432c9196f619a9f90107726ab1a84a1d54242fe5f5182bf3c97b238
 check "$hd7" 90ba6ea48dfb3d4f26f4f4ff939c667a1e2f33b37485840b4a04edf89e062139
 # Initialize IIci PRAM with 8-24 card in Slot 9 and verify 13", 16", and 21" no-disk prompts.
 ./target/bloodmac --ram 16m --video-rom "$vrom" --monitor 13 --pram "$dir/iici.pram" iici-probe "$iici_rom" 110000000 "$dir/nd13.ppm"
-check "$dir/nd13.ppm" 4f8f5df2e928b294a783b7284261bea9aa4d861b5e9cd28cc002f10f5925b4f0
+check "$dir/nd13.ppm" 37e253c220a2c2c237fb59443fc953daff4df0d1fc5f9acd158c9f44a5a10a73
 ./target/bloodmac --ram 16m --video-rom "$vrom" --monitor 16 iici-probe "$iici_rom" 110000000 "$dir/nd16.ppm"
-check "$dir/nd16.ppm" f5800724a5018eb446bfed6dba9110eac82972331254795ddb00e1843feb13c5
+check "$dir/nd16.ppm" fe2778eb975950c2434005e1a3178f45df47ce5813a37ace9915c89910c20649
 ./target/bloodmac --ram 16m --video-rom "$vrom" --monitor 21 iici-probe "$iici_rom" 110000000 "$dir/nd21.ppm"
-check "$dir/nd21.ppm" 1c7e99de6d36333be62d8736b517b213206be86edcbaae324d3a21e4576d6436
+check "$dir/nd21.ppm" 23ac37424555bac812b870ecfb7ef0d0d1144b79df80a457bec37bcadb08cf7e
 # 24-bit Millions of Colors (640x480 24bpp) on IIci 16 MiB 32-bit mode: System 7.0.1 and Mac OS 7.5.3.
 python3 - "$dir/iici.pram" "$dir/iici-24bpp.pram" <<'PY'
 import sys

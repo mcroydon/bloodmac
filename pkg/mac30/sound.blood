@@ -15,6 +15,10 @@ pub struct Sound {
     fifo_b_count: u64 = 0,
     irq: bool = false,
     sampled_at: u64 = 0,
+    is_easc: bool = false,
+    easc_test: u64 = 0,
+    easc_ctrl_a: u64 = 0,
+    easc_ctrl_b: u64 = 0,
     capture_audio: bool = false,
     audio: Vec<u8> = [],
 }
@@ -146,20 +150,26 @@ pub fn sound_read(mut s: Sound, addr: u64, now: u64) -> u64 {
         return (s.channels[(offset - 0x810) >> 2] >> (8 * (3 - (offset & 3)))) & 255
     }
     match offset {
-        0x800 => 0,
+        0x800 => if s.is_easc { 0xb0 } else { 0 },
         0x801 => s.mode,
         0x802 => s.control,
         0x803 => s.fifo_ctrl,
         0x804 => {
             s.irq = false
-            let flags: u64 = (if s.fifo_a_count <= 512 { 1 } else { 0 }) |
-                (if s.fifo_a_count >= 1024 { 2 } else { 0 }) |
-                (if s.fifo_b_count <= 512 { 4 } else { 0 }) |
-                (if s.fifo_b_count >= 1024 { 8 } else { 0 })
-            flags
+            let a_hi: u64 = if s.is_easc {
+                if s.fifo_a_count == 0 { 2 } else { 0 }
+            } else if s.fifo_a_count >= 1024 { 2 } else { 0 }
+            let b_hi: u64 = if s.is_easc {
+                if s.fifo_b_count == 0 { 8 } else { 0 }
+            } else if s.fifo_b_count >= 1024 { 8 } else { 0 }
+            (if s.fifo_a_count <= 512 { 1 } else { 0 }) | a_hi |
+                (if s.fifo_b_count <= 512 { 4 } else { 0 }) | b_hi
         },
         0x806 => s.volume,
         0x807 => s.clock,
+        0x80a => s.easc_test,
+        0xf08 => s.easc_ctrl_a,
+        0xf28 => s.easc_ctrl_b,
         _ => 0,
     }
 }
@@ -207,6 +217,9 @@ pub fn sound_write(mut s: Sound, addr: u64, value: u64, now: u64) {
             },
             0x806 => { s.volume = byte },
             0x807 => { s.clock = byte & 3 },
+            0x80a => { s.easc_test = byte },
+            0xf08 => { s.easc_ctrl_a = byte },
+            0xf28 => { s.easc_ctrl_b = byte },
             _ => {},
         }
     }

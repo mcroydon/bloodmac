@@ -18,7 +18,7 @@ check "$rom" 0419966cfd7445680c0dd6ca78e8b1f4bc212e75caf56f4a5f523afa576ad3f2
 check "$disk" 6861a10e435b378c17fbbfb68502dca6ce563d874bf2a575b13e3f08cd9a6c9e
 check "$gcr" 0ac4787916ee4dbe2193c2cd2cb720742b501c06b73e310806e96e6477a7e9e1
 ./target/bloodmac iici-probe "$rom" 110000000 "$dir/nodisk.ppm"
-check "$dir/nodisk.ppm" 37e253c220a2c2c237fb59443fc953daff4df0d1fc5f9acd158c9f44a5a10a73
+check "$dir/nodisk.ppm" 4f8f5df2e928b294a783b7284261bea9aa4d861b5e9cd28cc002f10f5925b4f0
 ./target/bloodmac iici-probe "$rom" 160000000 "$dir/finder.ppm" "$disk"
 check "$dir/finder.ppm" 7e526087d8248e054c37ef158d7fc0ca28ae61c3a93c5d9f671fa63358a24fcd
 ./target/bloodmac iici-probe "$rom" 170000000 "$dir/finder-gcr.ppm" "$gcr"

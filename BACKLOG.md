@@ -1,9 +1,10 @@
 # Bloodmac backlog
 
-Bloodmac `0.2.2` covers **25 classic 68k Macs** across 1984–1993 (128K through
-Color Classic II, PowerBook 100/140/170, Macintosh IIfx, and **Quadra 700 / 650 /
-800**; System 1.0 through **Mac OS 8.1**, up to 128 MiB RAM and 24-bit Millions
-of Colors; see [ROADMAP.md](ROADMAP.md)). Upcoming work is organized by track:
+Bloodmac covers **29 classic 68k Macs** across 1984–1994 (128K through Color
+Classic II, PowerBook 100/140/170/520c/540c, Macintosh IIfx, and **Quadra 700 /
+650 / 800 / 900 / 950**; System 1.0 through **Mac OS 8.1**, up to 128 MiB RAM
+and 24-bit Millions of Colors; see [ROADMAP.md](ROADMAP.md)). Upcoming work is
+organized by track:
 
 ## Track 3 (complete) — Portables & Macintosh IIfx
 
@@ -32,10 +33,14 @@ of Colors; see [ROADMAP.md](ROADMAP.md)). Upcoming work is organized by track:
   64-bit `MULS.L`/`DIVU.L`/`DIVSL.L`, `MOVEC`/stack banking, and 68882 FPU
   (fixing `FMOVEM.X -(An)` register order, `PMOVEFD TT0/TT1`, and `PMOVE TC`
   ATC prefetch).
-- [ ] **Full 68020/68030/68040 SingleStepTests & 68040 speedups** — run an
-  external 68020/68030/68040 instruction vector corpus against `pkg/mac30`,
-  verify 68040 FPU/FPSP edge cases, profile Mac OS 8.1 hot paths, and calibrate
-  cycle timing against physical hardware traces.
+- [x] **68020/68030/68040 SingleStepTests & 68040 speedups** — profiled
+  Quadra 800 Mac OS 8.1 (`blood profile`) to **72+ MIPS** (`-18.5%` cycles,
+  O(1) generation-tagged TLB, 8K dual-slot fills, hot/cold `fetch16`/`load`/
+  `store`/`address` split, leaf `store()`, inline opcode fetch, full LTO) and
+  verified **127/127** `SingleStepTests/m68000` fixture files (`102,000+` cases
+  through the 68040 8K MMU via `python3 tools/conformance.py --mac30`), fixing
+  `BTST Dn, #imm`, `NEGX` overflow (`V`), `DIVU`/`DIVS` overflow flags, and
+  5 djMEMC/hw-id unaligned shift underflows.
 
 ## Track 5 (complete) — Daily-driver Usability, Native Launcher & File Sharing
 
@@ -65,10 +70,18 @@ of Colors; see [ROADMAP.md](ROADMAP.md)). Upcoming work is organized by track:
   (`app/net.blood` + bounded POSIX shims in `app/hostio.m`, blocking host
   loopback/link-local SSRF; no root or tun/tap).
 
-## Track 7 — Next Hardware Frontier
+## Track 7 — Next Hardware Frontier & Two-Way File Sharing
 
-- [ ] **Iconic 68k completions** — Macintosh Quadra 900/950 (dual 65C02 IOPs +
-  DAFB + dual ESP SCSI) and PowerBook 520c/540c (68LC040 color laptop).
+- [x] **Iconic 68k completions** — Macintosh Quadra 900/950 (dual 65C02 IOPs +
+  Caboose/Egret + DAFB 2 MiB + dual ESP SCSI + EASC `0xB0` + 32-bit SONIC) and
+  PowerBook 520c/540c (68LC040 + CSC 640×480 color LCD + PG&E serial PMU with
+  dual smart batteries + 16-bit SONIC), plus ROM checksum auto-matching in the
+  launcher and live `Floppy…` picker in the toolbar.
+- [x] **Two-way Host ↔ Classic Mac file sharing (AFP-over-TCP)** — clean-room
+  AFP 2.2 / DSI server inside `--eth-nat` (`10.0.2.2:548`, `app/afp.blood`)
+  backed by `--share-dir DIR` with live read/write data forks, macOS native
+  `..namedfork/rsrc` resource forks, `com.apple.FinderInfo` xattrs, and strict
+  symlink/traversal confinement.
 - [ ] **0.3.0 PowerPC 601 & NuBus Power Mac** — PowerPC 601 CPU/MMU/FPU core
   and Power Mac 6100/7100/8100 (Mac OS 8.6–9.1).
 

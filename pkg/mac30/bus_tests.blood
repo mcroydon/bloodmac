@@ -802,3 +802,99 @@ test "Quadra 800 128 MiB RAM supports full 0x00000000..0x07FFFFFF address space 
     assert read(b, 0x07fffffc, 4)? == 0xcafebabe
     assert read(b, 0x08000000, 4)? == 0xffffffff
 }
+
+test "Quadra 900/950 dual IOPs, EASC 0xB0, Z8530 BRG Level-4 IRQ at IPL 3, MOVEP, and FGETEXP/FGETMAN" {
+    let rom: Vec<u8> = Vec.filled(1048576, 0)
+    rom[0] = 0x00; rom[1] = 0x01; rom[2] = 0x00; rom[3] = 0x00
+    rom[4] = 0x40; rom[5] = 0x80; rom[6] = 0x00; rom[7] = 0x10
+    rom[0x10] = 0x4e; rom[0x11] = 0x71
+    let b = quadra900(rom.clone())?
+    let b950 = quadra950(move rom)?
+    b.overlay = false; b950.overlay = false
+    // VIA1 PA reports Quadra 900 (0xD1) and Quadra 950 (0x91); EASC version register reports 0xB0.
+    assert read(b, 0x50f01e00, 1)? == 0xd1 && read(b950, 0x50f01e00, 1)? == 0x91
+    assert read_data(mut b, 0x50f14800, 1)? == 0xb0
+    // EASC FIFO status reports A/B empty bits (0x0A) when FIFOs are empty.
+    assert (read_data(mut b, 0x50f14804, 1)? & 0x0f) == 0x0f
+    // External SCSI bus (ESP1 at 0x50F0F402) responds cleanly with selection timeout (I_DISCONNECT = 0x20).
+    write(mut b, 0x50f0f442, 1, 0)?    // bus_id = 0
+    write(mut b, 0x50f0f432, 1, 0x41)? // Select without ATN -> empty external bus
+    assert (read_data(mut b, 0x50f0f452, 1)? & 0x20) != 0
+    // MOVEP.L / MOVEP.W round-trip and FGETEXP / FGETMAN on 68040.
+    let c = Cpu { pc: 0x1000, sr: 0x2300, has_fpu: true }
+    c.a[0] = 0x2000; c.a[7] = 0x4000; c.d[0] = 0x12345678
+    write(mut b, 0x1000, 4, 0x01c80000)? // MOVEP.L D0, 0(A0)
+    write(mut b, 0x1004, 4, 0x03480000)? // MOVEP.L 0(A0), D1
+    write(mut b, 0x1008, 4, 0xf200001e)? // FGETEXP FP0, FP0
+    write(mut b, 0x100c, 4, 0xf200049f)? // FGETMAN FP1, FP1
+    c.fp[0] = 12.0; c.fp[1] = -12.0
+    for _ in 0..4 { step(mut c, mut b)? }
+    assert b.ram[0x2000] == 0x12 && b.ram[0x2002] == 0x34 && b.ram[0x2004] == 0x56 && b.ram[0x2006] == 0x78
+    assert c.d[1] == 0x12345678
+    assert c.fp[0] > 2.99 && c.fp[0] < 3.01 && c.fp[1] < -1.49 && c.fp[1] > -1.51
+    // Z8530 BRG zero-count Level-4 IRQ fires even when CPU IPL == 3 (SR = 0x2300).
+    write(mut b, 0x70, 4, 0x00003000)? // Level 4 autovector
+    write(mut b, 0x1010, 2, 0x4e71)?   // NOP
+    let _ = macplus.scc_access(mut b.scc, 2, true, 12); let _ = macplus.scc_access(mut b.scc, 2, true, 10)
+    let _ = macplus.scc_access(mut b.scc, 2, true, 13); let _ = macplus.scc_access(mut b.scc, 2, true, 0)
+    let _ = macplus.scc_access(mut b.scc, 2, true, 14); let _ = macplus.scc_access(mut b.scc, 2, true, 3)
+    let _ = macplus.scc_access(mut b.scc, 2, true, 15); let _ = macplus.scc_access(mut b.scc, 2, true, 2)
+    let _ = macplus.scc_access(mut b.scc, 2, true, 1);  let _ = macplus.scc_access(mut b.scc, 2, true, 1)
+    let _ = macplus.scc_access(mut b.scc, 2, true, 9);  let _ = macplus.scc_access(mut b.scc, 2, true, 0x0a)
+    macplus.scc_sync(mut b.scc, b.cycles)
+    b.cycles += 100
+    b.next_irq_cycle = 0
+    step(mut c, mut b)?
+    assert c.pc == 0x3000
+}
+
+test "PowerBook 520c/540c 68LC040, CSC 640x480 color LCD, PG&E serial PMU smart battery, and save-state" {
+    let rom: Vec<u8> = Vec.filled(2097152, 0)
+    rom[0] = 0x00; rom[1] = 0x01; rom[2] = 0x00; rom[3] = 0x00
+    rom[4] = 0x40; rom[5] = 0x00; rom[6] = 0x00; rom[7] = 0x10
+    rom[0x10] = 0x4e; rom[0x11] = 0x71
+    let b = pb540c(rom.clone())?
+    let b520 = pb520c(move rom)?
+    b.overlay = false; b520.overlay = false
+    // 68LC040 (no FPU), Blackbird hardware ID, Slot E no-external-monitor sense, VIA1 PA = 0x93.
+    let c = reset(b)?
+    assert !c.has_fpu
+    assert read(b, 0x5ffffffc, 4)? == 0xa55a1808
+    assert read(b, 0xfeefe004, 1)? == 0x70
+    assert read(b, 0x50f01e00, 1)? == 0x93 && read(b520, 0x50f01e00, 1)? == 0x93
+    // CSC 8bpp CLUT + VRAM pixel render and save/load state round-trip.
+    write(mut b, 0x50f20004, 1, 0x06)? // depth = 3 (8bpp) in (reg[4] >> 1) & 7
+    write(mut b, 0x50f20040, 1, 1)?    // CLUT index 1
+    write(mut b, 0x50f20042, 1, 0x12)? // R
+    write(mut b, 0x50f20042, 1, 0x34)? // G
+    write(mut b, 0x50f20042, 1, 0x56)? // B
+    write(mut b, 0x60000000, 1, 1)?    // top-left pixel = index 1
+    let ppm = screen(b)
+    assert ppm.len() == 15 + 640 * 480 * 3
+    assert ppm[15] == 0x12 && ppm[16] == 0x34 && ppm[17] == 0x56
+    // PG&E serial PMU: send 0x6f [len=1, bay=1] and verify 14-byte smart battery reply (AC + 100%).
+    let sr: u64 = 0
+    let ifr: u64 = 0
+    sr = 0x6f; macplus.pmu_pge_req(mut b.pmu, false, 0x10, mut sr, mut ifr, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
+    macplus.pmu_pge_req(mut b.pmu, true, 0x10, mut sr, mut ifr, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
+    sr = 0x01; macplus.pmu_pge_req(mut b.pmu, false, 0x10, mut sr, mut ifr, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
+    macplus.pmu_pge_req(mut b.pmu, true, 0x10, mut sr, mut ifr, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
+    sr = 0x01; macplus.pmu_pge_req(mut b.pmu, false, 0x10, mut sr, mut ifr, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
+    macplus.pmu_pge_req(mut b.pmu, true, 0x10, mut sr, mut ifr, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
+    // Shift in reply: [len=14, type=0x03, flags=0x05, 0x00, charge=0xc8, ...]
+    let reply: Vec<u8> = []
+    for _ in 0..15 {
+        macplus.pmu_pge_req(mut b.pmu, false, 0, mut sr, mut ifr, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
+        reply.push((sr & 255).to_u8())
+        macplus.pmu_pge_req(mut b.pmu, true, 0, mut sr, mut ifr, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
+    }
+    assert reply[0] == 14 && reply[1] == 0x03 && reply[2] == 0x05 && reply[4] == 0xc8 && reply[14] == 0xff
+    // Save-state round-trip preserves CSC registers, CLUT, VRAM, and PG&E flag.
+    let snap = save_state(c, b)
+    let b2 = pb540c(b.rom.clone())?
+    let c2 = reset(b2)?
+    assert load_state(mut c2, mut b2, snap)
+    assert b2.pmu.is_pge && !c2.has_fpu
+    let ppm2 = screen(b2)
+    assert ppm2[15] == 0x12 && ppm2[16] == 0x34 && ppm2[17] == 0x56
+}

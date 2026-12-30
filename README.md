@@ -19,8 +19,8 @@ System 6.0.5 disk to Finder, with ADB mouse and keyboard input.
 The SE FDHD, Macintosh Classic (`--model classic`, 512 KiB ROM), and **Macintosh
 PowerBook 100** (`--model pb100`, 256 KiB ROM, 640×400 monochrome LCD, M50753
 PMU v1 HLE, up to 8 MiB RAM) boot through SWIM and SCSI (`tools/pb100-test.sh`).
-The `pkg/mac30` 68020/68030/68040 core boots unmodified ROMs for seventeen desktop,
-compact, and portable Macs:
+The `pkg/mac30` 68020/68030/68040 core boots unmodified ROMs for twenty-one
+desktop, compact, and portable Macs:
 - **Macintosh SE/30** (`se30-play` / `se30-probe`): 512×342 slot-E monochrome,
   800K System 6.0.5 and 1.44MB System 6.0.8 Finder, and native ADB UI check.
 - **Macintosh II** (`mac2-play` / `mac2-probe`): original 1987 68020 + 68851
@@ -82,6 +82,18 @@ compact, and portable Macs:
   53C96 ESP SCSI + Turbo SCSI DMA, SONIC Ethernet, up to **128 MiB RAM**,
   **Mac OS 7.5.3** (with save/load state round-trip), and **Mac OS 8.1** Finder
   with Platinum Appearance Manager (`tools/q800-test.sh`).
+- **Macintosh Quadra 900 & Quadra 950** (`q900-play` / `q900-probe`,
+  `q950-play` / `q950-probe`): 1 MiB ROM (`420DBFF3` / `3DC27823`), 25/33 MHz
+  **68040** CPU/MMU/FPU, Dual 65C02 IOPs (SCC IOP + ISM/SWIM/ADB IOP),
+  Caboose/Egret, DAFB 2 MiB built-in video, Dual NCR 53C96 ESP SCSI, EASC
+  (`0xB0`) stereo sound, 32-bit SONIC Ethernet, up to **128 MiB RAM**, **Mac OS
+  7.5.3**, and **Mac OS 8.1** Finder (`tools/q900-test.sh`).
+- **Macintosh PowerBook 520c & 540c (Blackbird)** (`pb520c-play` /
+  `pb520c-probe`, `pb540c-play` / `pb540c-probe`): 2 MiB ROM (`B6909089`),
+  25/33 MHz **68LC040** CPU/MMU, Apple CSC (C&T 65220) 640×480 color LCD
+  (1/2/4/8/16bpp), PG&E serial PMU with dual smart batteries, NCR 53C80 SCSI,
+  16-bit SONIC Ethernet, up to **36 MiB RAM**, **Mac OS 7.5.3** (with dual-bay
+  Control Strip), and **Mac OS 8.1** Finder (`tools/pb500-test.sh`).
 - **Apple Macintosh Display Card 8•24** (`--video-rom PATH` / 32 KiB JMFB ROM
   `341-0868.BIN` in NuBus Slot 9 on Mac II / IIx / IIcx / IIci / IIsi / IIfx): 1 MiB
   VRAM, **24-bit Millions of Colors** Direct Color (`640×480` on IIci 32-bit

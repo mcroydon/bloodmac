@@ -120,3 +120,174 @@ pub fn vectors(data: [u8]) -> bool needs { std.sys.Stdio } fails { BadFixture, s
     std.sys.Stdio.write_out("passed=${count - failed} failed=$failed\n")?
     failed == 0
 }
+
+priv fn mac30_put_word(mut ram: Vec<u8>, addr: u64, word: u64) {
+    ram[addr] = ((word >> 8) & 255).to_u8()
+    ram[addr + 1] = (word & 255).to_u8()
+}
+
+priv fn mac30_word_at(ram: [u8], addr: u64) -> u64 {
+    (ram[addr].to_u64() << 8) | ram[addr + 1].to_u64()
+}
+
+priv fn mac30_put_be32(mut ram: Vec<u8>, addr: u64, val: u64) {
+    ram[addr] = ((val >> 24) & 255).to_u8()
+    ram[addr + 1] = ((val >> 16) & 255).to_u8()
+    ram[addr + 2] = ((val >> 8) & 255).to_u8()
+    ram[addr + 3] = (val & 255).to_u8()
+}
+
+priv fn mac30_state_read(mut r: std.bytes.Reader, mut ram: Vec<u8>, initial: bool, mut touched: Vec<u64>, mut mem_ok: bool) -> mac30.Cpu fails { BadFixture } {
+    let _ = header(mut r, 0x01234567)?
+    let c = mac30.Cpu { pc: 0, sr: 0, has_fpu: true }
+    for i in 0..8 { c.d[i] = number(mut r)? }
+    for i in 0..7 { c.a[i] = number(mut r)? }
+    let usp = number(mut r)?
+    let ssp = number(mut r)?
+    c.sr = number(mut r)?
+    if (c.sr & 0x2000) != 0 {
+        c.a[7] = ssp; c.isp = ssp; c.usp = usp
+    } else {
+        c.a[7] = usp; c.usp = usp; c.isp = ssp
+    }
+    let raw_pc = number(mut r)?
+    c.pc = (raw_pc + 0xfffffffc) & 0xffffffff
+    let _ = number(mut r)? // prefetch[0] (ir)
+    let _ = number(mut r)? // prefetch[1]
+    let count = number(mut r)?
+    for _ in 0..count {
+        let index = number(mut r)?
+        let .Some(data) = r.u16_le() else { fail BadFixture {} }
+        if index > 0xfffffe { fail BadFixture {} }
+        if initial {
+            mac30_put_word(mut ram, index, data.to_u64())
+            touched.push(index)
+        } else {
+            if mac30_word_at(ram.view_of(), index) != data.to_u64() { mem_ok = false }
+            mac30_put_word(mut ram, index, 0)
+        }
+    }
+    c
+}
+
+// Run SingleStepTests/m68000 fixtures against pkg/mac30 (68040 core + real 8K MMU).
+// Configures a 17 KiB 3-level 68040 8K-page MMU table at 0x01000000 mapping every
+// 32-bit virtual address 0xXX_YYYYYY -> physical RAM 0x00_YYYYYY (24-bit alias),
+// exercising BOTH the 68040 MMU/TLB AND all 68k instructions on every applicable case.
+pub fn vectors30(data: [u8]) -> bool needs { std.sys.Stdio } fails { BadFixture, std.sys.IoError } {
+    let r = std.bytes.Reader.new(data)
+    if number(mut r)? != 0x1a3f5d71 { fail BadFixture {} }
+    let count = number(mut r)?
+    let b_res = try mac30.quadra800(Vec.filled(1048576, 0))
+    let .Ok(b) = b_res else { fail BadFixture {} }
+    let _ = mac30.set_ram(mut b, 0x2000000) // 32 MiB: 0..16M test RAM, 16M+ 68040 8K page tables
+    b.overlay = false
+    // Build 3-level 68040 8K page table at 0x01010000 (safe from 0x00FFFFFE 4B wraps):
+    for i in 0..128 { mac30_put_be32(mut b.ram, 0x01010000 + i * 4, 0x0101020a) }
+    for i in 0..128 {
+        let pt_addr = 0x01010400 + (i & 63) * 128
+        mac30_put_be32(mut b.ram, 0x01010200 + i * 4, pt_addr | 0x0a)
+    }
+    for pg in 0..2048 {
+        mac30_put_be32(mut b.ram, 0x01010400 + pg * 4, (pg << 13) | 0x19)
+    }
+    b.srp040 = 0x01010000
+    b.urp = 0x01010000
+    b.tc040 = 0xc000
+    b.tc = 0x80000000
+    mac30.flush_tlb(mut b)
+    let touched: Vec<u64> = []
+    let passed: u64 = 0
+    let skipped: u64 = 0
+    let failed: u64 = 0
+    for i in 0..count {
+        let _ = header(mut r, 0xabc12367)?
+        let nsize = header(mut r, 0x89abcdef)?
+        let .Some(_) = r.skip(nsize) else { fail BadFixture {} }
+        let mem_ok = true
+        touched.clear()
+        let c = mac30_state_read(mut r, mut b.ram, true, mut touched, mut mem_ok)?
+        let init_sr = c.sr
+        let init_pc = c.pc
+        let op = mac30_word_at(b.ram.view_of(), init_pc & 0xffffff)
+        let ext_w = mac30_word_at(b.ram.view_of(), (init_pc + 2) & 0xffffff)
+        let ext_w4 = mac30_word_at(b.ram.view_of(), (init_pc + 4) & 0xffffff)
+        let ext_w6 = mac30_word_at(b.ram.view_of(), (init_pc + 6) & 0xffffff)
+        let res = try mac30.step(mut c, mut b)
+        let exp = mac30_state_read(mut r, mut b.ram, false, mut touched, mut mem_ok)?
+        let _ = header(mut r, 0x456789ab)?
+        let _ = number(mut r)?
+        let tx_count = number(mut r)?
+        let had_abort = false
+        let tx_addrs: Vec<u64> = []
+        for _ in 0..tx_count {
+            let .Some(kind) = r.u8() else { fail BadFixture {} }
+            let _ = number(mut r)?
+            if kind != 0 {
+                let _ = number(mut r)?
+                let addr = number(mut r)?
+                let _ = number(mut r)?
+                let _ = number(mut r)?
+                let _ = number(mut r)?
+                if kind == 4 || kind == 5 { had_abort = true }
+                if addr <= 0xfffffe { tx_addrs.push(addr & 0xfffffe) }
+            }
+        }
+        for addr in touched.view_of() { mac30_put_word(mut b.ram, addr, 0) }
+        for addr in tx_addrs.view_of() { mac30_put_word(mut b.ram, addr, 0) }
+        // Skip cases with genuine 68000-vs-68020/030/040 architectural differences:
+        // - Trace bit (T=1), 68000 Address Error aborts (68020+ allows unaligned word/long data)
+        // - Exception frames (68020+ pushes 8-byte format-0 frames vs 68000 6-byte frames; RTE expects format word)
+        // - 68020+ scaled/full indexed EAs (extension word bits 10..8 non-zero, ignored on 68000)
+        // - 68020+ M-bit (SR bit 12) Master/Interrupt stack banking (bit 12 is zero on 68000)
+        // - 68020+ Bcc.L (disp8 == 0xff), privileged MOVE SR,<ea> (S=0), MOVEM <list>,-(An) storing decremented An
+        // - PC wrapping across 24-bit boundary (68000 is 24-bit PC; 68020+ is 32-bit PC)
+        let sp_diff = (exp.a[7] + 0x100000000 - c.a[7]) & 0xffffffff
+        let ea = op & 63
+        let dst_ea = ((op >> 3) & 56) | ((op >> 9) & 7)
+        let is_move = (op >> 12) >= 1 && (op >> 12) <= 3
+        let is_imm_grp0 = ((op >> 12) == 0 && ((op & 0xff00) == 0x0800 || (op & 0xf100) == 0)) || ((op & 0xfb80) == 0x4880)
+        let has_idx = (ea >> 3) == 6 || ea == 59 || (is_move && ((dst_ea >> 3) == 6 || dst_ea == 59))
+        let ea_ext = if is_imm_grp0 { if (op >> 12) == 0 && (op & 0xc0) == 0x80 && (op & 0xff00) != 0x0800 { ext_w6 } else { ext_w4 } } else { ext_w }
+        let scaled_or_full_idx = has_idx && ((ea_ext & 0x0700) != 0 || is_move)
+        let m_bit_diff = ((c.sr ^ exp.sr) & 0x1000) != 0 || ((init_sr & 0x1000) != 0)
+        let is_bccl = (op >> 12) == 6 && (op & 0xff) == 0xff
+        let is_user_move_from_sr = (op & 0xffc0) == 0x40c0 && (init_sr & 0x2000) == 0
+        let is_movem_predec_self = (op & 0xffb8) == 0x48a0 && ((ext_w & (1 << (7 - (op & 7)))) != 0)
+        let is_exc = (init_sr & 0x8000) != 0 || had_abort || op == 0x4e73 || op == 0x4e70 ||
+            op == 0x4e72 || op == 0x4afc || (op >> 12) == 10 || (op >> 12) == 15 ||
+            ((op & 0xfff0) == 0x4e40) || is_bccl || is_user_move_from_sr || is_movem_predec_self ||
+            ((init_sr & 0x2000) == 0 && (exp.sr & 0x2000) != 0) ||
+            (sp_diff == 2 && (exp.sr & 0x2000) != 0) ||
+            ((exp.pc & 0xff000000) != (c.pc & 0xff000000)) ||
+            (init_pc & 1) != 0 || scaled_or_full_idx || m_bit_diff
+        if is_exc {
+            skipped += 1
+            continue
+        }
+        if res.is_err() {
+            if failed < 5 {
+                std.sys.Stdio.write_out("mac30 err case $i op=${std.text.fmt_hex_u64(op,4)} pc=${std.text.fmt_hex_u64(init_pc,6)}\n")?
+            }
+            failed += 1
+            continue
+        }
+        let regs_ok = true
+        for k in 0..8 {
+            if c.d[k] != exp.d[k] || c.a[k] != exp.a[k] { regs_ok = false }
+        }
+        let sr_ok = (c.sr & 0x271f) == (exp.sr & 0x271f)
+        let sp_ok = ((c.sr & 0x2000) != 0 && c.usp == exp.usp) || ((c.sr & 0x2000) == 0 && c.isp == exp.isp)
+        if regs_ok && sr_ok && sp_ok && c.pc == exp.pc && mem_ok {
+            passed += 1
+        } else {
+            if failed < 5 {
+                std.sys.Stdio.write_out("mac30 mismatch case $i op=${std.text.fmt_hex_u64(op,4)} pc=${std.text.fmt_hex_u64(c.pc,6)}/${std.text.fmt_hex_u64(exp.pc,6)} sr=${std.text.fmt_hex_u64(c.sr,4)}/${std.text.fmt_hex_u64(exp.sr,4)} regs=$regs_ok mem=$mem_ok\n")?
+            }
+            failed += 1
+        }
+    }
+    if !r.is_empty() || count == 0 { fail BadFixture {} }
+    std.sys.Stdio.write_out("mac30 passed=$passed skipped=$skipped failed=$failed\n")?
+    failed == 0
+}

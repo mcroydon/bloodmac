@@ -29,36 +29,15 @@ pub struct Cpu {
 
 pub fn reset(b: Bus) -> Cpu fails { Fault } {
     let c = Cpu { pc: read(b, 4, 4)?,
-        has_fpu: b.model != .ClassicII && b.model != .IIsi && b.model != .LCII && b.model != .ColorClassic && b.model != .LCIII && b.model != .ColorClassicII && b.model != .PowerBook140 }
+        has_fpu: b.model != .ClassicII && b.model != .IIsi && b.model != .LCII && b.model != .ColorClassic && b.model != .LCIII && b.model != .ColorClassicII && b.model != .PowerBook140 && b.model != .PowerBook520c && b.model != .PowerBook540c }
     c.a[7] = read(b, 0, 4)?
     c
 }
 
-priv fn fetch(mut c: Cpu, mut b: Bus, size: u64) -> u64 fails { Fault } {
+priv fn fetch_slow(mut c: Cpu, mut b: Bus, size: u64) -> u64 fails { Fault } {
     let pc = c.pc
     if (pc & 1) != 0 { fail .Alignment(pc) }
-    if !c.has_prefetch {
-        let ftag = ((pc >> 12) << 1) | ((c.sr >> 13) & 1)
-        if b.fetch_tag == ftag && (size == 2 || (pc & 0xfff) <= 0xffc) {
-            let off = b.fetch_base | (pc & 0xfff)
-            b.cycles += 3
-            c.pc = (pc + size) & 0xffffffff
-            if size == 2 {
-                return if b.fetch_is_rom {
-                    (b.rom[off].to_u64() << 8) | b.rom[off + 1].to_u64()
-                } else {
-                    (b.ram[off].to_u64() << 8) | b.ram[off + 1].to_u64()
-                }
-            }
-            return if b.fetch_is_rom {
-                (b.rom[off].to_u64() << 24) | (b.rom[off + 1].to_u64() << 16) |
-                    (b.rom[off + 2].to_u64() << 8) | b.rom[off + 3].to_u64()
-            } else {
-                (b.ram[off].to_u64() << 24) | (b.ram[off + 1].to_u64() << 16) |
-                    (b.ram[off + 2].to_u64() << 8) | b.ram[off + 3].to_u64()
-            }
-        }
-    } else {
+    if c.has_prefetch {
         c.has_prefetch = false
         if size == 2 && pc == c.prefetch_pc {
             b.cycles += 3
@@ -72,15 +51,15 @@ priv fn fetch(mut c: Cpu, mut b: Bus, size: u64) -> u64 fails { Fault } {
         if (b.model == .ClassicII || b.model == .LCII || b.model == .ColorClassic) &&
             ((phys >= 0x00a00000 && phys < 0x00b00000) || (phys >= 0x40a00000 && phys < 0x40b00000)) {
             b.overlay = false
-            b.fetch_tag = 0xffffffffffffffff
+            b.fetch_tag = 0
         } else if (b.model == .IIci || b.model == .IIsi || has_sonora(b.model) || is_pb(b.model) || b.model == .IIfx || has_040(b.model)) && phys >= 0x40000000 && phys < 0x50000000 {
             b.overlay = false
-            b.fetch_tag = 0xffffffffffffffff
+            b.fetch_tag = 0
         }
     }
     let value = read(b, phys, size)?
     if !b.overlay && ((b.tt0 | b.tt1) & 0x8000) == 0 {
-        let ftag = ((pc >> 12) << 1) | ((c.sr >> 13) & 1)
+        let ftag = b.tlb_gen | ((pc >> 12) << 1) | ((c.sr >> 13) & 1)
         if (b.tc & 0x80000000) == 0 || b.tlb_r_tag[(pc >> 12) & 255] == ftag {
             let page_phys = phys & 0xfffff000
             if page_phys + 4096 <= b.ram.len() {
@@ -100,8 +79,63 @@ priv fn fetch(mut c: Cpu, mut b: Bus, size: u64) -> u64 fails { Fault } {
     value
 }
 
+priv fn fetch16(mut c: Cpu, mut b: Bus) -> u64 fails { Fault } {
+    let pc = c.pc
+    let ftag = b.tlb_gen | ((pc >> 12) << 1) | ((c.sr >> 13) & 1)
+    if b.fetch_tag == ftag && (pc & 1) == 0 {
+        let off = b.fetch_base | (pc & 0xfff)
+        b.cycles += 3
+        c.pc = (pc + 2) & 0xffffffff
+        return if b.fetch_is_rom {
+            (b.rom[off].to_u64() << 8) | b.rom[off + 1].to_u64()
+        } else {
+            (b.ram[off].to_u64() << 8) | b.ram[off + 1].to_u64()
+        }
+    }
+    fetch_slow(mut c, mut b, 2)?
+}
+
+priv fn fetch(mut c: Cpu, mut b: Bus, size: u64) -> u64 fails { Fault } {
+    let pc = c.pc
+    let ftag = b.tlb_gen | ((pc >> 12) << 1) | ((c.sr >> 13) & 1)
+    if b.fetch_tag == ftag && (pc & 1) == 0 && (size == 2 || (pc & 0xfff) <= 0xffc) {
+        let off = b.fetch_base | (pc & 0xfff)
+        b.cycles += 3
+        c.pc = (pc + size) & 0xffffffff
+        if size == 2 {
+            return if b.fetch_is_rom {
+                (b.rom[off].to_u64() << 8) | b.rom[off + 1].to_u64()
+            } else {
+                (b.ram[off].to_u64() << 8) | b.ram[off + 1].to_u64()
+            }
+        }
+        return if b.fetch_is_rom {
+            (b.rom[off].to_u64() << 24) | (b.rom[off + 1].to_u64() << 16) |
+                (b.rom[off + 2].to_u64() << 8) | b.rom[off + 3].to_u64()
+        } else {
+            (b.ram[off].to_u64() << 24) | (b.ram[off + 1].to_u64() << 16) |
+                (b.ram[off + 2].to_u64() << 8) | b.ram[off + 3].to_u64()
+        }
+    }
+    fetch_slow(mut c, mut b, size)?
+}
+
 pub fn instruction_word(c: Cpu, b: Bus, pc: u64, size: u64) -> u64 fails { Fault } {
     read(b, physical(b, pc, Translation { supervisor: (c.sr & 0x2000) != 0 })?, size)?
+}
+
+priv fn load_slow(c: Cpu, mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
+    let translated = if (b.tc & 0x80000000) == 0 { addr }
+        else {
+            try { translate(mut b, addr, Translation { supervisor: (c.sr & 0x2000) != 0 })? } catch {
+                Fault.Unmapped(_) | Fault.ReadOnly(_) => fail .AccessError { address: addr, size, reading: true, data: 0 },
+                _ => ?,
+            }
+        }
+    try { read_data(mut b, translated, size)? } catch {
+        Fault.EmptySlot(_) => fail .AccessError { address: addr, size, reading: true, data: 0 },
+        _ => ?,
+    }
 }
 
 priv fn load(c: Cpu, mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
@@ -109,7 +143,7 @@ priv fn load(c: Cpu, mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
         let fast_phys: u64 = if (b.tc & 0x80000000) == 0 { addr } else {
             let vpn = addr >> 12
             let slot = vpn & 255
-            let tag = (vpn << 1) | ((c.sr >> 13) & 1)
+            let tag = b.tlb_gen | (vpn << 1) | ((c.sr >> 13) & 1)
             if b.tlb_r_tag[slot] == tag { b.tlb_phys[slot] | (addr & 0xfff) }
             else { 0xffffffffffffffff }
         }
@@ -139,15 +173,19 @@ priv fn load(c: Cpu, mut b: Bus, addr: u64, size: u64) -> u64 fails { Fault } {
             }
         }
     }
+    load_slow(c, mut b, addr, size)?
+}
+
+priv fn store_slow(c: Cpu, mut b: Bus, addr: u64, size: u64, value: u64) fails { Fault } {
     let translated = if (b.tc & 0x80000000) == 0 { addr }
         else {
-            try { translate(mut b, addr, Translation { supervisor: (c.sr & 0x2000) != 0 })? } catch {
-                Fault.Unmapped(_) | Fault.ReadOnly(_) => fail .AccessError { address: addr, size, reading: true, data: 0 },
+            try { translate(mut b, addr, Translation { supervisor: (c.sr & 0x2000) != 0, writing: true })? } catch {
+                Fault.Unmapped(_) | Fault.ReadOnly(_) => fail .AccessError { address: addr, size, reading: false, data: value },
                 _ => ?,
             }
         }
-    try { read_data(mut b, translated, size)? } catch {
-        Fault.EmptySlot(_) => fail .AccessError { address: addr, size, reading: true, data: 0 },
+    try { write(mut b, translated, size, value)? } catch {
+        Fault.EmptySlot(_) => fail .AccessError { address: addr, size, reading: false, data: value },
         _ => ?,
     }
 }
@@ -157,13 +195,13 @@ priv fn store(c: Cpu, mut b: Bus, addr: u64, size: u64, value: u64) fails { Faul
         let fast_phys: u64 = if (b.tc & 0x80000000) == 0 { addr } else {
             let vpn = addr >> 12
             let slot = vpn & 255
-            let tag = (vpn << 1) | ((c.sr >> 13) & 1)
+            let tag = b.tlb_gen | (vpn << 1) | ((c.sr >> 13) & 1)
             if b.tlb_w_tag[slot] == tag { b.tlb_phys[slot] | (addr & 0xfff) }
             else { 0xffffffffffffffff }
         }
-        if fast_phys < 0x40000000 && fast_phys + size <= b.ram.len() {
+        if fast_phys < 0x40000000 && fast_phys + size <= b.ram.len() &&
+            !(fast_phys < b.pt_hi && fast_phys + size > b.pt_lo) {
             b.cycles += 3
-            if b.pt_hi != 0 && fast_phys < b.pt_hi && fast_phys + size > b.pt_lo { flush_tlb(mut b) }
             if size == 1 {
                 b.ram[fast_phys] = (value & 255).to_u8()
             } else if size == 2 {
@@ -178,17 +216,7 @@ priv fn store(c: Cpu, mut b: Bus, addr: u64, size: u64, value: u64) fails { Faul
             return
         }
     }
-    let translated = if (b.tc & 0x80000000) == 0 { addr }
-        else {
-            try { translate(mut b, addr, Translation { supervisor: (c.sr & 0x2000) != 0, writing: true })? } catch {
-                Fault.Unmapped(_) | Fault.ReadOnly(_) => fail .AccessError { address: addr, size, reading: false, data: value },
-                _ => ?,
-            }
-        }
-    try { write(mut b, translated, size, value)? } catch {
-        Fault.EmptySlot(_) => fail .AccessError { address: addr, size, reading: false, data: value },
-        _ => ?,
-    }
+    store_slow(c, mut b, addr, size, value)?
 }
 
 priv fn mask_for(size: u64) -> u64 { (1 << (size * 8)) - 1 }
@@ -246,46 +274,50 @@ priv fn arithmetic(mut c: Cpu, left: u64, right: u64, size: u64, subtract: bool)
     result
 }
 
+priv fn address_indexed(mut c: Cpu, mut b: Bus, ea: u64, op: u64) -> u64 fails { Fault } {
+    let mode = ea >> 3
+    let reg = ea & 7
+    let base = if mode == 6 { c.a[reg] } else { c.pc }
+    let extension = fetch16(mut c, mut b)?
+    let index = (extension >> 12) & 7
+    let value = if (extension & 0x8000) != 0 { c.a[index] } else { c.d[index] }
+    let width: u64 = if (extension & 0x800) != 0 { 4 } else { 2 }
+    let scale: u64 = 1 << ((extension >> 9) & 3)
+    let scaled = signed(value & mask_for(width), width) * scale.to_i64()
+    if (extension & 256) == 0 {
+        return offset(base, scaled + signed(extension & 255, 1))
+    }
+    let indirect = extension & 7
+    if (extension & 8) != 0 || indirect == 4 { fail .Unsupported(op) }
+    let displacement = indexed_displacement(mut c, mut b, (extension >> 4) & 3, op)?
+    let anchor = offset(if (extension & 128) != 0 { 0 } else { base }, displacement)
+    let index_offset = if (extension & 64) != 0 { 0 } else { scaled }
+    if indirect == 0 { return offset(anchor, index_offset) }
+    let outer = indexed_displacement(mut c, mut b, indirect & 3, op)?
+    let postindexed = indirect >= 5
+    let pointer = load(c, mut b, if postindexed { anchor } else { offset(anchor, index_offset) }, 4)?
+    offset(pointer, outer + (if postindexed { index_offset } else { 0 }))
+}
+
 priv fn address(mut c: Cpu, mut b: Bus, ea: u64, op: u64) -> u64 fails { Fault } {
     let mode = ea >> 3
     let reg = ea & 7
     if mode == 2 { return c.a[reg] }
-    if mode == 5 { return offset(c.a[reg], signed(fetch(mut c, mut b, 2)?, 2)) }
-    if ea == 56 { return offset(0, signed(fetch(mut c, mut b, 2)?, 2)) }
+    if mode == 5 { return offset(c.a[reg], signed(fetch16(mut c, mut b)?, 2)) }
+    if ea == 56 { return offset(0, signed(fetch16(mut c, mut b)?, 2)) }
     if ea == 57 { return fetch(mut c, mut b, 4)? }
     if ea == 58 {
         let base = c.pc
-        return offset(base, signed(fetch(mut c, mut b, 2)?, 2))
+        return offset(base, signed(fetch16(mut c, mut b)?, 2))
     }
-    if mode == 6 || ea == 59 {
-        let base = if mode == 6 { c.a[reg] } else { c.pc }
-        let extension = fetch(mut c, mut b, 2)?
-        let index = (extension >> 12) & 7
-        let value = if (extension & 0x8000) != 0 { c.a[index] } else { c.d[index] }
-        let width: u64 = if (extension & 0x800) != 0 { 4 } else { 2 }
-        let scale: u64 = 1 << ((extension >> 9) & 3)
-        let scaled = signed(value & mask_for(width), width) * scale.to_i64()
-        if (extension & 256) == 0 {
-            return offset(base, scaled + signed(extension & 255, 1))
-        }
-        let indirect = extension & 7
-        if (extension & 8) != 0 || indirect == 4 { fail .Unsupported(op) }
-        let displacement = indexed_displacement(mut c, mut b, (extension >> 4) & 3, op)?
-        let anchor = offset(if (extension & 128) != 0 { 0 } else { base }, displacement)
-        let index_offset = if (extension & 64) != 0 { 0 } else { scaled }
-        if indirect == 0 { return offset(anchor, index_offset) }
-        let outer = indexed_displacement(mut c, mut b, indirect & 3, op)?
-        let postindexed = indirect >= 5
-        let pointer = load(c, mut b, if postindexed { anchor } else { offset(anchor, index_offset) }, 4)?
-        return offset(pointer, outer + (if postindexed { index_offset } else { 0 }))
-    }
+    if mode == 6 || ea == 59 { return address_indexed(mut c, mut b, ea, op)? }
     fail .Unsupported(op)
 }
 
 priv fn indexed_displacement(mut c: Cpu, mut b: Bus, kind: u64, op: u64) -> i64 fails { Fault } {
     match kind {
         1 => 0,
-        2 => signed(fetch(mut c, mut b, 2)?, 2),
+        2 => signed(fetch16(mut c, mut b)?, 2),
         3 => signed(fetch(mut c, mut b, 4)?, 4),
         _ => fail .Unsupported(op),
     }
@@ -372,7 +404,7 @@ priv fn exception(mut c: Cpu, mut b: Bus, vector: u64) fails { Fault } {
 }
 
 priv fn pmove(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
-    let ext = fetch(mut c, mut b, 2)?
+    let ext = fetch16(mut c, mut b)?
     if (c.sr & 0x2000) == 0 { fail .Unsupported(op) }
     let ea = op & 63
     if (ext & 0xe000) == 0x2000 {
@@ -432,7 +464,7 @@ priv fn pmove(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
                 let pf_phys = if (b.tc & 0x80000000) == 0 { c.pc } else {
                     let vpn = c.pc >> 12
                     let slot = vpn & 255
-                    let tag = (vpn << 1) | ((c.sr >> 13) & 1)
+                    let tag = b.tlb_gen | (vpn << 1) | ((c.sr >> 13) & 1)
                     if b.tlb_r_tag[slot] == tag { b.tlb_phys[slot] | (c.pc & 0xfff) }
                     else { physical(b, c.pc, Translation { supervisor: (c.sr & 0x2000) != 0 }) ?? 0xffffffffffffffff }
                 }
@@ -460,7 +492,7 @@ priv fn pmove(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
             let pf_phys = if (b.tc & 0x80000000) == 0 { c.pc } else {
                 let vpn = c.pc >> 12
                 let slot = vpn & 255
-                let tag = (vpn << 1) | ((c.sr >> 13) & 1)
+                let tag = b.tlb_gen | (vpn << 1) | ((c.sr >> 13) & 1)
                 if b.tlb_r_tag[slot] == tag { b.tlb_phys[slot] | (c.pc & 0xfff) }
                 else { physical(b, c.pc, Translation { supervisor: (c.sr & 0x2000) != 0 }) ?? 0xffffffffffffffff }
             }
@@ -477,7 +509,7 @@ priv fn pmove(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
 }
 
 priv fn movem(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
-    let registers = fetch(mut c, mut b, 2)?
+    let registers = fetch16(mut c, mut b)?
     let size: u64 = if (op & 64) == 0 { 2 } else { 4 }
     let loading = (op & 0x400) != 0
     let ea = op & 63
@@ -508,7 +540,7 @@ priv fn movem(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
 }
 
 priv fn bitfield(mut c: Cpu, mut b: Bus, op: u64) fails { Fault } {
-    let extension = fetch(mut c, mut b, 2)?
+    let extension = fetch16(mut c, mut b)?
     let ea = op & 63
     let reg = (extension >> 12) & 7
     let start = if (extension & 0x800) != 0 {
@@ -651,46 +683,97 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
             interrupt(mut c, mut b, 4)?
             return
         }
-        if ipl < 2 && b.cycles >= b.next_irq_cycle {
+        if b.cycles >= b.next_irq_cycle {
             let level = interrupt_level(mut b)
             if level > ipl { interrupt(mut c, mut b, level)?; return }
         }
     }
     let pc = c.pc
-    let op = fetch(mut c, mut b, 2)?
+    let ftag = b.tlb_gen | ((pc >> 12) << 1) | ((c.sr >> 13) & 1)
+    let op = if b.fetch_tag == ftag && (pc & 1) == 0 {
+        let off = b.fetch_base | (pc & 0xfff)
+        b.cycles += 3
+        c.pc = (pc + 2) & 0xffffffff
+        if b.fetch_is_rom {
+            (b.rom[off].to_u64() << 8) | b.rom[off + 1].to_u64()
+        } else {
+            (b.ram[off].to_u64() << 8) | b.ram[off + 1].to_u64()
+        }
+    } else {
+        fetch_slow(mut c, mut b, 2)?
+    }
     let ea = op & 63
     match op >> 12 {
         0 => {
             if (op & 0xff00) == 0x0800 || ((op & 0xf100) == 0x0100 && (ea < 8 || ea >= 16)) {
-                let number = if (op & 256) == 0 { fetch(mut c, mut b, 2)? } else { c.d[(op >> 9) & 7] }
+                let number = if (op & 256) == 0 { fetch16(mut c, mut b)? } else { c.d[(op >> 9) & 7] }
                 let kind = (op >> 6) & 3
-                let target = if ea < 8 { 0 } else { operand_address(mut c, mut b, ea, 1, op)? }
-                let value = if ea < 8 { c.d[ea] } else { load(c, mut b, target, 1)? }
-                let bit: u64 = 1 << (number & (if ea < 8 { 31 } else { 7 }))
-                c.sr &= 0xfffb
-                if (value & bit) == 0 { c.sr |= 4 }
-                if kind != 0 {
-                    let updated = match kind {
-                        1 => value ^ bit,
-                        2 => value & (0xffffffff ^ bit),
-                        _ => value | bit,
+                if ea == 60 {
+                    if kind != 0 { fail .Unsupported(op) }
+                    let value = fetch16(mut c, mut b)? & 255
+                    let bit: u64 = 1 << (number & 7)
+                    c.sr &= 0xfffb
+                    if (value & bit) == 0 { c.sr |= 4 }
+                } else {
+                    let target = if ea < 8 { 0 } else { operand_address(mut c, mut b, ea, 1, op)? }
+                    let value = if ea < 8 { c.d[ea] } else { load(c, mut b, target, 1)? }
+                    let bit: u64 = 1 << (number & (if ea < 8 { 31 } else { 7 }))
+                    c.sr &= 0xfffb
+                    if (value & bit) == 0 { c.sr |= 4 }
+                    if kind != 0 {
+                        let updated = match kind {
+                            1 => value ^ bit,
+                            2 => value & (0xffffffff ^ bit),
+                            _ => value | bit,
+                        }
+                        if ea < 8 { c.d[ea] = updated }
+                        else { store(c, mut b, target, 1, updated)? }
                     }
-                    if ea < 8 { c.d[ea] = updated }
-                    else { store(c, mut b, target, 1, updated)? }
+                }
+            } else if (op & 0xf138) == 0x0108 {
+                // MOVEP.W / MOVEP.L
+                let dn = (op >> 9) & 7
+                let an = op & 7
+                let mode = (op >> 6) & 3
+                let disp = signed(fetch16(mut c, mut b)?, 2)
+                let base = offset(c.a[an], disp)
+                match mode {
+                    0 => {
+                        let hi = load(c, mut b, base, 1)?
+                        let lo = load(c, mut b, offset(base, 2), 1)?
+                        c.d[dn] = (c.d[dn] & 0xffff0000) | (hi << 8) | lo
+                    },
+                    1 => {
+                        let b3 = load(c, mut b, base, 1)?
+                        let b2 = load(c, mut b, offset(base, 2), 1)?
+                        let b1 = load(c, mut b, offset(base, 4), 1)?
+                        let b0 = load(c, mut b, offset(base, 6), 1)?
+                        c.d[dn] = (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
+                    },
+                    2 => {
+                        store(c, mut b, base, 1, (c.d[dn] >> 8) & 255)?
+                        store(c, mut b, offset(base, 2), 1, c.d[dn] & 255)?
+                    },
+                    _ => {
+                        store(c, mut b, base, 1, (c.d[dn] >> 24) & 255)?
+                        store(c, mut b, offset(base, 2), 1, (c.d[dn] >> 16) & 255)?
+                        store(c, mut b, offset(base, 4), 1, (c.d[dn] >> 8) & 255)?
+                        store(c, mut b, offset(base, 6), 1, c.d[dn] & 255)?
+                    },
                 }
             } else if op == 0x007c || op == 0x027c || op == 0x0a7c {
                 if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
-                let mask = fetch(mut c, mut b, 2)?
+                let mask = fetch16(mut c, mut b)?
                 let next = if op == 0x007c { c.sr | mask } else if op == 0x027c { c.sr & mask } else { c.sr ^ mask }
                 set_sr(mut c, mut b, next)
             } else if op == 0x003c || op == 0x023c || op == 0x0a3c {
-                let mask = fetch(mut c, mut b, 2)? & 31
+                let mask = fetch16(mut c, mut b)? & 31
                 if op == 0x003c { c.sr |= mask }
                 else if op == 0x023c { c.sr &= 0xffe0 | mask }
                 else { c.sr ^= mask }
             } else if (op & 0xf9c0) == 0x00c0 && ((op >> 9) & 3) < 3 && ea >= 16 {
                 // CHK2 / CMP2
-                let ext = fetch(mut c, mut b, 2)?
+                let ext = fetch16(mut c, mut b)?
                 let size: u64 = 1 << ((op >> 9) & 3)
                 let addr = address(mut c, mut b, ea, op)?
                 let lower = load(c, mut b, addr, size)?
@@ -711,8 +794,8 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 if check && out { exception(mut c, mut b, 6)?; return }
             } else if op == 0x0cfc || op == 0x0efc {
                 // CAS2.W / CAS2.L
-                let ext1 = fetch(mut c, mut b, 2)?
-                let ext2 = fetch(mut c, mut b, 2)?
+                let ext1 = fetch16(mut c, mut b)?
+                let ext2 = fetch16(mut c, mut b)?
                 let size: u64 = if op == 0x0cfc { 2 } else { 4 }
                 let mask = mask_for(size)
                 let rn1 = (ext1 >> 12) & 7
@@ -739,7 +822,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                     c.d[dc2] = (c.d[dc2] & (0xffffffff ^ mask)) | v2
                 }
             } else if (op & 0xf9c0) == 0x08c0 && ((op >> 9) & 3) != 0 && ea != 60 {
-                let ext = fetch(mut c, mut b, 2)?
+                let ext = fetch16(mut c, mut b)?
                 let size: u64 = match (op >> 9) & 3 { 1 => 1, 2 => 2, _ => 4 }
                 let mask = mask_for(size)
                 let dc = ext & 7
@@ -757,7 +840,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 }
             } else if (op & 0xff00) == 0x0e00 && (op & 0xc0) != 0xc0 {
                 if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
-                let ext = fetch(mut c, mut b, 2)?
+                let ext = fetch16(mut c, mut b)?
                 let size: u64 = 1 << ((op >> 6) & 3)
                 let mask = mask_for(size)
                 let target = operand_address(mut c, mut b, ea, size, op)?
@@ -838,7 +921,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
         },
         4 => {
             if op == 0x4e75 || op == 0x4e74 {
-                let displacement = if op == 0x4e74 { signed(fetch(mut c, mut b, 2)?, 2) } else { 0 }
+                let displacement = if op == 0x4e74 { signed(fetch16(mut c, mut b)?, 2) } else { 0 }
                 c.pc = load(c, mut b, c.a[7], 4)?
                 c.a[7] = offset(c.a[7], 4 + displacement)
             } else if op == 0x4e77 {
@@ -935,7 +1018,6 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 if extend != 0 {
                     nz(mut c, result, size)
                     c.sr |= 17
-                    if data == mask >> 1 { c.sr |= 2 }
                 }
                 if with_extend && !old_zero { c.sr &= 0xfffb }
                 if ea < 8 { c.d[ea] = (c.d[ea] & (0xffffffff ^ mask)) | result }
@@ -986,7 +1068,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 if (c.sr & 2) != 0 { exception(mut c, mut b, 7)? }
             } else if op == 0x4e72 {
                 if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
-                let imm = fetch(mut c, mut b, 2)?
+                let imm = fetch16(mut c, mut b)?
                 set_sr(mut c, mut b, imm)
             } else if op == 0x4e71 {
                 return
@@ -1011,7 +1093,9 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 b.via2_sr = 0
                 macplus.scsi_reset_controller(mut b.scsi)
                 b.scc = macplus.new_scc()
-                b.sound = Sound {}
+                let is_easc = b.sound.is_easc
+                let cap_audio = b.sound.capture_audio
+                b.sound = Sound { is_easc, capture_audio: cap_audio }
                 b.iwm = macplus.Iwm {}
                 b.swim = macplus.Swim {}
                 b.next_irq_cycle = 0
@@ -1019,7 +1103,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 c.pc = pc
                 exception(mut c, mut b, 4)?
             } else if (op & 0xffc0) == 0x4c00 {
-                let extension = fetch(mut c, mut b, 2)?
+                let extension = fetch16(mut c, mut b)?
                 let low = (extension >> 12) & 7
                 let high = extension & 7
                 let wide = (extension & 1024) != 0
@@ -1039,7 +1123,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                     if (product >> 32) != expected { c.sr |= 2 }
                 }
             } else if (op & 0xffc0) == 0x4c40 {
-                let extension = fetch(mut c, mut b, 2)?
+                let extension = fetch16(mut c, mut b)?
                 let quotient = (extension >> 12) & 7
                 let remainder = extension & 7
                 let wide = (extension & 1024) != 0
@@ -1079,7 +1163,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 if (op & 8) == 0 { c.usp = c.a[reg] } else { c.a[reg] = c.usp }
             } else if op == 0x4e7a || op == 0x4e7b {
                 if (c.sr & 0x2000) == 0 { c.pc = pc; exception(mut c, mut b, 8)?; return }
-                let extra = fetch(mut c, mut b, 2)?
+                let extra = fetch16(mut c, mut b)?
                 let control = extra & 0xfff
                 let reg = (extra >> 12) & 7
                 let from_address = (extra & 0x8000) != 0
@@ -1164,7 +1248,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
         5 => {
             if (op & 0xf0f8) == 0x50c8 {
                 let base = c.pc
-                let delta = signed(fetch(mut c, mut b, 2)?, 2)
+                let delta = signed(fetch16(mut c, mut b)?, 2)
                 let index = op & 7
                 let condition = (op >> 8) & 15
                 if condition == 0 || (condition >= 2 && condition_true(c.sr, condition)) { return }
@@ -1174,7 +1258,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
             } else if (op & 0xf0f8) == 0x50f8 && (op & 7) >= 2 && (op & 7) <= 4 {
                 // TRAPcc
                 let mode = op & 7
-                if mode == 2 { let _ = fetch(mut c, mut b, 2)? }
+                if mode == 2 { let _ = fetch16(mut c, mut b)? }
                 else if mode == 3 { let _ = fetch(mut c, mut b, 4)? }
                 let condition = (op >> 8) & 15
                 if condition != 1 && condition_true(c.sr, condition) { exception(mut c, mut b, 7)? }
@@ -1211,7 +1295,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
             let base = c.pc
             let condition = (op >> 8) & 15
             let short = op & 255
-            let delta = if short == 0 { signed(fetch(mut c, mut b, 2)?, 2) }
+            let delta = if short == 0 { signed(fetch16(mut c, mut b)?, 2) }
                 else if short == 255 { signed(fetch(mut c, mut b, 4)?, 4) }
                 else { signed(short, 1) }
             let take = condition_true(c.sr, condition)
@@ -1235,7 +1319,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 // PACK / UNPK
                 let unpack = (op & 0x80) != 0
                 let mem = (op & 8) != 0
-                let adjust = fetch(mut c, mut b, 2)?
+                let adjust = fetch16(mut c, mut b)?
                 let src_reg = op & 7
                 let dst_reg = (op >> 9) & 7
                 if !unpack {
@@ -1287,7 +1371,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 let rhs = if sign { signed(divisor, 2) } else { divisor.to_i64() }
                 let quotient = lhs / rhs
                 if (sign && (quotient < -32768 || quotient > 32767)) || (!sign && quotient > 65535) {
-                    c.sr = (c.sr & 0xfffe) | 2
+                    c.sr = (c.sr & 0xfff0) | 0x0a
                 } else {
                     let low = (quotient & 65535).to_u64()
                     c.d[reg] = (((lhs % rhs) & 65535).to_u64() << 16) | low
@@ -1526,7 +1610,7 @@ priv fn execute(mut c: Cpu, mut b: Bus) fails { Fault } {
                 let dst_base: u64 = 0
                 let reg = op & 7
                 if (op & 0x38) == 0x20 {
-                    let ext = fetch(mut c, mut b, 2)?
+                    let ext = fetch16(mut c, mut b)?
                     let ay = (ext >> 12) & 7
                     src_base = c.a[reg] & 0xfffffff0
                     dst_base = c.a[ay] & 0xfffffff0

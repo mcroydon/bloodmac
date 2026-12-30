@@ -1,0 +1,233 @@
+namespace mac30
+
+// Clean-room Apple Color Screen Controller (CSC / C&T 65220) for PowerBook 520c & 540c.
+// Supports 640x480 flat-panel color LCD at 1/2/4/8bpp (CLUT) and 16bpp (RGB555),
+// VRAM at 0x60000000, and MMIO registers at 0x50F20000.
+// Register references: Linux drivers/video/fbdev/macfb.c (csc_cmap_regs) and Apple CSC notes.
+
+pub struct Csc {
+    present: bool = false,
+    panel_id: u64 = 0x50, // 0x30 = PB 520c dual-scan color, 0x50 = PB 540c active-matrix TFT color
+    vram: Vec<u8> = [],
+    clut: [u8; 768] = [0; 768],
+    clut_waddr: u64 = 0,
+    clut_wcomp: u64 = 0,
+    clut_raddr: u64 = 0,
+    clut_rcomp: u64 = 0,
+    display_status: u64 = 0,
+    display_ctrl: u64 = 0,
+    irq_status: u64 = 0,
+    irq_enable: u64 = 0,
+    regs: [u8; 64] = [0; 64],
+}
+
+pub fn empty_csc() -> Csc { Csc {} }
+
+pub fn new_csc(panel_id: u64) -> Csc {
+    let c = Csc {
+        present: true,
+        panel_id,
+        vram: Vec.filled(1048576, 0),
+    }
+    // Default B&W palette until ROM/driver loads CLUT.
+    c.clut[0] = 255; c.clut[1] = 255; c.clut[2] = 255
+    c.clut[255 * 3] = 0; c.clut[255 * 3 + 1] = 0; c.clut[255 * 3 + 2] = 0
+    c
+}
+
+pub fn csc_width(_c: Csc) -> u64 { 640 }
+pub fn csc_height(_c: Csc) -> u64 { 480 }
+
+pub fn csc_vbl_tick(mut c: Csc) -> bool {
+    if !c.present { return false }
+    c.irq_status |= 0x08
+    (c.irq_enable & 0x08) != 0
+}
+
+pub fn csc_read(mut c: Csc, off: u64) -> u64 {
+    let r = off & 0x7f
+    match r {
+        0x00 => c.panel_id,
+        0x02 => c.display_status,
+        0x08 => c.display_ctrl,
+        0x18 => c.irq_status,
+        0x1a => c.irq_enable,
+        0x40 => c.clut_waddr,
+        0x42 => {
+            let idx = (c.clut_raddr & 255) * 3 + c.clut_rcomp
+            let v = c.clut[idx].to_u64()
+            c.clut_rcomp += 1
+            if c.clut_rcomp >= 3 {
+                c.clut_rcomp = 0
+                c.clut_raddr = (c.clut_raddr + 1) & 255
+            }
+            v
+        },
+        0x46 => c.clut_raddr,
+        _ => if r < 64 { c.regs[r].to_u64() } else { 0 },
+    }
+}
+
+pub fn csc_write(mut c: Csc, off: u64, val: u64) {
+    let r = off & 0x7f
+    let b = val & 255
+    match r {
+        0x02 => { c.display_status = b },
+        0x08 => { c.display_ctrl = b },
+        0x18 => { c.irq_status &= 255 ^ b },
+        0x1a => { c.irq_enable = b },
+        0x40 => { c.clut_waddr = b; c.clut_wcomp = 0 },
+        0x42 => {
+            let idx = (c.clut_waddr & 255) * 3 + c.clut_wcomp
+            c.clut[idx] = b.to_u8()
+            c.clut_wcomp += 1
+            if c.clut_wcomp >= 3 {
+                c.clut_wcomp = 0
+                c.clut_waddr = (c.clut_waddr + 1) & 255
+            }
+        },
+        0x46 => { c.clut_raddr = b; c.clut_rcomp = 0 },
+        _ => if r < 64 { c.regs[r] = b.to_u8() },
+    }
+}
+
+priv fn csc_bpp(c: Csc) -> u64 {
+    let raw = c.regs[4].to_u64()
+    let code = if raw != 0 { (raw >> 1) & 7 } else { (c.display_status >> 5) & 7 }
+    match code {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        4 => 16,
+        _ => 1,
+    }
+}
+
+priv fn csc_stride(bpp: u64) -> u64 {
+    // 640 pixels wide -> 80/160/320/640/1280 bytes per row (all multiples of 16).
+    (640 * bpp) >> 3
+}
+
+pub fn csc_render_rgba(c: Csc, mut rgba: Vec<u8>) {
+    let w: u64 = 640
+    let h: u64 = 480
+    let bpp = csc_bpp(c)
+    let stride = csc_stride(bpp)
+    let vlen = c.vram.len()
+    let dst: u64 = 0
+    for y in 0..h {
+        let row = y * stride
+        if bpp == 16 {
+            for x in 0..w {
+                let p = row + (x << 1)
+                let word: u64 = if p + 1 < vlen {
+                    (c.vram[p].to_u64() << 8) | c.vram[p + 1].to_u64()
+                } else { 0 }
+                let r5 = (word >> 10) & 31
+                let g5 = (word >> 5) & 31
+                let b5 = word & 31
+                rgba[dst] = ((r5 << 3) | (r5 >> 2)).to_u8()
+                rgba[dst + 1] = ((g5 << 3) | (g5 >> 2)).to_u8()
+                rgba[dst + 2] = ((b5 << 3) | (b5 >> 2)).to_u8()
+                rgba[dst + 3] = 255
+                dst += 4
+            }
+        } else if bpp == 8 {
+            for x in 0..w {
+                let idx = if row + x < vlen { c.vram[row + x].to_u64() } else { 0 }
+                let ci = idx * 3
+                rgba[dst] = c.clut[ci]
+                rgba[dst + 1] = c.clut[ci + 1]
+                rgba[dst + 2] = c.clut[ci + 2]
+                rgba[dst + 3] = 255
+                dst += 4
+            }
+        } else if bpp == 4 {
+            for x in 0..w {
+                let p = row + (x >> 1)
+                let byte = if p < vlen { c.vram[p].to_u64() } else { 0 }
+                let idx = if (x & 1) == 0 { (byte >> 4) & 15 } else { byte & 15 }
+                let ci = idx * 3
+                rgba[dst] = c.clut[ci]
+                rgba[dst + 1] = c.clut[ci + 1]
+                rgba[dst + 2] = c.clut[ci + 2]
+                rgba[dst + 3] = 255
+                dst += 4
+            }
+        } else if bpp == 2 {
+            for x in 0..w {
+                let p = row + (x >> 2)
+                let byte = if p < vlen { c.vram[p].to_u64() } else { 0 }
+                let shift = (3 - (x & 3)) << 1
+                let idx = (byte >> shift) & 3
+                let ci = idx * 3
+                rgba[dst] = c.clut[ci]
+                rgba[dst + 1] = c.clut[ci + 1]
+                rgba[dst + 2] = c.clut[ci + 2]
+                rgba[dst + 3] = 255
+                dst += 4
+            }
+        } else {
+            let white0 = c.clut[0] == 0 && c.clut[1] == 0 && c.clut[2] == 0 &&
+                c.clut[3] == 0 && c.clut[4] == 0 && c.clut[5] == 0
+            for x in 0..w {
+                let p = row + (x >> 3)
+                let byte = if p < vlen { c.vram[p].to_u64() } else { 0 }
+                let bit = (byte >> (7 - (x & 7))) & 1
+                if white0 {
+                    let g: u8 = if bit != 0 { 0 } else { 255 }
+                    rgba[dst] = g; rgba[dst + 1] = g; rgba[dst + 2] = g
+                } else {
+                    let ci = bit * 3
+                    rgba[dst] = c.clut[ci]
+                    rgba[dst + 1] = c.clut[ci + 1]
+                    rgba[dst + 2] = c.clut[ci + 2]
+                }
+                rgba[dst + 3] = 255
+                dst += 4
+            }
+        }
+    }
+}
+
+pub fn csc_screen_ppm(c: Csc) -> Vec<u8> {
+    let w = csc_width(c)
+    let h = csc_height(c)
+    let rgba = Vec.filled(w * h * 4, 255)
+    csc_render_rgba(c, mut rgba)
+    let out = std.bytes.Bytes.new()
+    out.push_str("P6\n$w $h\n255\n")
+    let n = w * h
+    for i in 0..n {
+        let base = i * 4
+        out.push_byte(rgba[base])
+        out.push_byte(rgba[base + 1])
+        out.push_byte(rgba[base + 2])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn save_csc_state(mut w: macplus.StateWriter, c: Csc) {
+    macplus.sw_bool(mut w, c.present)
+    macplus.sw_u64(mut w, c.panel_id)
+    macplus.sw_u64(mut w, c.clut_waddr); macplus.sw_u64(mut w, c.clut_wcomp)
+    macplus.sw_u64(mut w, c.clut_raddr); macplus.sw_u64(mut w, c.clut_rcomp)
+    macplus.sw_u64(mut w, c.display_status); macplus.sw_u64(mut w, c.display_ctrl)
+    macplus.sw_u64(mut w, c.irq_status); macplus.sw_u64(mut w, c.irq_enable)
+    for i in 0..64 { macplus.sw_u8(mut w, c.regs[i]) }
+    for i in 0..768 { macplus.sw_u8(mut w, c.clut[i]) }
+    macplus.sw_bytes(mut w, c.vram.view_of())
+}
+
+pub fn load_csc_state(mut r: macplus.StateReader, data: [u8], mut c: Csc) {
+    c.present = macplus.sr_bool(mut r, data)
+    c.panel_id = macplus.sr_u64(mut r, data)
+    c.clut_waddr = macplus.sr_u64(mut r, data); c.clut_wcomp = macplus.sr_u64(mut r, data)
+    c.clut_raddr = macplus.sr_u64(mut r, data); c.clut_rcomp = macplus.sr_u64(mut r, data)
+    c.display_status = macplus.sr_u64(mut r, data); c.display_ctrl = macplus.sr_u64(mut r, data)
+    c.irq_status = macplus.sr_u64(mut r, data); c.irq_enable = macplus.sr_u64(mut r, data)
+    for i in 0..64 { c.regs[i] = macplus.sr_u8(mut r, data) }
+    for i in 0..768 { c.clut[i] = macplus.sr_u8(mut r, data) }
+    macplus.sr_copy_exact(mut r, data, mut c.vram)
+}

@@ -17,7 +17,7 @@ check() {
 check "$rom" b2a411c1b24c92af8f6b58f745e52e0545cc0d4dcdc1e15a90e0a78937cde61e
 check "$hd" 78b24e3d19aa6186b61eb2fdd7325f1b2ba2ed4f25dd7fc20a6eb41b6291eac4
 ./target/bloodmac --ram 36m --pram "$dir/lc3.pram" lc3-probe "$rom" 110000000 "$dir/nodisk.ppm"
-check "$dir/nodisk.ppm" 37e253c220a2c2c237fb59443fc953daff4df0d1fc5f9acd158c9f44a5a10a73
+check "$dir/nodisk.ppm" 4f8f5df2e928b294a783b7284261bea9aa4d861b5e9cd28cc002f10f5925b4f0
 python3 - "$dir/lc3.pram" "$dir/lc3-8bpp.pram" "$dir/lc3-16bpp.pram" <<'PY'
 import sys
 base = bytearray(open(sys.argv[1], "rb").read())

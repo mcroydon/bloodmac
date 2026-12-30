@@ -11,15 +11,18 @@ priv const NAT_GUEST_IP: u64 = 0x0a00020f
 priv const NAT_MAX_TCP: u64 = 16
 priv const NAT_MAX_UDP: u64 = 16
 
-@derive(Copy)
 priv struct TcpFlow {
     state: u64 = 0, // 0=Closed, 1=Connecting, 2=Established
+    is_afp: bool = false,
+    afp_sid: u64 = 0,
     guest_ip: u64 = 0,
     guest_port: u64 = 0,
     remote_ip: u64 = 0,
     remote_port: u64 = 0,
     guest_seq: u64 = 0,
     host_seq: u64 = 0,
+    host_acked: u64 = 0,
+    guest_win: u64 = 8192,
     last_tick: u64 = 0,
 }
 
@@ -43,13 +46,17 @@ pub struct NatRouter {
     tick: u64 = 0,
     tcp: Vec<TcpFlow> = [],
     udp: Vec<UdpFlow> = [],
+    afp: AfpServer = new_afp_server(),
 }
 
 pub fn new_nat_router(enabled: bool) -> NatRouter {
+    let tcp: Vec<TcpFlow> = []
+    for _ in 0..NAT_MAX_TCP { tcp.push(TcpFlow {}) }
     NatRouter {
         enabled,
-        tcp: Vec.filled(NAT_MAX_TCP, TcpFlow {}),
+        tcp: move tcp,
         udp: Vec.filled(NAT_MAX_UDP, UdpFlow {}),
+        afp: new_afp_server(),
     }
 }
 
@@ -57,6 +64,11 @@ pub fn nat_init_host(mut r: NatRouter) needs { HostIo } {
     if !r.enabled { return }
     let dns = HostIo.nat_dns_ip()
     if dns != 0 { r.dns_upstream = dns }
+}
+
+pub fn nat_enable_afp(mut r: NatRouter, share_dir: str) -> bool needs { HostIo } {
+    if !r.enabled || share_dir.is_empty() { return false }
+    afp_init_root(mut r.afp, share_dir)
 }
 
 priv fn rd16(b: [u8], off: u64) -> u64 {
@@ -314,8 +326,7 @@ priv fn find_or_alloc_udp(mut r: NatRouter, guest_ip: u64, guest_port: u64, dst_
 
 priv fn find_tcp(r: NatRouter, guest_port: u64, remote_ip: u64, remote_port: u64) -> u64 {
     for i in 0..NAT_MAX_TCP {
-        let t = r.tcp[i]
-        if t.state != 0 && t.guest_port == guest_port && t.remote_ip == remote_ip && t.remote_port == remote_port {
+        if r.tcp[i].state != 0 && r.tcp[i].guest_port == guest_port && r.tcp[i].remote_ip == remote_ip && r.tcp[i].remote_port == remote_port {
             return i
         }
     }
@@ -334,9 +345,33 @@ priv fn alloc_tcp(mut r: NatRouter) -> u64 needs { HostIo } {
             victim = i
         }
     }
-    HostIo.nat_tcp_close(victim)
+    if r.tcp[victim].is_afp { afp_close_session(mut r.afp, r.tcp[victim].afp_sid) }
+    else { HostIo.nat_tcp_close(victim) }
     r.tcp[victim] = TcpFlow {}
     victim
+}
+
+priv fn drain_afp_tx(mut r: NatRouter, idx: u64, mut out: Vec<Vec<u8>>) -> bool {
+    let sent_any = false
+    for _ in 0..4 {
+        let hseq = r.tcp[idx].host_seq
+        let in_flight = (hseq - r.tcp[idx].host_acked) & 0xffffffff
+        let gwin = r.tcp[idx].guest_win
+        let cap = if gwin < 8192 { gwin } else { 8192 }
+        if in_flight >= cap { break }
+        let room = cap - in_flight
+        let chunk_max = if room < 1400 { room } else { 1400 }
+        let chunk = afp_take_tx(mut r.afp, r.tcp[idx].afp_sid, chunk_max)
+        if chunk.is_empty() { break }
+        let rip = r.tcp[idx].remote_ip; let rport = r.tcp[idx].remote_port
+        let gip = r.tcp[idx].guest_ip; let gport = r.tcp[idx].guest_port
+        let gseq = r.tcp[idx].guest_seq
+        out.push(build_tcp_frame(mut r, r.guest_mac, rip, rport, gip, gport, hseq, gseq, 0x18, false, chunk.view_of()))
+        r.tcp[idx].host_seq = (hseq + chunk.len()) & 0xffffffff
+        r.tcp[idx].last_tick = r.tick
+        sent_any = true
+    }
+    sent_any
 }
 
 pub fn nat_tx_frame(mut r: NatRouter, frame: [u8]) -> Vec<Vec<u8>> needs { HostIo } {
@@ -370,8 +405,10 @@ pub fn nat_tx_frame(mut r: NatRouter, frame: [u8]) -> Vec<Vec<u8>> needs { HostI
         let sport = rd16(frame, off)
         let dport = rd16(frame, off + 2)
         let seq = rd32(frame, off + 4)
+        let ack_num = rd32(frame, off + 8)
         let doff = (frame[off + 12].to_u64() >> 4) * 4
         let flags = frame[off + 13].to_u64()
+        let win = rd16(frame, off + 14)
         if doff < 20 || off + doff > 14 + ip_len { return move replies }
         let pay_off = off + doff
         let pay_len = (14 + ip_len) - pay_off
@@ -382,21 +419,53 @@ pub fn nat_tx_frame(mut r: NatRouter, frame: [u8]) -> Vec<Vec<u8>> needs { HostI
         let idx = find_tcp(r, sport, dst_ip, dport)
         if is_rst {
             if idx < NAT_MAX_TCP {
-                HostIo.nat_tcp_close(idx)
+                if r.tcp[idx].is_afp { afp_close_session(mut r.afp, r.tcp[idx].afp_sid) }
+                else { HostIo.nat_tcp_close(idx) }
                 r.tcp[idx] = TcpFlow {}
             }
             return move replies
         }
         if is_syn && !is_ack {
             if idx < NAT_MAX_TCP {
-                let f = r.tcp[idx]
-                if f.state == 2 {
+                if r.tcp[idx].state == 2 {
+                    let rip = r.tcp[idx].remote_ip; let rport = r.tcp[idx].remote_port
+                    let gip = r.tcp[idx].guest_ip; let gport = r.tcp[idx].guest_port
+                    let hseq = r.tcp[idx].host_seq; let gseq = r.tcp[idx].guest_seq
                     let empty: Vec<u8> = []
-                    replies.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, (f.host_seq - 1) & 0xffffffff, f.guest_seq, 0x12, true, empty.view_of()))
+                    replies.push(build_tcp_frame(mut r, r.guest_mac, rip, rport, gip, gport, (hseq - 1) & 0xffffffff, gseq, 0x12, true, empty.view_of()))
                 }
                 return move replies
             }
             let slot = alloc_tcp(mut r)
+            // Built-in AFP 2.2 over TCP/DSI server on virtual gateway 10.0.2.2:548
+            if dst_ip == NAT_GW_IP && dport == 548 && r.afp.enabled {
+                let sid = afp_open_session(mut r.afp)
+                if sid >= AFP_MAX_SESSIONS {
+                    let empty: Vec<u8> = []
+                    replies.push(build_tcp_frame(mut r, r.guest_mac, dst_ip, dport, src_ip, sport, 0, (seq + 1) & 0xffffffff, 0x14, false, empty.view_of()))
+                    return move replies
+                }
+                r.seq_seed = (r.seq_seed + 0x10001) & 0xffffffff
+                let isn = r.seq_seed
+                let gseq = (seq + 1) & 0xffffffff
+                r.tcp[slot] = TcpFlow {
+                    state: 2,
+                    is_afp: true,
+                    afp_sid: sid,
+                    guest_ip: src_ip,
+                    guest_port: sport,
+                    remote_ip: dst_ip,
+                    remote_port: dport,
+                    guest_seq: gseq,
+                    host_seq: (isn + 1) & 0xffffffff,
+                    host_acked: (isn + 1) & 0xffffffff,
+                    guest_win: if win > 0 { win } else { 8192 },
+                    last_tick: r.tick,
+                }
+                let empty: Vec<u8> = []
+                replies.push(build_tcp_frame(mut r, r.guest_mac, dst_ip, dport, src_ip, sport, isn, gseq, 0x12, true, empty.view_of()))
+                return move replies
+            }
             let ok = HostIo.nat_tcp_open(slot, dst_ip, dport)
             if ok == 0 {
                 let empty: Vec<u8> = []
@@ -412,6 +481,8 @@ pub fn nat_tx_frame(mut r: NatRouter, frame: [u8]) -> Vec<Vec<u8>> needs { HostI
                 remote_port: dport,
                 guest_seq: (seq + 1) & 0xffffffff,
                 host_seq: r.seq_seed,
+                host_acked: (r.seq_seed + 1) & 0xffffffff,
+                guest_win: if win > 0 { win } else { 8192 },
                 last_tick: r.tick,
             }
             return move replies
@@ -421,27 +492,59 @@ pub fn nat_tx_frame(mut r: NatRouter, frame: [u8]) -> Vec<Vec<u8>> needs { HostI
             replies.push(build_tcp_frame(mut r, r.guest_mac, dst_ip, dport, src_ip, sport, 0, (seq + pay_len + (if is_fin { 1 } else { 0 })) & 0xffffffff, 0x14, false, empty.view_of()))
             return move replies
         }
-        let f = r.tcp[idx]
+        let f_state = r.tcp[idx].state
+        let f_is_afp = r.tcp[idx].is_afp
+        let f_sid = r.tcp[idx].afp_sid
+        let f_rip = r.tcp[idx].remote_ip; let f_rport = r.tcp[idx].remote_port
+        let f_gip = r.tcp[idx].guest_ip; let f_gport = r.tcp[idx].guest_port
+        let f_gseq = r.tcp[idx].guest_seq
         r.tcp[idx].last_tick = r.tick
-        if f.state == 2 {
-            if pay_len > 0 && seq == f.guest_seq {
-                HostIo.nat_buf_reset()
-                for i in 0..pay_len { HostIo.nat_buf_push(frame[pay_off + i].to_u64()) }
-                let sent = HostIo.nat_tcp_send(idx)
-                if sent > 0 {
-                    r.tcp[idx].guest_seq = (f.guest_seq + sent) & 0xffffffff
+        if is_ack {
+            r.tcp[idx].host_acked = ack_num
+            if win > 0 { r.tcp[idx].guest_win = win }
+        }
+        if f_state == 2 {
+            if f_is_afp {
+                let need_ack = false
+                if pay_len > 0 && seq == f_gseq {
+                    r.tcp[idx].guest_seq = (f_gseq + pay_len) & 0xffffffff
+                    afp_feed_rx(mut r.afp, f_sid, frame[pay_off..(pay_off + pay_len)])
+                    need_ack = true
                 }
-                let empty: Vec<u8> = []
-                replies.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, r.tcp[idx].host_seq, r.tcp[idx].guest_seq, 0x10, false, empty.view_of()))
-            }
-            if is_fin {
-                r.tcp[idx].guest_seq = (r.tcp[idx].guest_seq + 1) & 0xffffffff
-                let hseq = r.tcp[idx].host_seq
-                let gseq = r.tcp[idx].guest_seq
-                let empty: Vec<u8> = []
-                replies.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, hseq, gseq, 0x11, false, empty.view_of()))
-                HostIo.nat_tcp_close(idx)
-                r.tcp[idx] = TcpFlow {}
+                let sent_data = drain_afp_tx(mut r, idx, mut replies)
+                if need_ack && !sent_data {
+                    let empty: Vec<u8> = []
+                    replies.push(build_tcp_frame(mut r, r.guest_mac, f_rip, f_rport, f_gip, f_gport, r.tcp[idx].host_seq, r.tcp[idx].guest_seq, 0x10, false, empty.view_of()))
+                }
+                if is_fin {
+                    r.tcp[idx].guest_seq = (r.tcp[idx].guest_seq + 1) & 0xffffffff
+                    let hseq = r.tcp[idx].host_seq
+                    let gseq = r.tcp[idx].guest_seq
+                    let empty: Vec<u8> = []
+                    replies.push(build_tcp_frame(mut r, r.guest_mac, f_rip, f_rport, f_gip, f_gport, hseq, gseq, 0x11, false, empty.view_of()))
+                    afp_close_session(mut r.afp, f_sid)
+                    r.tcp[idx] = TcpFlow {}
+                }
+            } else {
+                if pay_len > 0 && seq == f_gseq {
+                    HostIo.nat_buf_reset()
+                    for i in 0..pay_len { HostIo.nat_buf_push(frame[pay_off + i].to_u64()) }
+                    let sent = HostIo.nat_tcp_send(idx)
+                    if sent > 0 {
+                        r.tcp[idx].guest_seq = (f_gseq + sent) & 0xffffffff
+                    }
+                    let empty: Vec<u8> = []
+                    replies.push(build_tcp_frame(mut r, r.guest_mac, f_rip, f_rport, f_gip, f_gport, r.tcp[idx].host_seq, r.tcp[idx].guest_seq, 0x10, false, empty.view_of()))
+                }
+                if is_fin {
+                    r.tcp[idx].guest_seq = (r.tcp[idx].guest_seq + 1) & 0xffffffff
+                    let hseq = r.tcp[idx].host_seq
+                    let gseq = r.tcp[idx].guest_seq
+                    let empty: Vec<u8> = []
+                    replies.push(build_tcp_frame(mut r, r.guest_mac, f_rip, f_rport, f_gip, f_gport, hseq, gseq, 0x11, false, empty.view_of()))
+                    HostIo.nat_tcp_close(idx)
+                    r.tcp[idx] = TcpFlow {}
+                }
             }
         }
     }
@@ -471,29 +574,37 @@ pub fn nat_poll_rx(mut r: NatRouter) -> Vec<Vec<u8>> needs { HostIo } {
     }
     // Poll TCP sockets for connect completion and incoming data
     for i in 0..NAT_MAX_TCP {
-        let f = r.tcp[i]
-        if f.state == 0 { continue }
-        if f.state == 1 {
+        let f_state = r.tcp[i].state
+        if f_state == 0 { continue }
+        let f_rip = r.tcp[i].remote_ip; let f_rport = r.tcp[i].remote_port
+        let f_gip = r.tcp[i].guest_ip; let f_gport = r.tcp[i].guest_port
+        let f_hseq = r.tcp[i].host_seq; let f_gseq = r.tcp[i].guest_seq
+        let f_last = r.tcp[i].last_tick
+        if f_state == 1 {
             let st = HostIo.nat_tcp_poll(i)
             if st == 1 {
                 let empty: Vec<u8> = []
-                out.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, f.host_seq, f.guest_seq, 0x12, true, empty.view_of()))
-                r.tcp[i].host_seq = (f.host_seq + 1) & 0xffffffff
+                out.push(build_tcp_frame(mut r, r.guest_mac, f_rip, f_rport, f_gip, f_gport, f_hseq, f_gseq, 0x12, true, empty.view_of()))
+                r.tcp[i].host_seq = (f_hseq + 1) & 0xffffffff
                 r.tcp[i].state = 2
                 r.tcp[i].last_tick = r.tick
-            } else if st == 2 || r.tick > f.last_tick + 1800 {
+            } else if st == 2 || r.tick > f_last + 1800 {
                 let empty: Vec<u8> = []
-                out.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, 0, f.guest_seq, 0x14, false, empty.view_of()))
+                out.push(build_tcp_frame(mut r, r.guest_mac, f_rip, f_rport, f_gip, f_gport, 0, f_gseq, 0x14, false, empty.view_of()))
                 HostIo.nat_tcp_close(i)
                 r.tcp[i] = TcpFlow {}
             }
-        } else if f.state == 2 {
+        } else if f_state == 2 {
+            if r.tcp[i].is_afp {
+                let _ = drain_afp_tx(mut r, i, mut out)
+                continue
+            }
             for _ in 0..4 {
                 let n = HostIo.nat_tcp_recv(i)
                 if n == 0 { break }
                 if n == 0xffff {
                     let empty: Vec<u8> = []
-                    out.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, r.tcp[i].host_seq, r.tcp[i].guest_seq, 0x11, false, empty.view_of()))
+                    out.push(build_tcp_frame(mut r, r.guest_mac, f_rip, f_rport, f_gip, f_gport, r.tcp[i].host_seq, r.tcp[i].guest_seq, 0x11, false, empty.view_of()))
                     HostIo.nat_tcp_close(i)
                     r.tcp[i] = TcpFlow {}
                     break
@@ -503,7 +614,7 @@ pub fn nat_poll_rx(mut r: NatRouter) -> Vec<Vec<u8>> needs { HostIo } {
                     for j in 0..n { pay.push(HostIo.nat_rx_byte(j).to_u8()) }
                     let hseq = r.tcp[i].host_seq
                     let gseq = r.tcp[i].guest_seq
-                    out.push(build_tcp_frame(mut r, r.guest_mac, f.remote_ip, f.remote_port, f.guest_ip, f.guest_port, hseq, gseq, 0x18, false, pay.view_of()))
+                    out.push(build_tcp_frame(mut r, r.guest_mac, f_rip, f_rport, f_gip, f_gport, hseq, gseq, 0x18, false, pay.view_of()))
                     r.tcp[i].host_seq = (hseq + n) & 0xffffffff
                     r.tcp[i].last_tick = r.tick
                 }

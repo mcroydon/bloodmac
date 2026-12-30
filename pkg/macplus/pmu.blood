@@ -8,6 +8,7 @@ namespace macplus
 pub struct Pmu {
     enabled: bool = false,
     is_pb100: bool = false,
+    is_pge: bool = false,
     pram: [u8; 256] = [0; 256],
     ram: [u8; 256] = [0; 256],
     seconds: u64 = 0x83da4f80,
@@ -56,6 +57,18 @@ pub fn new_pmu(is_pb100: bool, cycles_per_sec: u64) -> Pmu {
     p.ram[0x25] = 0x5b
     p.ram[0xe2] = 0x08 // M50753 Port 1: charger power connected
     p.ram[0xee] = if is_pb100 { 0x20 } else { 0x30 } // M50753 IN port: normal boot (bit 5 = 1, no Target Disk Mode)
+    p
+}
+
+pub fn new_pge(cycles_per_sec: u64) -> Pmu {
+    let p = Pmu {
+        enabled: true,
+        is_pge: true,
+        cycles_per_sec,
+    }
+    p.ram[0x25] = 0x5b
+    p.ram[0xe2] = 0x08
+    p.ram[0xee] = 0x30
     p
 }
 
@@ -320,30 +333,67 @@ priv fn pmu_execute(mut p: Pmu, mut adb: Adb, mut keys: Vec<u8>, mut key_index: 
         // Interrupt mask / battery status
         0x60 => { if p.rx_len >= 1 { p.int_mask = p.rx[0].to_u64() } },
         0x68 => {
-            // Battery/charger status: bit 0 = charger connected, full voltage, normal temp
-            pmu_push_tx(mut p, 0x01)
+            // Battery/charger status: bit 0 = charger connected, bit 2 = battery installed (PG&E), full voltage, normal temp
+            pmu_push_tx(mut p, if p.is_pge { 0x05 } else { 0x01 })
             pmu_push_tx(mut p, 0xff)
             pmu_push_tx(mut p, 0x40)
         },
         0x69 => {
-            pmu_push_tx(mut p, 0x01)
+            pmu_push_tx(mut p, if p.is_pge { 0x05 } else { 0x01 })
             pmu_push_tx(mut p, 0xff)
             pmu_push_tx(mut p, 0x40)
         },
         0x6a => {
-            pmu_push_tx(mut p, 0x01)
+            pmu_push_tx(mut p, if p.is_pge { 0x05 } else { 0x01 })
             pmu_push_tx(mut p, 0xff)
         },
         0x6b => {
-            // Extended battery info (8 bytes)
-            pmu_push_tx(mut p, 0x01)
+            // Extended battery info (8 bytes): flags(AC+present), charge=255, max=255, current=0, voltage=255, temp, ...
+            pmu_push_tx(mut p, if p.is_pge { 0x05 } else { 0x01 })
             pmu_push_tx(mut p, 0xff)
-            pmu_push_tx(mut p, 0x40)
+            pmu_push_tx(mut p, if p.is_pge { 0xff } else { 0x40 })
             pmu_push_tx(mut p, 0x00)
             pmu_push_tx(mut p, 0xff)
+            pmu_push_tx(mut p, if p.is_pge { 0x20 } else { 0x00 })
             pmu_push_tx(mut p, 0x00)
-            pmu_push_tx(mut p, 0x00)
-            pmu_push_tx(mut p, 0x00)
+            pmu_push_tx(mut p, if p.is_pge { 0xff } else { 0x00 })
+        },
+        0x6c => {
+            if p.is_pge {
+                // Smart battery info (PowerBook 500 series)
+                pmu_push_tx(mut p, 0x05)
+                pmu_push_tx(mut p, 0xff)
+                pmu_push_tx(mut p, 0xff)
+                pmu_push_tx(mut p, 0x00)
+            } else {
+                pmu_push_tx(mut p, 0)
+            }
+        },
+        0x6d => {
+            if p.is_pge {
+                // Smart battery charge/capacity info (PowerBook 500 series)
+                pmu_push_tx(mut p, 0x05); pmu_push_tx(mut p, 0xff)
+                pmu_push_tx(mut p, 0xff); pmu_push_tx(mut p, 0x00)
+                pmu_push_tx(mut p, 0xff); pmu_push_tx(mut p, 0x20)
+                pmu_push_tx(mut p, 0x00); pmu_push_tx(mut p, 0xff)
+            } else {
+                pmu_push_tx(mut p, 0)
+            }
+        },
+        0x6f => {
+            if p.is_pge {
+                // Blackbird (PowerBook 500) EMM smart battery status (14 bytes per bay):
+                // [0]=type(0x03 NiMH), [1]=flags(0x05 AC+present), [3]=charge(200/200), [11]=voltage, [13]=cap(255/255)
+                pmu_push_tx(mut p, 0x03); pmu_push_tx(mut p, 0x05)
+                pmu_push_tx(mut p, 0x00); pmu_push_tx(mut p, 0xc8)
+                pmu_push_tx(mut p, 0x00); pmu_push_tx(mut p, 0x00)
+                pmu_push_tx(mut p, 0x00); pmu_push_tx(mut p, 0x00)
+                pmu_push_tx(mut p, 0x00); pmu_push_tx(mut p, 0x00)
+                pmu_push_tx(mut p, 0x00); pmu_push_tx(mut p, 0x90)
+                pmu_push_tx(mut p, 0x00); pmu_push_tx(mut p, 0xff)
+            } else {
+                pmu_push_tx(mut p, 0)
+            }
         },
         // Interrupt data read (PMU_INT_TICK)
         0x78 => {
@@ -372,7 +422,8 @@ priv fn pmu_execute(mut p: Pmu, mut adb: Adb, mut keys: Vec<u8>, mut key_index: 
         0x98 | 0x99 => { pmu_push_tx(mut p, 0x00) },
         0xa8 => { pmu_push_tx(mut p, 0x00) },
         0xd8 | 0xd9 => { pmu_push_tx(mut p, 0x01) },
-        0xdc => { pmu_push_tx(mut p, if p.is_pb100 { 0x01 } else { 0x02 }) },
+        0xdc => { pmu_push_tx(mut p, if p.is_pb100 { 0x01 } else if p.is_pge { 0x03 } else { 0x02 }) },
+        0xdd => { pmu_push_tx(mut p, if p.is_pge { 0x01 } else { 0x00 }) },
         // PMU internal RAM write / read
         0xe0 => {
             if p.rx_len >= 3 {
@@ -397,7 +448,16 @@ priv fn pmu_execute(mut p: Pmu, mut adb: Adb, mut keys: Vec<u8>, mut key_index: 
                 pmu_push_tx(mut p, 0)
             }
         },
-        0xea => { pmu_push_tx(mut p, if p.is_pb100 { 0x01 } else { 0x02 }) },
+        0xea => { pmu_push_tx(mut p, if p.is_pb100 { 0x01 } else if p.is_pge { 0x03 } else { 0x02 }) },
+        0xec => {
+            if p.is_pge {
+                // PG&E ROM version string
+                pmu_push_tx(mut p, 0x50); pmu_push_tx(mut p, 0x47)
+                pmu_push_tx(mut p, 0x26); pmu_push_tx(mut p, 0x45)
+            } else {
+                pmu_push_tx(mut p, 0)
+            }
+        },
         _ => {
             if has_reply {
                 pmu_push_tx(mut p, 0)
@@ -498,6 +558,97 @@ pub fn pmu_write_req(mut p: Pmu, req_high: bool, mut adb: Adb, mut keys: Vec<u8>
     }
 }
 
+priv fn pmu_pge_send_len(cmd: u64) -> i64 {
+    // Fixed send payload counts from Blackbird PG&E protocol (-1 = variable length byte follows).
+    match cmd {
+        0x10 | 0x11 | 0x23 | 0x24 | 0x40 | 0x41 | 0x50 | 0x55 | 0x57 | 0x59 | 0x70 | 0x71 | 0x72 | 0x90 | 0xa8 | 0xa9 | 0xd8 | 0xd9 => 1,
+        0x22 | 0x3a | 0x52 | 0x53 | 0x60 | 0x91 | 0xa0 | 0xa1 | 0xa2 | 0xab => 2,
+        0x56 | 0xaa | 0xe8 => 3,
+        0x30 | 0x7e | 0x7f | 0x80 | 0xa3 | 0xe1 => 4,
+        0x31 => 20,
+        0x20 | 0x32 | 0x4f | 0x5f | 0x6f | 0xe0 => -1,
+        _ => 0,
+    }
+}
+
+priv fn pmu_pge_recv_kind(cmd: u64) -> i64 {
+    // PG&E reply framing: -1 = variable ([len, data...]), 1 = fixed ([data...]), 0 = no reply.
+    match cmd {
+        0x28 | 0x3a | 0x4f | 0x5c | 0x5f | 0x6c | 0x6d | 0x6f | 0x78 | 0x79 | 0xdd | 0xe8 | 0xec => -1,
+        0x18 | 0x19 | 0x38 | 0x39 | 0x48 | 0x49 | 0x58 | 0x5a | 0x5b | 0x68 | 0x69 | 0x6a | 0x6b |
+        0x7e | 0x7f | 0x88 | 0x98 | 0x99 | 0xa8 | 0xd8 | 0xd9 | 0xdc | 0xe2 | 0xea => 1,
+        _ => 0,
+    }
+}
+
+pub fn pmu_pge_req(mut p: Pmu, req_high: bool, via1_acr: u64, mut via1_sr: u64, mut via1_ifr: u64, mut adb: Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    if req_high == p.req { return }
+    p.req = req_high
+    if !req_high {
+        // Host asserted TREQ low (1 -> 0): clock one byte through VIA1 SR.
+        if (via1_acr & 0x10) != 0 {
+            let byte = via1_sr & 255
+            if p.phase == 4 { p.phase = 0 }
+            if p.phase == 0 {
+                p.cmd = byte
+                p.rx_len = 0
+                let sl = pmu_pge_send_len(byte)
+                if sl < 0 {
+                    p.rx_expected = 0
+                    p.phase = 1
+                } else if sl == 0 {
+                    p.rx_expected = 0
+                    p.phase = 5
+                } else {
+                    p.rx_expected = sl.to_u64()
+                    p.phase = 2
+                }
+            } else if p.phase == 1 {
+                p.rx_expected = byte
+                p.rx_len = 0
+                p.phase = if byte == 0 { 5 } else { 2 }
+            } else if p.phase == 2 {
+                if p.rx_len < 32 {
+                    p.rx[p.rx_len] = byte.to_u8()
+                    p.rx_len += 1
+                }
+                if p.rx_len >= p.rx_expected {
+                    p.phase = 5
+                }
+            }
+            if p.phase == 5 {
+                pmu_execute(mut p, mut adb, mut keys, mut key_index, now)
+                let rk = pmu_pge_recv_kind(p.cmd)
+                if rk < 0 && p.tx_len > 1 {
+                    p.phase = 4
+                    p.tx_pos = 1 // Variable-length PG&E reply: [len, data...]
+                } else if rk > 0 && p.tx_len > 2 {
+                    p.phase = 4
+                    p.tx_pos = 2 // Fixed-length PG&E reply: [data...] directly
+                } else if (p.cmd & 0x08) != 0 && p.tx_len > 1 {
+                    p.phase = 4
+                    p.tx_pos = 1
+                } else {
+                    p.phase = 0
+                }
+            }
+        } else {
+            // Host shifting in next PG&E reply byte into VIA1 SR.
+            if p.phase == 4 && p.tx_pos < p.tx_len {
+                via1_sr = p.tx[p.tx_pos].to_u64()
+                p.tx_pos += 1
+                if p.tx_pos >= p.tx_len { p.phase = 0 }
+            } else {
+                via1_sr = 0
+            }
+        }
+        p.ack = false
+        via1_ifr |= 4 // VIA1 SR interrupt
+    } else {
+        p.ack = true
+    }
+}
+
 pub fn pmu_sync(mut p: Pmu, mut via1_ifr: u64, mut adb: Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
     if !p.enabled { return }
     if p.phase == 3 && p.ack_seen_high && now >= p.reply_due {
@@ -563,7 +714,7 @@ pub fn pmu_next_event(p: Pmu) -> u64 {
 }
 
 pub fn save_pmu_state(mut w: StateWriter, p: Pmu) {
-    sw_bool(mut w, p.enabled); sw_bool(mut w, p.is_pb100)
+    sw_bool(mut w, p.enabled); sw_bool(mut w, p.is_pb100); sw_bool(mut w, p.is_pge)
     for i in 0..256 { sw_u8(mut w, p.pram[i]) }
     for i in 0..256 { sw_u8(mut w, p.ram[i]) }
     sw_u64(mut w, p.seconds); sw_u64(mut w, p.last_sec_cycle); sw_u64(mut w, p.cycles_per_sec)
@@ -585,7 +736,7 @@ pub fn save_pmu_state(mut w: StateWriter, p: Pmu) {
 }
 
 pub fn load_pmu_state(mut r: StateReader, data: [u8], mut p: Pmu) {
-    p.enabled = sr_bool(mut r, data); p.is_pb100 = sr_bool(mut r, data)
+    p.enabled = sr_bool(mut r, data); p.is_pb100 = sr_bool(mut r, data); p.is_pge = sr_bool(mut r, data)
     for i in 0..256 { p.pram[i] = sr_u8(mut r, data) }
     for i in 0..256 { p.ram[i] = sr_u8(mut r, data) }
     p.seconds = sr_u64(mut r, data); p.last_sec_cycle = sr_u64(mut r, data); p.cycles_per_sec = sr_u64(mut r, data)

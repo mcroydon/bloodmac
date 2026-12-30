@@ -21,6 +21,10 @@ priv fn model_id(m: Model) -> u64 {
         .Quadra700 => 15,
         .Quadra650 => 16,
         .Quadra800 => 17,
+        .Quadra900 => 18,
+        .Quadra950 => 19,
+        .PowerBook520c => 20,
+        .PowerBook540c => 21,
     }
 }
 
@@ -147,6 +151,7 @@ pub fn save_state(c: Cpu, b: Bus) -> Vec<u8> {
     // RAM & VRAM
     macplus.sw_bytes(mut w, b.ram.view_of())
     macplus.sw_bytes(mut w, b.video_ram.view_of())
+    if is_pb500(b.model) { save_csc_state(mut w, b.csc) }
     move w.buf
 }
 
@@ -247,11 +252,13 @@ pub fn load_state(mut c: Cpu, mut b: Bus, data: [u8]) -> bool {
     macplus.sr_copy_exact(mut r, data, mut b.toby.vram)
     macplus.sr_copy_exact(mut r, data, mut b.ram)
     macplus.sr_copy_exact(mut r, data, mut b.video_ram)
+    if is_pb500(b.model) { load_csc_state(mut r, data, mut b.csc) }
     if !r.ok { return false }
     b.keys.clear(); b.key_index = 0
     flush_tlb(mut b)
     b.next_irq_cycle = 0
     b.last_irq_cycle = b.cycles
+    b.esp1 = Esp {}
     macplus.scsi_reset_bus(mut b.scsi)
     true
 }
@@ -274,29 +281,35 @@ pub fn hard_reset(mut c: Cpu, mut b: Bus) fails { Fault } {
     b.egret = if is_cuda { new_cuda() } else { new_egret() }
     b.egret.pram = saved_pram
     b.egret.seconds = secs
-    if is_pb(b.model) {
+    if is_pb(b.model) || is_pb500(b.model) {
         let pmu_pram = b.pmu.pram
         let pmu_secs = b.pmu.seconds
         let cps = b.pmu.cycles_per_sec
-        b.pmu = macplus.new_pmu(false, cps)
+        b.pmu = if is_pb500(b.model) { macplus.new_pge(cps) } else { macplus.new_pmu(false, cps) }
         b.pmu.pram = pmu_pram
         b.pmu.seconds = pmu_secs
     }
-    if b.model == .IIfx {
+    if is_pb500(b.model) {
+        let pid = b.csc.panel_id
+        b.csc = new_csc(pid)
+        b.sonic = new_sonic(false)
+    }
+    if b.model == .IIfx || is_q900(b.model) {
         b.scc_iop = new_iop(false)
         b.swim_iop = new_iop(true)
         for i in 0..16 { b.oss_levels[i] = 0 }
         b.oss_pending = 0; b.oss_rom_ctrl = 0
         b.scsi_dma_ctrl = 0; b.scsi_dma_count = 0; b.scsi_dma_addr = 0
     }
-    if has_040(b.model) {
+    if has_040(b.model) && !is_pb500(b.model) {
         let mon = b.dafb.monitor
         let hres = b.dafb.hres
         let vres = b.dafb.vres
         b.dafb = new_dafb(has_iosb(b.model))
         b.dafb.monitor = mon; b.dafb.hres = hres; b.dafb.vres = vres
         esp_reset(mut b.esp, mut b.scsi)
-        b.sonic = new_sonic(b.model == .Quadra700)
+        b.esp1 = Esp {}
+        b.sonic = new_sonic(!has_iosb(b.model))
         for i in 0..64 { b.djmemc_regs[i] = 0 }
         for i in 0..32 { b.iosb_regs[i] = 0 }
     }
@@ -314,7 +327,8 @@ pub fn hard_reset(mut c: Cpu, mut b: Bus) fails { Fault } {
     b.scc = macplus.new_scc()
     b.scc.loopback = loopback
     let cap_audio = b.sound.capture_audio
-    b.sound = Sound { capture_audio: cap_audio }
+    let is_easc = b.sound.is_easc
+    b.sound = Sound { is_easc, capture_audio: cap_audio }
     b.iwm = macplus.Iwm {}
     b.swim = macplus.Swim {}
     b.cycles = 0
