@@ -228,6 +228,29 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   UDP/DNS proxy, and TCP NAT proxy working out-of-the-box for both NuBus DP8390
   and Quadra SONIC Ethernet with no root or tun/tap.
 
+## 0.2.2 — Blood 0.0.28, Native Launcher, Live Toolbar & Quadra Polish
+
+- [x] Upgrade workspace toolchain, `package.lock`, and CI to **Blood `0.0.28`**,
+  replace custom Objective-C pasteboard FFI with native `ui.Window.clipboard_read`,
+  wire `ui.Window.set_title` live `[Paused]`/`[Turbo]` indicators (fixing post-boot
+  manual turbo toggle), and clean up dead code (`blood --frozen lint --dead`: 0
+  lint findings, 0 dead definitions).
+- [x] Add **native macOS Machine Launcher** (`app/launcher.blood`, `./target/bloodmac
+  launch` & `play.command`): two-pane `pkg/ui` picker across all 25 classic Macs
+  with native macOS **Choose Folder…** (`NSOpenPanel`) picker, automatic ROM and
+  dynamic `.dsk`/`.img`/`.image`/`.hfv`/`.hda` discovery, RAM/monitor/disk/NAT/
+  share-dir/snapshot selectors, keyboard navigation, and persistent `launcher.cfg`.
+- [x] Add **live interactive emulator toolbar** in the 36-point window strip
+  (`Pause`/`Resume`, `Turbo`, `Save`, `Restore`, `Shot`, `Paste`, `Reset`, live
+  resolution readout) routed via `ui.Window.route_event_with` while keeping
+  automated `ui-test` geometry pixel-identical.
+- [x] Calibrate **Mac OS 7.5–8.1 ADB cursor tracking** (30 Hz critically damped
+  non-stacking controller with 1px deadband eliminating Quadra 800 cursor orbit),
+  scale `boot_turbo` & snapshot read limits (up to 160 MiB) for 64/128 MiB RAM
+  (with RAM-keyed auto-snapshots), and add end-to-end tests for **Quadra 800
+  SONIC DMA ↔ `NatRouter`**, **IIci NuBus DP8390 ↔ `NatRouter`**, **128 MiB RAM**,
+  and **Quadra 800 EASC stereo FIFO audio** + VIA2 CB1 IRQ.
+
 ## Future milestones
 
 - [ ] **Remaining Track 4**: external 68020/68030/68040 SingleStepTests corpus

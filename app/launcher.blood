@@ -1,0 +1,728 @@
+namespace bloodmac
+
+// Native macOS Classic Macintosh Launcher built with Blood 0.0.28 pkg/ui.
+// Auto-discovers ROMs and disk images in $BLOODMAC_MEDIA (default ~/Library/Caches/bloodmac)
+// and persists the user's last-used configuration in $MEDIA/launcher.cfg.
+
+priv struct Preset {
+    id: str,
+    name: str,
+    era: str,
+    rom_file: str,
+    vrom_file: str,
+    is_mac30: bool,
+    has_eth: bool,
+    has_scsi: bool,
+    max_os: u64, // 1=Sys1, 2=Sys6, 3=Sys7.0, 4=Sys7.5.3, 5=MacOS 8.1
+    min_os: u64,
+    ram_mb: Vec<u64>,
+    default_ram_idx: u64,
+    monitors: Vec<u64>,
+    default_mon_idx: u64,
+    ready: bool = false,
+}
+
+priv struct DiskChoice {
+    label: str,
+    path: str,
+    is_scsi: bool,
+    os_tier: u64, // 0=none, 1=Sys1(400K), 2=Sys6(800K), 3=Sys6(1.44M), 4=Sys7.0(SCSI), 5=Sys7.5.3(SCSI), 6=MacOS8.1(SCSI)
+}
+
+@derive(Copy, Eq)
+priv enum LauncherMsg {
+    SelectMachine { idx: u64 },
+    PickMediaDir,
+    CycleRam,
+    CycleMonitor,
+    CycleDisk,
+    ToggleNat,
+    CycleShare,
+    TogglePersist,
+    Launch,
+    Cancel,
+}
+
+priv struct LauncherCfg {
+    media_dir: str = "",
+    machine_id: str = "q800",
+    ram_mb: u64 = 16,
+    monitor: u64 = 13,
+    eth_nat: bool = true,
+    share_mode: u64 = 0, // 0=Off, 1=Desktop, 2=Downloads
+    persist_state: bool = false,
+}
+
+priv struct LauncherState {
+    media_dir: str,
+    home_dir: str,
+    presets: Vec<Preset>,
+    disks: Vec<DiskChoice>,
+    selected: u64 = 0,
+    ram_idx: u64 = 0,
+    mon_idx: u64 = 0,
+    disk_idx: u64 = 0,
+    eth_nat: bool = true,
+    share_mode: u64 = 0,
+    persist_state: bool = false,
+    want_pick_dir: bool = false,
+    launched: bool = false,
+    cancelled: bool = false,
+}
+
+priv fn make_presets() -> Vec<Preset> {
+    let out: Vec<Preset> = []
+    out.push(Preset {
+        id: "q800", name: "Macintosh Quadra 800", era: "1993 • 68040 • DAFB II 16-bit • ESP SCSI • SONIC",
+        rom_file: "Macintosh Quadra 800.rom", vrom_file: "", is_mac30: true, has_eth: true, has_scsi: true,
+        min_os: 4, max_os: 6, ram_mb: [4, 8, 16, 32, 64, 128], default_ram_idx: 2, monitors: [12, 13, 16, 21], default_mon_idx: 1,
+    })
+    out.push(Preset {
+        id: "q650", name: "Macintosh Quadra 650", era: "1993 • 68040 • DAFB II 16-bit • ESP SCSI • SONIC",
+        rom_file: "Macintosh Quadra 800.rom", vrom_file: "", is_mac30: true, has_eth: true, has_scsi: true,
+        min_os: 4, max_os: 6, ram_mb: [4, 8, 16, 32, 64, 128], default_ram_idx: 2, monitors: [12, 13, 16, 21], default_mon_idx: 1,
+    })
+    out.push(Preset {
+        id: "q700", name: "Macintosh Quadra 700", era: "1991 • 68040 • DAFB 24-bit • ESP SCSI • SONIC",
+        rom_file: "Macintosh PowerBook 140-170.rom", vrom_file: "", is_mac30: true, has_eth: true, has_scsi: true,
+        min_os: 4, max_os: 6, ram_mb: [4, 8, 16, 32, 64, 128], default_ram_idx: 2, monitors: [12, 13, 16, 21], default_mon_idx: 1,
+    })
+    out.push(Preset {
+        id: "iifx", name: "Macintosh IIfx", era: "1990 • 68030 + 68882 • Dual 65C02 IOPs • 8•24 Video",
+        rom_file: "Macintosh IIfx.rom", vrom_file: "Display-Card-8-24.rom", is_mac30: true, has_eth: true, has_scsi: true,
+        min_os: 3, max_os: 5, ram_mb: [4, 8, 16, 32, 64, 128], default_ram_idx: 2, monitors: [12, 13, 16, 21], default_mon_idx: 1,
+    })
+    out.push(Preset {
+        id: "cc2", name: "Macintosh Color Classic II", era: "1993 • 68030 • Sonora 16-bit • 512×384 • CUDA",
+        rom_file: "Macintosh Color Classic II.rom", vrom_file: "", is_mac30: true, has_eth: false, has_scsi: true,
+        min_os: 4, max_os: 5, ram_mb: [4, 8, 16, 36], default_ram_idx: 2, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "lc3", name: "Macintosh LC III", era: "1993 • 68030 • Sonora 16-bit • 640×480 • Egret",
+        rom_file: "Macintosh LC III.rom", vrom_file: "", is_mac30: true, has_eth: false, has_scsi: true,
+        min_os: 4, max_os: 5, ram_mb: [4, 8, 16, 36], default_ram_idx: 2, monitors: [12, 13], default_mon_idx: 1,
+    })
+    out.push(Preset {
+        id: "pb170", name: "Macintosh PowerBook 170", era: "1991 • 68030 + 68882 • 640×400 LCD • PMU v2",
+        rom_file: "Macintosh PowerBook 140-170.rom", vrom_file: "", is_mac30: true, has_eth: false, has_scsi: true,
+        min_os: 4, max_os: 5, ram_mb: [2, 4, 6, 8], default_ram_idx: 3, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "pb140", name: "Macintosh PowerBook 140", era: "1991 • 68030 • 640×400 LCD • PMU v2",
+        rom_file: "Macintosh PowerBook 140-170.rom", vrom_file: "", is_mac30: true, has_eth: false, has_scsi: true,
+        min_os: 4, max_os: 5, ram_mb: [2, 4, 6, 8], default_ram_idx: 3, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "cc", name: "Macintosh Color Classic", era: "1993 • 68030 • V8/Ariel 16-bit • 512×384 • CUDA",
+        rom_file: "Macintosh Color Classic.rom", vrom_file: "", is_mac30: true, has_eth: false, has_scsi: true,
+        min_os: 4, max_os: 5, ram_mb: [4, 6, 8, 10], default_ram_idx: 3, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "lc2", name: "Macintosh LC II", era: "1992 • 68030 • V8/Ariel 16-bit • Egret",
+        rom_file: "Macintosh LC II.rom", vrom_file: "", is_mac30: true, has_eth: false, has_scsi: true,
+        min_os: 3, max_os: 5, ram_mb: [4, 6, 8, 10], default_ram_idx: 2, monitors: [12, 13], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "iici", name: "Macintosh IIci", era: "1989 • 68030 + 68882 • RBV 640×480 • NuBus Eth",
+        rom_file: "Macintosh IIci.rom", vrom_file: "", is_mac30: true, has_eth: true, has_scsi: true,
+        min_os: 2, max_os: 5, ram_mb: [4, 8, 16], default_ram_idx: 1, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "iisi", name: "Macintosh IIsi", era: "1990 • 68030 • RBV 640×480 • Egret • NuBus Eth",
+        rom_file: "Macintosh IIsi.rom", vrom_file: "", is_mac30: true, has_eth: true, has_scsi: true,
+        min_os: 3, max_os: 5, ram_mb: [4, 8, 16], default_ram_idx: 1, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "iicx", name: "Macintosh IIcx", era: "1989 • 68030 + 68882 • Toby 640×480 • NuBus Eth",
+        rom_file: "Macintosh SE30.rom", vrom_file: "Toby-Video.rom", is_mac30: true, has_eth: true, has_scsi: true,
+        min_os: 2, max_os: 5, ram_mb: [4, 8, 16], default_ram_idx: 1, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "iix", name: "Macintosh IIx", era: "1988 • 68030 + 68882 • Toby 640×480 • NuBus Eth",
+        rom_file: "Macintosh SE30.rom", vrom_file: "Toby-Video.rom", is_mac30: true, has_eth: true, has_scsi: true,
+        min_os: 2, max_os: 5, ram_mb: [4, 8, 16], default_ram_idx: 1, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "se30", name: "Macintosh SE/30", era: "1989 • 68030 + 68882 • 512×342 Mono • SCSI",
+        rom_file: "Macintosh SE30.rom", vrom_file: "Macintosh SE30 video.rom", is_mac30: true, has_eth: false, has_scsi: true,
+        min_os: 2, max_os: 5, ram_mb: [4, 8, 16], default_ram_idx: 1, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "classic2", name: "Macintosh Classic II", era: "1991 • 68030 • 512×342 Mono • Egret • SCSI",
+        rom_file: "Macintosh Classic II.rom", vrom_file: "", is_mac30: true, has_eth: false, has_scsi: true,
+        min_os: 3, max_os: 5, ram_mb: [2, 4, 6], default_ram_idx: 2, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "mac2", name: "Macintosh II", era: "1987 • 68020 + 68851 + 68882 • Toby 640×480",
+        rom_file: "Macintosh II.rom", vrom_file: "Toby-Video.rom", is_mac30: true, has_eth: true, has_scsi: true,
+        min_os: 2, max_os: 4, ram_mb: [4, 8, 16], default_ram_idx: 1, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "pb100", name: "Macintosh PowerBook 100", era: "1991 • 68000 • 640×400 LCD • PMU v1 • SCSI",
+        rom_file: "Macintosh PowerBook 100.rom", vrom_file: "", is_mac30: false, has_eth: false, has_scsi: true,
+        min_os: 3, max_os: 4, ram_mb: [2, 4, 6, 8], default_ram_idx: 1, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "classic", name: "Macintosh Classic", era: "1990 • 68000 • 512×342 Mono • SuperDrive • SCSI",
+        rom_file: "Macintosh Classic.rom", vrom_file: "", is_mac30: false, has_eth: false, has_scsi: true,
+        min_os: 2, max_os: 4, ram_mb: [1, 2, 4], default_ram_idx: 2, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "se-fdhd", name: "Macintosh SE FDHD", era: "1989 • 68000 • 512×342 Mono • SuperDrive • SCSI",
+        rom_file: "Macintosh SE FDHD.rom", vrom_file: "", is_mac30: false, has_eth: false, has_scsi: true,
+        min_os: 2, max_os: 4, ram_mb: [1, 2, 4], default_ram_idx: 2, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "se", name: "Macintosh SE", era: "1987 • 68000 • 512×342 Mono • ADB • SCSI",
+        rom_file: "Macintosh SE.rom", vrom_file: "", is_mac30: false, has_eth: false, has_scsi: true,
+        min_os: 2, max_os: 4, ram_mb: [1, 2, 4], default_ram_idx: 2, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "plus", name: "Macintosh Plus", era: "1986 • 68000 • 512×342 Mono • 800K • SCSI",
+        rom_file: "plus-v3.rom", vrom_file: "", is_mac30: false, has_eth: false, has_scsi: true,
+        min_os: 2, max_os: 4, ram_mb: [1, 2, 4], default_ram_idx: 2, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "512ke", name: "Macintosh 512Ke", era: "1986 • 68000 • 512 KiB • 800K Floppy",
+        rom_file: "plus-v3.rom", vrom_file: "", is_mac30: false, has_eth: false, has_scsi: false,
+        min_os: 2, max_os: 2, ram_mb: [], default_ram_idx: 0, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "512k", name: "Macintosh 512K", era: "1984 • 68000 • 512 KiB • 400K Floppy",
+        rom_file: "Macintosh 512K original.rom", vrom_file: "", is_mac30: false, has_eth: false, has_scsi: false,
+        min_os: 1, max_os: 1, ram_mb: [], default_ram_idx: 0, monitors: [], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "128k", name: "Macintosh 128K", era: "1984 • 68000 • 128 KiB • 400K Floppy",
+        rom_file: "Macintosh 128K original.rom", vrom_file: "", is_mac30: false, has_eth: false, has_scsi: false,
+        min_os: 1, max_os: 1, ram_mb: [], default_ram_idx: 0, monitors: [], default_mon_idx: 0,
+    })
+    move out
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let ok: Option<bool> = try std.sys.Fs.exists(path)
+    ok ?? false
+}
+
+priv fn has_disk_ext(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.ends_with(".dsk") || low.ends_with(".img") || low.ends_with(".image") || low.ends_with(".hfv") || low.ends_with(".hda")
+}
+
+priv fn discover_disks(media_dir: str) -> Vec<DiskChoice> needs { std.sys.Fs } {
+    let out: Vec<DiskChoice> = []
+    let seen: Vec<str> = []
+    let candidates: [(str, str, bool, u64); 7] = [
+        ("Mac OS 8.1 (SCSI HD)", "MacOS 8.1.dsk", true, 6),
+        ("Mac OS 7.5.3 (SCSI HD)", "System 7.5.3 HD.img", true, 5),
+        ("Mac OS 7.5.3 SCSI", "System 7.5.3 SCSI.img", true, 5),
+        ("System 7.0.1 (SCSI HD)", "MacOS 7.0.1 Compilation HD1.img", true, 4),
+        ("System 6.0.8 (1.44MB Floppy)", "System 6.0.8 HD 1440K.img", false, 3),
+        ("System 6.0.5 (800K Floppy)", "System Tools.img", false, 2),
+        ("System 1.1 (400K Floppy)", "System 1.1 400K.img", false, 1),
+    ]
+    for c in candidates {
+        let full = "$media_dir/${c.1}"
+        if file_exists(full) {
+            seen.push(c.1.clone())
+            out.push(DiskChoice { label: c.0.clone(), path: move full, is_scsi: c.2, os_tier: c.3 })
+        }
+    }
+    // Also discover any other .dsk/.img/.image/.hfv/.hda files in the selected folder.
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(media_dir)
+    if listed is .Some(entries) {
+        for ent in entries.view_of() {
+            if ent.kind != .File || ent.name.starts_with(".") || !has_disk_ext(ent.name) { continue }
+            let dup = for s in seen.view_of() { if s == ent.name { break true } } else { false }
+            if dup { continue }
+            let full = "$media_dir/${ent.name}"
+            let low = std.text.ascii_lower_str(ent.name)
+            let is_floppy = low.contains("400k") || low.contains("800k") || low.contains("1440k") || low.contains("floppy") || low.ends_with(".image")
+            let tier: u64 = if low.contains("400k") { 1 }
+                else if low.contains("800k") { 2 }
+                else if is_floppy { 3 }
+                else { 4 }
+            let kind_lbl = if is_floppy { "Floppy" } else { "SCSI" }
+            out.push(DiskChoice { label: "${ent.name} ($kind_lbl)", path: move full, is_scsi: !is_floppy, os_tier: tier })
+            if out.len() >= 48 { break }
+        }
+    }
+    out.push(DiskChoice { label: "No Disk (Flashing ? Prompt)", path: "", is_scsi: false, os_tier: 0 })
+    move out
+}
+
+priv fn rescan_media(mut st: LauncherState) needs { std.sys.Fs } {
+    let first_ready: u64 = st.presets.len()
+    for i in 0..st.presets.len() {
+        let has_rom = file_exists("${st.media_dir}/${st.presets[i].rom_file}")
+        let has_vrom = st.presets[i].vrom_file.is_empty() || file_exists("${st.media_dir}/${st.presets[i].vrom_file}")
+        st.presets[i].ready = has_rom && has_vrom
+        if st.presets[i].ready && first_ready == st.presets.len() { first_ready = i }
+    }
+    st.disks = discover_disks(st.media_dir)
+    if !st.presets[st.selected].ready && first_ready < st.presets.len() {
+        st.selected = first_ready
+    }
+    sync_selected_defaults(mut st)
+}
+
+priv fn pick_media_folder(current: str) -> Option<str> needs { HostIo } {
+    HostIo.pick_folder_init_reset()
+    for i in 0..current.len() { HostIo.pick_folder_init_byte(current.byte(i).to_u64()) }
+    let n = HostIo.pick_folder()
+    if n == 0 { return .None }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n { bytes.push(HostIo.pick_folder_byte(i).to_u8()) }
+    let decoded = try std.text.from_utf8_slice(bytes.view_of())
+    if decoded is .Ok(path) { if !path.is_empty() { return .Some(move path) } }
+    .None
+}
+
+priv fn display_dir(path: str, home: str) -> str {
+    if !home.is_empty() && path.starts_with(home) {
+        let rest = path[home.len()..path.len()]
+        if rest.is_empty() { return "~" }
+        if rest.starts_with("/") { return "~$rest" }
+    }
+    path.clone()
+}
+
+priv fn disk_compatible(p: Preset, d: DiskChoice) -> bool {
+    if d.os_tier == 0 { return true }
+    if d.is_scsi && !p.has_scsi { return false }
+    if d.os_tier < p.min_os || d.os_tier > p.max_os { return false }
+    if d.os_tier == 3 && (p.id == "plus" || p.id == "se" || p.id == "mac2" || p.id == "512ke") { return false }
+    true
+}
+
+priv fn best_disk_for(p: Preset, disks: [DiskChoice]) -> u64 {
+    for i in 0..disks.len() {
+        if disks[i].os_tier != 0 && disk_compatible(p, disks[i]) { return i }
+    }
+    if disks.is_empty() { 0 } else { disks.len() - 1 }
+}
+
+priv fn parse_launcher_cfg(text: str) -> LauncherCfg {
+    let cfg = LauncherCfg {}
+    for line in text.lines().view_of() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let eq = for i in 0..trimmed.len() {
+            if trimmed.byte(i) == 61 { break i }
+        } else { trimmed.len() }
+        if eq == 0 || eq + 1 >= trimmed.len() { continue }
+        let key = trimmed[0..eq].trim()
+        let val = trimmed[eq + 1..trimmed.len()].trim()
+        if key == "media_dir" { cfg.media_dir = val }
+        else if key == "machine" { cfg.machine_id = val }
+        else if key == "ram_mb" { cfg.ram_mb = std.num.parse_u64(val) ?? cfg.ram_mb }
+        else if key == "monitor" { cfg.monitor = std.num.parse_u64(val) ?? cfg.monitor }
+        else if key == "eth_nat" { cfg.eth_nat = val == "1" || val == "true" }
+        else if key == "share" { cfg.share_mode = (std.num.parse_u64(val) ?? 0) % 3 }
+        else if key == "persist" { cfg.persist_state = val == "1" || val == "true" }
+    }
+    cfg
+}
+
+priv fn format_launcher_cfg(cfg: LauncherCfg) -> str {
+    let nat_s = if cfg.eth_nat { "1" } else { "0" }
+    let per_s = if cfg.persist_state { "1" } else { "0" }
+    "media_dir=${cfg.media_dir}\nmachine=${cfg.machine_id}\nram_mb=${cfg.ram_mb}\nmonitor=${cfg.monitor}\neth_nat=$nat_s\nshare=${cfg.share_mode}\npersist=$per_s\n"
+}
+
+priv fn sync_selected_defaults(mut st: LauncherState) {
+    let p = st.presets[st.selected]
+    st.ram_idx = p.default_ram_idx
+    st.mon_idx = p.default_mon_idx
+    st.disk_idx = best_disk_for(p, st.disks.view_of())
+}
+
+priv fn on_launcher_msg(mut st: LauncherState, move msg: LauncherMsg, move cmds: ui.Cmds<LauncherMsg>) -> ui.Cmds<LauncherMsg> {
+    match msg {
+        .SelectMachine { idx } => {
+            if idx < st.presets.len() {
+                st.selected = idx
+                sync_selected_defaults(mut st)
+            }
+        },
+        .PickMediaDir => { st.want_pick_dir = true },
+        .CycleRam => {
+            let n = st.presets[st.selected].ram_mb.len()
+            if n > 0 { st.ram_idx = (st.ram_idx + 1) % n }
+        },
+        .CycleMonitor => {
+            let n = st.presets[st.selected].monitors.len()
+            if n > 0 { st.mon_idx = (st.mon_idx + 1) % n }
+        },
+        .CycleDisk => {
+            let n = st.disks.len()
+            if n > 1 {
+                for step in 1..=n {
+                    let cand = (st.disk_idx + step) % n
+                    if disk_compatible(st.presets[st.selected], st.disks[cand]) {
+                        st.disk_idx = cand
+                        break
+                    }
+                }
+            }
+        },
+        .ToggleNat => { st.eth_nat = !st.eth_nat },
+        .CycleShare => { st.share_mode = (st.share_mode + 1) % 3 },
+        .TogglePersist => { st.persist_state = !st.persist_state },
+        .Launch => {
+            if st.presets[st.selected].ready { st.launched = true }
+        },
+        .Cancel => { st.cancelled = true },
+    }
+    move cmds
+}
+
+priv fn draw_launcher(st: LauncherState, mut v: ui.View<LauncherMsg>) {
+    let bg = v.style(ui.Style.plain().with_bg(ui.Color.srgb(22, 23, 27, 1.0)))
+    let sidebar_bg = v.style(ui.Style.plain().with_bg(ui.Color.srgb(28, 30, 35, 1.0)))
+    let card_bg = v.style(ui.Style.plain()
+        .with_bg(ui.Color.srgb(34, 36, 42, 1.0))
+        .with_border(1.0, ui.Color.srgb(52, 56, 66, 1.0))
+        .with_radius(10.0)
+        .with_pad_all(14.0))
+    let title_st = v.style(ui.Style.plain()
+        .with_color(ui.Color.srgb(242, 244, 248, 1.0))
+        .with_font(ui.Font { size_pt: 20.0, face: ui.FACE_BOLD }))
+    let sub_st = v.style(ui.Style.plain()
+        .with_color(ui.Color.srgb(154, 162, 176, 1.0))
+        .with_font(ui.Font { size_pt: 12.0, face: ui.FACE_REGULAR }))
+    let hdr_st = v.style(ui.Style.plain()
+        .with_color(ui.Color.srgb(138, 146, 162, 1.0))
+        .with_font(ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD }))
+    let label_st = v.style(ui.Style.plain()
+        .with_color(ui.Color.srgb(222, 226, 234, 1.0))
+        .with_font(ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }))
+    let warn_st = v.style(ui.Style.plain()
+        .with_color(ui.Color.srgb(235, 168, 72, 1.0))
+        .with_font(ui.Font { size_pt: 12.0, face: ui.FACE_REGULAR }))
+    let item_sel = v.style(ui.Style.plain()
+        .with_bg(ui.Color.srgb(44, 114, 206, 1.0))
+        .with_hover_bg(ui.Color.srgb(56, 126, 218, 1.0))
+        .with_color(ui.Color.srgb(255, 255, 255, 1.0))
+        .with_radius(7.0)
+        .with_pad_xy(10.0, 6.0)
+        .with_font(ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD }))
+    let item_ready = v.style(ui.Style.plain()
+        .with_bg(ui.Color.srgb(35, 37, 44, 1.0))
+        .with_hover_bg(ui.Color.srgb(48, 52, 62, 1.0))
+        .with_color(ui.Color.srgb(228, 232, 238, 1.0))
+        .with_radius(7.0)
+        .with_pad_xy(10.0, 6.0)
+        .with_font(ui.Font { size_pt: 12.5, face: ui.FACE_REGULAR }))
+    let item_miss = v.style(ui.Style.plain()
+        .with_bg(ui.Color.srgb(28, 30, 35, 1.0))
+        .with_hover_bg(ui.Color.srgb(38, 40, 48, 1.0))
+        .with_color(ui.Color.srgb(112, 118, 130, 1.0))
+        .with_radius(7.0)
+        .with_pad_xy(10.0, 6.0)
+        .with_font(ui.Font { size_pt: 12.5, face: ui.FACE_REGULAR }))
+    let pill_btn = v.style(ui.Style.plain()
+        .with_bg(ui.Color.srgb(52, 56, 66, 1.0))
+        .with_hover_bg(ui.Color.srgb(68, 74, 88, 1.0))
+        .with_pressed_bg(ui.Color.srgb(84, 92, 108, 1.0))
+        .with_color(ui.Color.srgb(238, 240, 245, 1.0))
+        .with_radius(7.0)
+        .with_pad_xy(12.0, 6.0)
+        .with_font(ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM }))
+    let pill_on = v.style(ui.Style.plain()
+        .with_bg(ui.Color.srgb(38, 128, 86, 1.0))
+        .with_hover_bg(ui.Color.srgb(48, 146, 98, 1.0))
+        .with_color(ui.Color.srgb(248, 252, 250, 1.0))
+        .with_radius(7.0)
+        .with_pad_xy(12.0, 6.0)
+        .with_font(ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD }))
+    let p = st.presets[st.selected]
+    let primary_btn = v.style(ui.Style.plain()
+        .with_bg(if p.ready { ui.Color.srgb(42, 118, 218, 1.0) } else { ui.Color.srgb(56, 60, 68, 1.0) })
+        .with_hover_bg(if p.ready { ui.Color.srgb(58, 134, 234, 1.0) } else { ui.Color.srgb(56, 60, 68, 1.0) })
+        .with_pressed_bg(ui.Color.srgb(32, 98, 190, 1.0))
+        .with_color(if p.ready { ui.Color.srgb(255, 255, 255, 1.0) } else { ui.Color.srgb(140, 146, 158, 1.0) })
+        .with_radius(8.0)
+        .with_pad_xy(20.0, 10.0)
+        .with_font(ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD }))
+
+    let ram_label = if p.ram_mb.is_empty() { "Fixed" } else { "${p.ram_mb[st.ram_idx]} MB" }
+    let mon_label = if p.monitors.is_empty() { "Built-in" } else { "${p.monitors[st.mon_idx]}\"" }
+    let disk_label = if st.disk_idx < st.disks.len() { st.disks[st.disk_idx].label } else { "No Disk" }
+    let share_label = if st.share_mode == 1 { "~/Desktop" } else if st.share_mode == 2 { "~/Downloads" } else { "Off" }
+
+    v.row("launcher_root", ui.Box { h: .Fill, style: bg, pad: ui.Insets { top: TITLE_HEIGHT } }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed { pt: 265.0 }, h: .Fill, style: sidebar_bg, pad: ui.Insets { left: 10.0, right: 10.0, top: 8.0, bottom: 10.0 }, gap: 6.0 }) { mut v =>
+            v.text("sb_hdr", "MACINTOSH MODELS (25)", hdr_st)
+            v.scroll("sb_scroll", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                for i in 0..st.presets.len() {
+                    let m = st.presets[i]
+                    let dot = if m.ready { "● " } else { "○ " }
+                    let s = if i == st.selected { item_sel } else if m.ready { item_ready } else { item_miss }
+                    v.button_box("m_$i", "$dot${m.name}", .Fill, .Hug, s, .SelectMachine { idx: i })
+                }
+            }
+        }
+        v.col("detail", ui.Box { h: .Fill, pad: ui.Insets { left: 20.0, right: 20.0, top: 12.0, bottom: 18.0 }, gap: 12.0 }) { mut v =>
+            v.text("m_title", p.name, title_st)
+            v.text("m_era", p.era, sub_st)
+            v.col("media_card", ui.Box { style: card_bg, gap: 8.0 }) { mut v =>
+                v.row("mc_dir_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("mc_hdr", "ROM & BOOT MEDIA", hdr_st)
+                    v.spacer("mc_dir_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.button_styled("btn_dir", "Choose Folder…", pill_btn, .PickMediaDir)
+                }
+                v.text("mc_dir_path", "Folder: ${display_dir(st.media_dir, st.home_dir)}", sub_st)
+                if p.ready {
+                    let rom_info = if p.vrom_file.is_empty() { "ROM: ${p.rom_file}" } else { "ROM: ${p.rom_file} + ${p.vrom_file}" }
+                    v.text("mc_rom", rom_info, sub_st)
+                } else {
+                    let need = if p.vrom_file.is_empty() { p.rom_file } else { "${p.rom_file} & ${p.vrom_file}" }
+                    v.text("mc_miss", "Missing $need in selected folder", warn_st)
+                }
+                v.row("mc_disk_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("mc_disk_lbl", "Boot Disk:", label_st)
+                    v.button_styled("btn_disk", disk_label, pill_btn, .CycleDisk)
+                }
+            }
+            v.col("opts_card", ui.Box { style: card_bg, gap: 10.0 }) { mut v =>
+                v.text("oc_hdr", "HARDWARE & HOST INTEGRATION", hdr_st)
+                v.row("row_hw", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("lbl_ram", "RAM:", label_st)
+                    v.button_styled("btn_ram", ram_label, pill_btn, .CycleRam)
+                    v.spacer("sp_hw", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
+                    v.text("lbl_mon", "Display:", label_st)
+                    v.button_styled("btn_mon", mon_label, pill_btn, .CycleMonitor)
+                }
+                v.row("row_share", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("lbl_sh", "Share Folder:", label_st)
+                    v.button_styled("btn_sh", share_label, if st.share_mode != 0 { pill_on } else { pill_btn }, .CycleShare)
+                    if p.has_eth {
+                        v.spacer("sp_net", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
+                        v.button_styled("btn_nat", if st.eth_nat { "Ethernet NAT: ON" } else { "Ethernet NAT: Off" }, if st.eth_nat { pill_on } else { pill_btn }, .ToggleNat)
+                    }
+                }
+                v.row("row_state", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.button_styled("btn_st", if st.persist_state { "Auto PRAM & Snapshot: ON" } else { "Auto PRAM & Snapshot: Off" }, if st.persist_state { pill_on } else { pill_btn }, .TogglePersist)
+                }
+            }
+            v.spacer("sp_bot", .Fixed { pt: 1.0 }, .Fill)
+            v.row("act_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.text("hint_keys", "↑/↓ select • Return launch • F6 Pause • F7 Turbo • F8 Shot", sub_st)
+                v.spacer("sp_act", .Fill, .Fixed { pt: 1.0 })
+                v.button_styled("btn_cancel", "Quit", pill_btn, .Cancel)
+                v.button_styled("btn_launch", "Launch Macintosh", primary_btn, .Launch)
+            }
+        }
+    }
+}
+
+priv fn mac30_model_for_id(id: str) -> mac30.Model {
+    if id == "q800" { .Quadra800 }
+    else if id == "q650" { .Quadra650 }
+    else if id == "q700" { .Quadra700 }
+    else if id == "iifx" { .IIfx }
+    else if id == "cc2" { .ColorClassicII }
+    else if id == "lc3" { .LCIII }
+    else if id == "pb170" { .PowerBook170 }
+    else if id == "pb140" { .PowerBook140 }
+    else if id == "cc" { .ColorClassic }
+    else if id == "lc2" { .LCII }
+    else if id == "iici" { .IIci }
+    else if id == "iisi" { .IIsi }
+    else if id == "iicx" { .IIcx }
+    else if id == "iix" { .IIx }
+    else if id == "classic2" { .ClassicII }
+    else if id == "mac2" { .MacII }
+    else { .Se30 }
+}
+
+priv fn macplus_model_for_id(id: str) -> macplus.Model {
+    if id == "pb100" { .PowerBook100 }
+    else if id == "classic" { .Classic }
+    else if id == "se-fdhd" { .SeFdhd }
+    else if id == "se" { .SE }
+    else if id == "512ke" { .Mac512Ke }
+    else if id == "512k" { .Mac512K }
+    else if id == "128k" { .Mac128K }
+    else { .Plus }
+}
+
+pub fn run_launcher(base_opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let cfg_dir = "$home/Library/Caches/bloodmac"
+    let cfg_path = "$cfg_dir/launcher.cfg"
+    let env_media = std.sys.Env.var("BLOODMAC_MEDIA")
+    let has_env_media = env_media is .Some(_)
+    let media: str = if env_media is .Some(em) { em.clone() } else { cfg_dir.clone() }
+    let loaded_cfg: Option<str> = try std.sys.Fs.read_text(cfg_path)
+    let saved_cfg: Option<LauncherCfg> = if loaded_cfg is .Some(ref_text) { .Some(parse_launcher_cfg(ref_text)) } else { .None }
+    if !has_env_media {
+        if saved_cfg is .Some(cfg) {
+            if !cfg.media_dir.is_empty() && file_exists(cfg.media_dir) {
+                media = cfg.media_dir.clone()
+            }
+        }
+    }
+    let presets = make_presets()
+    let st = LauncherState {
+        media_dir: media.clone(),
+        home_dir: home.clone(),
+        presets: move presets,
+        disks: [],
+        selected: 0,
+        eth_nat: true,
+    }
+    rescan_media(mut st)
+    // Restore saved launcher preferences if present
+    if saved_cfg is .Some(cfg) {
+        for i in 0..st.presets.len() {
+            if st.presets[i].id == cfg.machine_id {
+                st.selected = i
+                sync_selected_defaults(mut st)
+                for ri in 0..st.presets[i].ram_mb.len() {
+                    if st.presets[i].ram_mb[ri] == cfg.ram_mb { st.ram_idx = ri; break }
+                }
+                for mi in 0..st.presets[i].monitors.len() {
+                    if st.presets[i].monitors[mi] == cfg.monitor { st.mon_idx = mi; break }
+                }
+                break
+            }
+        }
+        st.eth_nat = cfg.eth_nat
+        st.share_mode = cfg.share_mode
+        st.persist_state = cfg.persist_state
+    }
+
+    let sh = ui.Window.open(780.0, 540.0, "Bloodmac $VERSION — Classic Macintosh Launcher", .Dark, .Standard { min_w_pt: 680.0, min_h_pt: 460.0 })
+    if !sh.is_open() { std.sys.Stdio.eprintln("Could not open the Bloodmac launcher window"); return 2 }
+    let scene = ui.Scene.open<LauncherMsg>(256, 780.0, 540.0)
+    let events = Vec.filled(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    loop {
+        scene.invalidate()
+        let kind = scene.step_host_with(st, mut sh, draw_launcher)
+        let _ = sh.present(mut scene, kind, true)
+        let count = sh.poll(16, mut events)
+        for i in 0..count {
+            let e = events[i]
+            if e.kind == 10 { st.cancelled = true; break }
+            if e.kind == 2 && e.a > 0 && e.b > 0 {
+                scene = ui.Scene.open<LauncherMsg>(256, e.a.to_f32() / 16.0, e.b.to_f32() / 16.0)
+                continue
+            }
+            if e.kind == 7 {
+                if e.b == 53 { st.cancelled = true; break } // Escape
+                if e.b == 36 || e.b == 76 {
+                    if st.presets[st.selected].ready { st.launched = true; break }
+                }
+                if e.b == 125 && st.selected + 1 < st.presets.len() {
+                    st.selected += 1
+                    sync_selected_defaults(mut st)
+                    continue
+                }
+                if e.b == 126 && st.selected > 0 {
+                    st.selected -= 1
+                    sync_selected_defaults(mut st)
+                    continue
+                }
+            }
+            let _ = sh.route_event_with(e, mut scene, mut st, draw_launcher, on_launcher_msg)
+            if st.want_pick_dir {
+                st.want_pick_dir = false
+                if pick_media_folder(st.media_dir) is .Some(picked) {
+                    st.media_dir = move picked
+                    rescan_media(mut st)
+                    let cur = st.presets[st.selected]
+                    let cur_ram = if cur.ram_mb.is_empty() { 0 } else { cur.ram_mb[st.ram_idx] }
+                    let cur_mon = if cur.monitors.is_empty() { 0 } else { cur.monitors[st.mon_idx] }
+                    let mk = try std.sys.Fs.make_dir_all(cfg_dir)
+                    if mk is .Ok(_) {
+                        let csave = LauncherCfg {
+                            media_dir: st.media_dir.clone(),
+                            machine_id: cur.id.clone(),
+                            ram_mb: cur_ram,
+                            monitor: cur_mon,
+                            eth_nat: st.eth_nat,
+                            share_mode: st.share_mode,
+                            persist_state: st.persist_state,
+                        }
+                        let wres = try std.sys.write_text(cfg_path, format_launcher_cfg(csave))
+                        if wres is .Err(_) { std.sys.Stdio.eprintln("warning: could not save launcher preferences to $cfg_path") }
+                    }
+                }
+            }
+        }
+        if !sh.is_open() || st.cancelled || st.launched { break }
+    }
+    sh.close()
+    if !st.launched { return 0 }
+
+    let p = st.presets[st.selected]
+    let sel_ram = if p.ram_mb.is_empty() { 0 } else { p.ram_mb[st.ram_idx] }
+    let sel_mon = if p.monitors.is_empty() { 0 } else { p.monitors[st.mon_idx] }
+    let out_cfg = LauncherCfg {
+        media_dir: st.media_dir.clone(),
+        machine_id: p.id.clone(),
+        ram_mb: sel_ram,
+        monitor: sel_mon,
+        eth_nat: st.eth_nat,
+        share_mode: st.share_mode,
+        persist_state: st.persist_state,
+    }
+    let mk2 = try std.sys.Fs.make_dir_all(cfg_dir)
+    if mk2 is .Ok(_) {
+        let saved = try std.sys.write_text(cfg_path, format_launcher_cfg(out_cfg))
+        if saved is .Err(_) { std.sys.Stdio.eprintln("warning: could not save launcher preferences to $cfg_path") }
+    }
+
+    let opts = base_opts
+    if opts.ram_bytes == 0 && sel_ram > 0 { opts.ram_bytes = sel_ram * 1048576 }
+    if opts.monitor_inches == 0 && sel_mon > 0 { opts.monitor_inches = sel_mon }
+    if p.has_eth && st.eth_nat && opts.eth_local_port == 0 {
+        opts.ethernet = true
+        opts.eth_nat = true
+    }
+    if opts.share_dir.is_empty() {
+        if st.share_mode == 1 { opts.share_dir = "${st.home_dir}/Desktop" }
+        else if st.share_mode == 2 { opts.share_dir = "${st.home_dir}/Downloads" }
+    }
+    if st.persist_state {
+        if opts.pram_path.is_empty() { opts.pram_path = "${st.media_dir}/${p.id}.pram" }
+        if opts.state_save_path.is_empty() && opts.state_load_path.is_empty() {
+            let spath = "${st.media_dir}/${p.id}-${sel_ram}m.state"
+            opts.state_save_path = spath.clone()
+            if file_exists(spath) { opts.state_load_path = move spath }
+        }
+    }
+    let floppy_data: Vec<u8> = []
+    if st.disk_idx < st.disks.len() {
+        let d = st.disks[st.disk_idx]
+        if !d.path.is_empty() {
+            if d.is_scsi {
+                if opts.scsi_path.is_empty() { opts.scsi_path = d.path.clone() }
+            } else {
+                let loaded: Option<Vec<u8>> = try read_floppy(d.path)
+                if loaded is .Some(raw) { floppy_data = move raw }
+            }
+        }
+    }
+    let rom = read_bounded("${st.media_dir}/${p.rom_file}", MAX_ROM_BYTES)?
+    if p.is_mac30 {
+        let vrom: Vec<u8> = if p.vrom_file.is_empty() { [] } else { read_bounded("${st.media_dir}/${p.vrom_file}", MAX_VIDEO_ROM_BYTES)? }
+        return play_mac30(mac30_model_for_id(p.id), move rom, move vrom, floppy_data.view_of(), "", opts)?
+    }
+    play(move rom, macplus_model_for_id(p.id), floppy_data.view_of(), "", opts)?
+}
+
+test "launcher config round-trip and preset table sanity" {
+    let presets = make_presets()
+    assert presets.len() == 25
+    assert presets[0].id == "q800" && presets[0].has_eth && presets[0].is_mac30
+    assert presets[24].id == "128k" && !presets[24].is_mac30
+    let cfg = LauncherCfg { media_dir: "/tmp/mac_roms", machine_id: "q700", ram_mb: 32, monitor: 16, eth_nat: true, share_mode: 2, persist_state: true }
+    let parsed = parse_launcher_cfg(format_launcher_cfg(cfg))
+    assert parsed.media_dir == "/tmp/mac_roms" && parsed.machine_id == "q700" && parsed.ram_mb == 32 && parsed.monitor == 16
+    assert parsed.eth_nat && parsed.share_mode == 2 && parsed.persist_state
+    assert display_dir("/Users/alice/MacROMs", "/Users/alice") == "~/MacROMs"
+}

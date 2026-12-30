@@ -21,8 +21,6 @@ pub extern service HostIo {
     fn eth_tx_send() = "bloodmac_eth_tx_send";
     fn eth_rx_poll() -> u64 = "bloodmac_eth_rx_poll";
     fn eth_rx_byte(index: u64) -> u64 = "bloodmac_eth_rx_byte";
-    fn paste_begin() -> u64 = "bloodmac_paste_begin";
-    fn paste_byte(index: u64) -> u64 = "bloodmac_paste_byte";
     fn share_path_reset() = "bloodmac_share_path_reset";
     fn share_path_byte(byte: u64) = "bloodmac_share_path_byte";
     fn share_scan() -> u64 = "bloodmac_share_scan";
@@ -30,6 +28,10 @@ pub extern service HostIo {
     fn share_name_byte(index: u64, pos: u64) -> u64 = "bloodmac_share_name_byte";
     fn share_load_rsrc(index: u64) -> u64 = "bloodmac_share_load_rsrc";
     fn share_rsrc_byte(pos: u64) -> u64 = "bloodmac_share_rsrc_byte";
+    fn pick_folder_init_reset() = "bloodmac_pick_folder_init_reset";
+    fn pick_folder_init_byte(byte: u64) = "bloodmac_pick_folder_init_byte";
+    fn pick_folder() -> u64 = "bloodmac_pick_folder";
+    fn pick_folder_byte(index: u64) -> u64 = "bloodmac_pick_folder_byte";
     fn nat_dns_ip() -> u64 = "bloodmac_nat_dns_ip";
     fn nat_buf_reset() = "bloodmac_nat_buf_reset";
     fn nat_buf_push(byte: u64) = "bloodmac_nat_buf_push";
@@ -61,6 +63,18 @@ priv fn stream_audio(samples: [u8]) needs { AudioHost } {
 priv const TITLE_HEIGHT: f32 = 36.0
 priv const MAX_CLICKS: u64 = 64
 
+@derive(Copy, Eq)
+priv enum ToolbarAction {
+    None,
+    TogglePause,
+    ToggleTurbo,
+    SaveState,
+    RestoreState,
+    Screenshot,
+    Paste,
+    HardReset,
+}
+
 @derive(Copy)
 priv struct Display {
     image: ui.ImageId,
@@ -70,11 +84,93 @@ priv struct Display {
     h: f32 = 684.0,
     left: f32 = 0.0,
     top: f32 = TITLE_HEIGHT,
+    show_bar: bool = false,
+    paused: bool = false,
+    turbo: bool = false,
+    pending: ToolbarAction = .None,
 }
 
-priv fn draw_display(d: Display, mut v: ui.View<u64>) {
-    v.col("display", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { top: TITLE_HEIGHT } }) { mut v =>
-        v.image("Macintosh Plus", ui.Size { w: d.w, h: d.h }, d.image)
+priv fn on_toolbar_action(mut d: Display, move msg: ToolbarAction, move cmds: ui.Cmds<ToolbarAction>) -> ui.Cmds<ToolbarAction> {
+    d.pending = msg
+    move cmds
+}
+
+priv fn draw_display(d: Display, mut v: ui.View<ToolbarAction>) {
+    if !d.show_bar {
+        v.col("display", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { top: TITLE_HEIGHT } }) { mut v =>
+            v.image("Macintosh Plus", ui.Size { w: d.w, h: d.h }, d.image)
+        }
+        return
+    }
+    let bar_bg = v.style(ui.Style.plain().with_bg(ui.Color.srgb(26, 27, 30, 1.0)))
+    let btn = v.style(ui.Style.plain()
+        .with_bg(ui.Color.srgb(48, 50, 56, 1.0))
+        .with_hover_bg(ui.Color.srgb(66, 70, 78, 1.0))
+        .with_pressed_bg(ui.Color.srgb(84, 88, 98, 1.0))
+        .with_color(ui.Color.srgb(235, 237, 240, 1.0))
+        .with_radius(6.0)
+        .with_pad_xy(8.0, 3.0)
+        .with_font(ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM }))
+    let btn_pause = v.style(ui.Style.plain()
+        .with_bg(if d.paused { ui.Color.srgb(190, 120, 24, 1.0) } else { ui.Color.srgb(48, 50, 56, 1.0) })
+        .with_hover_bg(if d.paused { ui.Color.srgb(212, 138, 36, 1.0) } else { ui.Color.srgb(66, 70, 78, 1.0) })
+        .with_pressed_bg(ui.Color.srgb(84, 88, 98, 1.0))
+        .with_color(ui.Color.srgb(245, 245, 248, 1.0))
+        .with_radius(6.0)
+        .with_pad_xy(8.0, 3.0)
+        .with_font(ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM }))
+    let btn_turbo = v.style(ui.Style.plain()
+        .with_bg(if d.turbo { ui.Color.srgb(44, 118, 210, 1.0) } else { ui.Color.srgb(48, 50, 56, 1.0) })
+        .with_hover_bg(if d.turbo { ui.Color.srgb(60, 136, 228, 1.0) } else { ui.Color.srgb(66, 70, 78, 1.0) })
+        .with_pressed_bg(ui.Color.srgb(84, 88, 98, 1.0))
+        .with_color(ui.Color.srgb(245, 245, 248, 1.0))
+        .with_radius(6.0)
+        .with_pad_xy(8.0, 3.0)
+        .with_font(ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM }))
+    let meta = v.style(ui.Style.plain()
+        .with_color(ui.Color.srgb(155, 160, 170, 1.0))
+        .with_font(ui.Font { size_pt: 11.0, face: ui.FACE_TABULAR_MONO }))
+    v.col("root", ui.Box { h: .Fill }) { mut v =>
+        v.row("bar", ui.Box {
+            h: .Fixed { pt: TITLE_HEIGHT },
+            align: .Center,
+            gap: 6.0,
+            style: bar_bg,
+            pad: ui.Insets { left: 82.0, right: 12.0 },
+        }) { mut v =>
+            v.button_styled("tb_pause", if d.paused { "Resume" } else { "Pause" }, btn_pause, .TogglePause)
+            v.button_styled("tb_turbo", if d.turbo { "Turbo ON" } else { "Turbo" }, btn_turbo, .ToggleTurbo)
+            v.button_styled("tb_save", "Save", btn, .SaveState)
+            v.button_styled("tb_load", "Restore", btn, .RestoreState)
+            v.button_styled("tb_shot", "Shot", btn, .Screenshot)
+            v.button_styled("tb_paste", "Paste", btn, .Paste)
+            v.button_styled("tb_reset", "Reset", btn, .HardReset)
+            v.spacer("tb_sp", .Fill, .Fixed { pt: 1.0 })
+            v.text("tb_res", "${d.guest_w}×${d.guest_h}", meta)
+        }
+        v.col("display", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.image("Macintosh Plus", ui.Size { w: d.w, h: d.h }, d.image)
+        }
+    }
+}
+
+priv fn queue_clipboard_paste(sh: ui.Window, mut paste_queue: Vec<u8>) needs { ui.WindowHost } {
+    paste_queue.clear()
+    if sh.clipboard_read() is .Some(text) {
+        let i: u64 = 0
+        let n = text.len()
+        while i < n && paste_queue.len() < 4096 {
+            let c = text.byte(i)
+            if c == 13 {
+                paste_queue.push(13)
+                if i + 1 < n && text.byte(i + 1) == 10 { i += 1 }
+            } else if c == 10 {
+                paste_queue.push(13)
+            } else if c == 9 || (c >= 32 && c <= 126) {
+                paste_queue.push(c)
+            }
+            i += 1
+        }
     }
 }
 
@@ -112,6 +208,7 @@ priv struct Pointer {
     buttons: Vec<Click>,
     hold: u64 = 0,
     settled: u64 = 0,
+    wait_frames: u64 = 0,
 }
 
 @derive(Copy)
@@ -317,23 +414,50 @@ impl WindowGuest for Se30Guest {
     fn tick_frame(mut g: Se30Guest, mut pointer: Pointer, frame: u64) fails { macplus.Fault, mac30.Fault } {
         if pointer.active {
             // Read MTemp ($082A/$0828) so ADB feedback reflects delivered packets immediately without 1-VBL overshoot.
-            let mx = mac30.instruction_word(g.cpu, g.bus, 0x82a, 2) ?? 0
-            let my = mac30.instruction_word(g.cpu, g.bus, 0x828, 2) ?? 0
-            let motion = pointer_motion(mut pointer, mx, my, 3)
+            let mx_raw = mac30.instruction_word(g.cpu, g.bus, 0x82a, 2) ?? 0
+            let my_raw = mac30.instruction_word(g.cpu, g.bus, 0x828, 2) ?? 0
+            let mx: u64 = if mx_raw >= 32768 { 0 } else { mx_raw }
+            let my: u64 = if my_raw >= 32768 { 0 } else { my_raw }
+            let is_fast_os = g.bus.model == .Quadra700 || g.bus.model == .Quadra650 || g.bus.model == .Quadra800 || g.bus.model == .IIfx || g.bus.model == .LCIII || g.bus.model == .ColorClassicII
+            let tx = if pointer.buttons.is_empty() { pointer.x } else { pointer.buttons[0].x }
+            let ty = if pointer.buttons.is_empty() { pointer.y } else { pointer.buttons[0].y }
+            let ex = if tx > mx { tx - mx } else { mx - tx }
+            let ey = if ty > my { ty - my } else { my - ty }
+            let eff_mx = if is_fast_os && ex <= 1 { tx } else { mx }
+            let eff_my = if is_fast_os && ey <= 1 { ty } else { my }
+            let motion = pointer_motion(mut pointer, eff_mx, eff_my, 3)
             if motion.button is .Some(down) {
                 g.bus.adb.button = down
                 g.bus.adb.mouse_pending = true
             }
-            let is_egret = g.bus.model == .ClassicII || g.bus.model == .IIsi || g.bus.model == .LCII || g.bus.model == .ColorClassic || g.bus.model == .LCIII || g.bus.model == .ColorClassicII || g.bus.model == .PowerBook140 || g.bus.model == .PowerBook170
-            let step_x = if is_egret {
-                if motion.x > 30 { 15 } else if motion.x > 1 { motion.x / 2 } else { motion.x }
-            } else { motion.x }
-            let step_y = if is_egret {
-                if motion.y > 30 { 15 } else if motion.y > 1 { motion.y / 2 } else { motion.y }
-            } else { motion.y }
-            g.bus.adb.dx += if motion.right { step_x.to_i64() } else { 0 - step_x.to_i64() }
-            g.bus.adb.dy += if motion.down { step_y.to_i64() } else { 0 - step_y.to_i64() }
-            if step_x != 0 || step_y != 0 { g.bus.adb.mouse_pending = true }
+            if is_fast_os {
+                // Mac OS 7.5–8.1 applies ~2–4x non-linear ADB mouse acceleration (up to 2px per
+                // 1-count step) with 1-frame MTemp latency. Pace updates at 30 Hz with a 1px
+                // deadband so the cursor glides straight to target with zero overshoot or jitter.
+                if pointer.wait_frames > 0 {
+                    pointer.wait_frames -= 1
+                } else if g.bus.adb.dx == 0 && g.bus.adb.dy == 0 {
+                    let sx: u64 = if ex <= 1 { 0 } else if ex <= 3 { 1 } else if ex <= 10 { 2 } else if ex / 4 > 24 { 24 } else { ex / 4 }
+                    let sy: u64 = if ey <= 1 { 0 } else if ey <= 3 { 1 } else if ey <= 10 { 2 } else if ey / 4 > 24 { 24 } else { ey / 4 }
+                    if sx != 0 || sy != 0 {
+                        g.bus.adb.dx = if tx > mx { sx.to_i64() } else { 0 - sx.to_i64() }
+                        g.bus.adb.dy = if ty > my { sy.to_i64() } else { 0 - sy.to_i64() }
+                        g.bus.adb.mouse_pending = true
+                        pointer.wait_frames = 1
+                    }
+                }
+            } else {
+                let is_egret = g.bus.model == .ClassicII || g.bus.model == .IIsi || g.bus.model == .LCII || g.bus.model == .ColorClassic || g.bus.model == .PowerBook140 || g.bus.model == .PowerBook170
+                let step_x = if is_egret {
+                    if motion.x > 30 { 15 } else if motion.x > 1 { motion.x / 2 } else { motion.x }
+                } else { motion.x }
+                let step_y = if is_egret {
+                    if motion.y > 30 { 15 } else if motion.y > 1 { motion.y / 2 } else { motion.y }
+                } else { motion.y }
+                g.bus.adb.dx += if motion.right { step_x.to_i64() } else { 0 - step_x.to_i64() }
+                g.bus.adb.dy += if motion.down { step_y.to_i64() } else { 0 - step_y.to_i64() }
+                if step_x != 0 || step_y != 0 { g.bus.adb.mouse_pending = true }
+            }
         }
         let end = frame * 260480
         mac30.run_until_cycle(mut g.cpu, mut g.bus, end)?
@@ -545,7 +669,7 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
     b.raster = Vec.filled(21888, 0)
     let c = macplus.reset(mut b)?
     if !opts.state_load_path.is_empty() {
-        let st = read_optional(opts.state_load_path, 33554432)
+        let st = read_optional(opts.state_load_path, 167772160)
         if !st.is_empty() {
             if !macplus.load_state(mut c, mut b, st) {
                 std.sys.Stdio.eprintln("failed to load save-state ${opts.state_load_path} (incompatible model, RAM, or version)")
@@ -568,13 +692,14 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
     }
     let has_cd = for m in opts.scsi_mounts.view_of() { if m.cdrom { break true } } else { false }
     let (serial_live, _) = if check.is_empty() { open_host_io(opts, false) } else { (false, false) }
-    let title = format_window_title(base_title, b.ram.len(), b.scsi.has_targets, has_cd, false, serial_live)
+    let ram_len = b.ram.len()
+    let title = format_window_title(base_title, ram_len, b.scsi.has_targets, has_cd, false, serial_live)
     let hd = b.drive.high_density
     let gw: u64 = if model == .PowerBook100 { 640 } else { 512 }
     let gh: u64 = if model == .PowerBook100 { 400 } else { 342 }
     let guest = CompactGuest { bus: move b, cpu: move c }
     let swaps = load_swap_disks(opts.swap_disks, model.has_superdrive(), model.disk_size())
-    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, gw, gh, swaps, serial_live, false, false, model.has_superdrive(), model.disk_size(), state_path)?
+    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, gw, gh, ram_len, swaps, serial_live, false, false, model.has_superdrive(), model.disk_size(), state_path)?
     if !opts.state_save_path.is_empty() {
         std.sys.Fs.write(opts.state_save_path, guest.save_snapshot())?
     }
@@ -660,7 +785,7 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
     }
     let c = mac30.reset(b)?
     if !opts.state_load_path.is_empty() {
-        let st = read_optional(opts.state_load_path, 33554432)
+        let st = read_optional(opts.state_load_path, 167772160)
         if !st.is_empty() {
             if !mac30.load_state(mut c, mut b, st) {
                 std.sys.Stdio.eprintln("failed to load save-state ${opts.state_load_path} (incompatible model, RAM, or version)")
@@ -700,10 +825,11 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
     if nat_live {
         std.sys.Stdio.eprintln("bloodmac ethernet NAT: guest 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3")
     }
-    let title = format_window_title(base_title, b.ram.len(), b.scsi.has_targets, has_cd, has_eth, serial_live)
+    let ram_len = b.ram.len()
+    let title = format_window_title(base_title, ram_len, b.scsi.has_targets, has_cd, has_eth, serial_live)
     let guest = Se30Guest { bus: move b, cpu: move c }
     let swaps = load_swap_disks(opts.swap_disks, model != .MacII, 819200)
-    let rc = play_window(mut guest, title, check, hd, false, true, gw, gh, swaps, serial_live, eth_live, nat_live, model != .MacII, 819200, state_path)?
+    let rc = play_window(mut guest, title, check, hd, false, true, gw, gh, ram_len, swaps, serial_live, eth_live, nat_live, model != .MacII, 819200, state_path)?
     if !opts.state_save_path.is_empty() {
         std.sys.Fs.write(opts.state_save_path, guest.save_snapshot())?
     }
@@ -737,7 +863,7 @@ priv fn load_swap_disks(paths: [str], superdrive: bool, base_size: u64) -> Vec<V
     out
 }
 
-priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64, swaps: [Vec<u8>], serial_live: bool, eth_live: bool, nat_live: bool, superdrive: bool, base_disk_size: u64, state_path: str) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64, ram_bytes: u64, swaps: [Vec<u8>], serial_live: bool, eth_live: bool, nat_live: bool, superdrive: bool, base_disk_size: u64, state_path: str) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let init_scale: f32 = if guest_w > 512 { 1.5 } else { 2.0 }
     let init_w = guest_w.to_f32() * init_scale
     let init_h = guest_h.to_f32() * init_scale
@@ -747,8 +873,8 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
     defer CursorHost.update(0.0, 0.0, 0.0, 0.0)
     defer AudioHost.close()
     defer HostIo.close()
-    let scene = ui.Scene.open<u64>(32, init_w, init_h + TITLE_HEIGHT)
-    let d = Display { image: ui.ImageId.none(), guest_w, guest_h, w: init_w, h: init_h }
+    let scene = ui.Scene.open<ToolbarAction>(64, init_w, init_h + TITLE_HEIGHT)
+    let d = Display { image: ui.ImageId.none(), guest_w, guest_h, w: init_w, h: init_h, show_bar: check.is_empty() }
     let rgba: Vec<u8> = Vec.filled(guest_w * guest_h * 4, 255)
     let audio_buf: Vec<u8> = []
     let events = Vec.filled(128, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
@@ -758,7 +884,9 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
     let hd_check = !check.is_empty() && high_density
     let early_check = !check.is_empty() && early
     let deadline = std.perf.now_ns()
-    let turbo = frame < 4400
+    let boot_turbo_end: u64 = if ram_bytes >= 67108864 { 9000 } else if ram_bytes >= 33554432 { 6400 } else { 4400 }
+    let boot_turbo = frame < boot_turbo_end
+    let turbo = boot_turbo
     let paused = false
     let win_w = init_w
     let win_h = init_h + TITLE_HEIGHT
@@ -783,7 +911,7 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
             if e.kind == 2 && e.a > 0 && e.b > 0 {
                 win_w = e.a.to_f32() / 16.0
                 win_h = e.b.to_f32() / 16.0
-                scene = ui.Scene.open<u64>(32, win_w, win_h)
+                scene = ui.Scene.open<ToolbarAction>(64, win_w, win_h)
                 let available = win_h - TITLE_HEIGHT
                 if available <= 0.0 { continue }
                 let gw = d.guest_w.to_f32()
@@ -796,6 +924,82 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
             }
             if !check.is_empty() { continue }
             if e.kind >= 3 && e.kind <= 5 {
+                let y_pt = e.b.to_f32() / 16.0
+                if y_pt < TITLE_HEIGHT && !p.pressed {
+                    d.paused = paused
+                    d.turbo = turbo
+                    let _ = sh.route_event_with(e, mut scene, mut d, draw_display, on_toolbar_action)
+                    if d.pending != .None {
+                        let act = d.pending
+                        d.pending = .None
+                        match act {
+                            .TogglePause => {
+                                paused = !paused
+                                guest.set_audio_capture(!paused && !turbo)
+                                let _ = sh.set_title(if paused { "$title [Paused]" } else if turbo { "$title [Turbo]" } else { title })
+                                deadline = std.perf.now_ns()
+                                std.sys.Stdio.eprintln(if paused { "paused Macintosh" } else { "resumed Macintosh" })
+                            },
+                            .ToggleTurbo => {
+                                boot_turbo = false
+                                turbo = !turbo
+                                guest.set_audio_capture(!paused && !turbo)
+                                let _ = sh.set_title(if paused { "$title [Paused]" } else if turbo { "$title [Turbo]" } else { title })
+                                deadline = std.perf.now_ns()
+                                std.sys.Stdio.eprintln(if turbo { "turbo speed ON" } else { "real-time speed ON" })
+                            },
+                            .SaveState => {
+                                let w = try std.sys.Fs.write(state_path, guest.save_snapshot())
+                                if w is .Ok(_) { std.sys.Stdio.eprintln("saved snapshot to $state_path") }
+                                else { std.sys.Stdio.eprintln("warning: failed to save snapshot to $state_path") }
+                            },
+                            .RestoreState => {
+                                let st = read_optional(state_path, 167772160)
+                                if !st.is_empty() && guest.load_snapshot(st) {
+                                    frame = guest.current_frame()
+                                    p.buttons.clear(); p.active = false; p.pressed = false
+                                    for code in 0..64 { guest.key(mut held, code, false) }
+                                    boot_turbo = frame < boot_turbo_end
+                                    turbo = boot_turbo
+                                    guest.set_audio_capture(!paused && !turbo)
+                                    let _ = sh.set_title(if paused { "$title [Paused]" } else if turbo { "$title [Turbo]" } else { title })
+                                    deadline = std.perf.now_ns()
+                                    std.sys.Stdio.eprintln("restored snapshot from $state_path")
+                                } else {
+                                    std.sys.Stdio.eprintln("warning: could not restore snapshot from $state_path")
+                                }
+                            },
+                            .Screenshot => {
+                                let cap = guest.capture()
+                                let ext = if cap.len() >= 2 && cap[0] == 80 && cap[1] == 54 { "ppm" } else { "pbm" }
+                                let shot_path = "bloodmac-shot-${frame}.${ext}"
+                                let w = try std.sys.Fs.write(shot_path, cap)
+                                if w is .Ok(_) { std.sys.Stdio.eprintln("saved screenshot to $shot_path") }
+                                else { std.sys.Stdio.eprintln("warning: failed to save screenshot to $shot_path") }
+                            },
+                            .Paste => {
+                                queue_clipboard_paste(sh, mut paste_queue)
+                                paste_pos = 0
+                                paste_phase = 0
+                            },
+                            .HardReset => {
+                                guest.hard_reset()?
+                                frame = 0
+                                p.buttons.clear(); p.active = false; p.pressed = false
+                                for code in 0..64 { guest.key(mut held, code, false) }
+                                paused = false
+                                boot_turbo = true
+                                turbo = true
+                                guest.set_audio_capture(false)
+                                let _ = sh.set_title("$title [Turbo]")
+                                deadline = std.perf.now_ns()
+                                std.sys.Stdio.eprintln("hard reset Macintosh")
+                            },
+                            .None => {},
+                        }
+                    }
+                    continue
+                }
                 pointer_event(mut p, d, e.kind, e.a, e.b)
             }
             if e.kind == 12 {
@@ -815,11 +1019,9 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                 }
                 // F11 (103) or Cmd+Shift+V (9 with mods 3) pastes host clipboard ASCII text into guest.
                 if e.kind == 7 && (e.b == 103 || (e.b == 9 && (e.mods & 3) == 3)) {
-                    let n = HostIo.paste_begin()
-                    paste_queue.clear()
+                    queue_clipboard_paste(sh, mut paste_queue)
                     paste_pos = 0
                     paste_phase = 0
-                    for pi in 0..n { paste_queue.push(HostIo.paste_byte(pi).to_u8()) }
                     continue
                 }
                 // F5 (96): save instant snapshot to state_path.
@@ -831,13 +1033,15 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                 }
                 // F9 (101): restore instant snapshot from state_path.
                 if e.kind == 7 && e.b == 101 {
-                    let st = read_optional(state_path, 33554432)
+                    let st = read_optional(state_path, 167772160)
                     if !st.is_empty() && guest.load_snapshot(st) {
                         frame = guest.current_frame()
                         p.buttons.clear(); p.active = false; p.pressed = false
                         for code in 0..64 { guest.key(mut held, code, false) }
-                        turbo = frame < 4400
-                        guest.set_audio_capture(!turbo)
+                        boot_turbo = frame < boot_turbo_end
+                        turbo = boot_turbo
+                        guest.set_audio_capture(!paused && !turbo)
+                        let _ = sh.set_title(if paused { "$title [Paused]" } else if turbo { "$title [Turbo]" } else { title })
                         deadline = std.perf.now_ns()
                         std.sys.Stdio.eprintln("restored snapshot from $state_path")
                     } else {
@@ -852,8 +1056,10 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                     p.buttons.clear(); p.active = false; p.pressed = false
                     for code in 0..64 { guest.key(mut held, code, false) }
                     paused = false
+                    boot_turbo = true
                     turbo = true
                     guest.set_audio_capture(false)
+                    let _ = sh.set_title("$title [Turbo]")
                     deadline = std.perf.now_ns()
                     std.sys.Stdio.eprintln("hard reset Macintosh")
                     continue
@@ -862,14 +1068,17 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                 if e.kind == 7 && (e.b == 97 || (e.b == 35 && (e.mods & 3) == 3)) {
                     paused = !paused
                     guest.set_audio_capture(!paused && !turbo)
+                    let _ = sh.set_title(if paused { "$title [Paused]" } else if turbo { "$title [Turbo]" } else { title })
                     deadline = std.perf.now_ns()
                     std.sys.Stdio.eprintln(if paused { "paused Macintosh" } else { "resumed Macintosh" })
                     continue
                 }
                 // F7 (98) or Cmd+Shift+T (17 with mods 3): toggle turbo (uncapped) vs real-time speed.
                 if e.kind == 7 && (e.b == 98 || (e.b == 17 && (e.mods & 3) == 3)) {
+                    boot_turbo = false
                     turbo = !turbo
                     guest.set_audio_capture(!paused && !turbo)
+                    let _ = sh.set_title(if paused { "$title [Paused]" } else if turbo { "$title [Turbo]" } else { title })
                     deadline = std.perf.now_ns()
                     std.sys.Stdio.eprintln(if turbo { "turbo speed ON" } else { "real-time speed ON" })
                     continue
@@ -898,6 +1107,11 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
         if std.perf.now_ns() < deadline && !turbo { continue }
         if !sh.is_open() { return 0 }
         if paused && check.is_empty() {
+            d.paused = paused
+            d.turbo = turbo
+            scene.invalidate()
+            let kind = scene.step_host_with(d, mut sh, draw_display)
+            let _ = sh.present(mut scene, kind, true)
             deadline = std.perf.now_ns() + 16000000
             continue
         }
@@ -1077,6 +1291,8 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
         guest.pixels(mut rgba)
         d.image = sh.replace_image(d.image, rgba, d.guest_w, d.guest_h)
         if d.image.is_none() { std.sys.Stdio.eprintln("Display upload failed"); return 2 }
+        d.paused = paused
+        d.turbo = turbo
         scene.invalidate()
         let kind = scene.step_host_with(d, mut sh, draw_display)
         let _ = sh.present(mut scene, kind, true)
@@ -1091,9 +1307,11 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
             std.sys.Fs.write("$check.bgra", pixels)?
             return 0
         }
-        if frame >= 4400 && check.is_empty() && turbo {
+        if boot_turbo && frame >= boot_turbo_end && check.is_empty() {
+            boot_turbo = false
             turbo = false
-            guest.set_audio_capture(true)
+            guest.set_audio_capture(!paused)
+            let _ = sh.set_title(if paused { "$title [Paused]" } else { title })
         }
         if !turbo && check.is_empty() {
             audio_buf.clear()

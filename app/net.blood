@@ -567,3 +567,83 @@ test "NatRouter answers ARP, DHCP DISCOVER/REQUEST, and ICMP Echo with valid che
     assert csum_finish(csum_add(pseudo_sum(0x5db8d822, NAT_GUEST_IP, 6, 24), synack.view_of(), 34, 24)) == 0
     assert synack[54] == 2 && synack[55] == 4 && rd16(synack.view_of(), 56) == 1460
 }
+
+test "End-to-end Quadra 800 SONIC DMA and IIci NuBus DP8390 exchange ARP, DHCP, and ICMP with NatRouter" {
+    // 1. Quadra 800 SONIC DP83932C <-> NatRouter end-to-end
+    let q = mac30.quadra800(Vec.filled(1048576, 0))?
+    q.overlay = false
+    let r = new_nat_router(true)
+    let qmac = q.sonic.mac
+    // Configure SONIC 32-bit mode, BRD, IMR = PKTRX | TXDN | LCD
+    mac30.write(mut q, 0x5000a000, 4, 0x0080)?
+    mac30.write(mut q, 0x5000a004, 4, 0x0020)?
+    mac30.write(mut q, 0x5000a008, 4, 0x1000)?
+    mac30.write(mut q, 0x5000a010, 4, 0x1600)?
+    // RRA buffer at 0x00020000 (4096 bytes) + 4 chained RX descriptors at 0x00012000..0x000120C0
+    mac30.write(mut q, 0x00011000, 4, 0x0000)?; mac30.write(mut q, 0x00011004, 4, 0x0002)?
+    mac30.write(mut q, 0x00011008, 4, 0x0800)?; mac30.write(mut q, 0x0001100c, 4, 0x0000)?
+    mac30.write(mut q, 0x5000a050, 4, 0x0001)?; mac30.write(mut q, 0x5000a054, 4, 0x1000)?
+    mac30.write(mut q, 0x5000a058, 4, 0x1020)?; mac30.write(mut q, 0x5000a05c, 4, 0x1000)?
+    mac30.write(mut q, 0x5000a060, 4, 0x1010)?; mac30.write(mut q, 0x5000a000, 4, 0x0100)?
+    for di in 0..4 {
+        let base = 0x00012000 + di * 0x40
+        let next = 0x2000 + ((di + 1) % 4) * 0x40
+        mac30.write(mut q, base + 0x14, 4, next)?
+        mac30.write(mut q, base + 0x18, 4, 0xffff)?
+    }
+    mac30.write(mut q, 0x5000a034, 4, 0x0001)?; mac30.write(mut q, 0x5000a038, 4, 0x2000)?
+    mac30.write(mut q, 0x5000a000, 4, 0x0008)? // RXEN
+    mac30.write(mut q, 0x50f03c00, 1, 0x82)?   // VIA2 IER |= CA1 (Slot 9 SONIC IRQ)
+    // Build guest DHCP DISCOVER in RAM at 0x00030000 and transmit via SONIC TX descriptor 0x00013000
+    let dp: Vec<u8> = Vec.filled(260, 0)
+    dp[0] = 1; dp[1] = 1; dp[2] = 6; wr32(mut dp, 4, 0xdeadbeef)
+    for i in 0..6 { dp[28 + i] = qmac[i] }
+    dp[236] = 99; dp[237] = 130; dp[238] = 83; dp[239] = 99
+    dp[240] = 53; dp[241] = 1; dp[242] = 1; dp[243] = 255
+    let disc = build_udp_frame(mut r, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 0, 68, 0xffffffff, 67, dp.view_of())
+    for i in 0..6 { disc[6 + i] = qmac[i] }
+    for i in 0..disc.len() { q.ram[0x30000 + i] = disc[i] }
+    mac30.write(mut q, 0x00013000, 4, 0)?; mac30.write(mut q, 0x00013004, 4, 0)?
+    mac30.write(mut q, 0x00013008, 4, disc.len())?; mac30.write(mut q, 0x0001300c, 4, 1)?
+    mac30.write(mut q, 0x00013010, 4, 0x0000)?; mac30.write(mut q, 0x00013014, 4, 0x0003)?
+    mac30.write(mut q, 0x00013018, 4, disc.len())?; mac30.write(mut q, 0x0001301c, 4, 1)?
+    mac30.write(mut q, 0x5000a018, 4, 0x0001)?; mac30.write(mut q, 0x5000a01c, 4, 0x3000)?
+    mac30.write(mut q, 0x5000a000, 4, 0x0002)? // TXP
+    let q_tx = mac30.sonic_take_tx(mut q.sonic)
+    assert q_tx.len() == 1
+    let offer = nat_handle_local(mut r, q_tx[0].view_of())
+    assert offer is .Some(_)
+    if offer is .Some(rep) {
+        assert mac30.sonic_push_rx(mut q.sonic, rep.view_of())
+        assert mac30.interrupt_level(mut q) == 2
+        assert mac30.read(q, 0x00012018, 4)? == 0 // RX descriptor handed to driver
+        let rx_ptr = (mac30.read(q, 0x0001200c, 4)? << 16) | mac30.read(q, 0x00012008, 4)?
+        assert q.ram[rx_ptr + 42] == 2 && rd32(q.ram.view_of(), rx_ptr + 42 + 16) == NAT_GUEST_IP
+    }
+    // 2. NuBus DP8390 (Macintosh IIci) <-> NatRouter ARP round-trip
+    let ci = mac30.iici(Vec.filled(524288, 0))?
+    ci.overlay = false
+    mac30.enable_ethernet(mut ci.eth)
+    mac30.write(mut ci, 0xfa0e0000, 1, 0x21)?; mac30.write(mut ci, 0xfa0e0004, 1, 0x06)?
+    mac30.write(mut ci, 0xfa0e0008, 1, 0x10)?; mac30.write(mut ci, 0xfa0e000c, 1, 0x06)?
+    mac30.write(mut ci, 0xfa0e0030, 1, 0x04)?; mac30.write(mut ci, 0xfa0e0034, 1, 0x00)?
+    mac30.write(mut ci, 0xfa0e003c, 1, 0x03)?; mac30.write(mut ci, 0xfa0e0000, 1, 0x61)?
+    for i in 0..6 { mac30.write(mut ci, 0xfa0e0004 + i * 4, 1, ci.eth.mac[i].to_u64())? }
+    mac30.write(mut ci, 0xfa0e001c, 1, 0x06)?; mac30.write(mut ci, 0xfa0e0000, 1, 0x22)?
+    let arp: Vec<u8> = Vec.filled(60, 0)
+    for i in 0..6 { arp[i] = 0xff; arp[6 + i] = ci.eth.mac[i]; arp[22 + i] = ci.eth.mac[i] }
+    arp[12] = 0x08; arp[13] = 0x06; wr16(mut arp, 14, 1); wr16(mut arp, 16, 0x0800)
+    arp[18] = 6; arp[19] = 4; wr16(mut arp, 20, 1); wr32(mut arp, 28, NAT_GUEST_IP); wr32(mut arp, 38, NAT_GW_IP)
+    for i in 0..60 { mac30.write(mut ci, 0xfa000000 + i, 1, arp[i].to_u64())? }
+    mac30.write(mut ci, 0xfa0e0010, 1, 0x00)?; mac30.write(mut ci, 0xfa0e0014, 1, 60)?
+    mac30.write(mut ci, 0xfa0e0018, 1, 0x00)?; mac30.write(mut ci, 0xfa0e0000, 1, 0x26)?
+    let ci_tx = mac30.eth_take_tx(mut ci.eth)
+    assert ci_tx.len() == 1
+    let arp_rep = nat_handle_local(mut r, ci_tx[0].view_of())
+    assert arp_rep is .Some(_)
+    if arp_rep is .Some(rep) {
+        assert mac30.eth_push_rx(mut ci.eth, rep.view_of())
+        assert mac30.read(ci, 0xfa000604 + 20, 2)? == 2 // ARP reply in DP8390 RX ring!
+        assert mac30.read(ci, 0xfa000604 + 22, 1)? == 0x52 && mac30.read(ci, 0xfa000604 + 27, 1)? == 0x02
+    }
+}

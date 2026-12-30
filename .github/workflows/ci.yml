@@ -8,12 +8,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: python3 scripts/source.py --archive
-      - uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d
+      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211
       - run: |
           blood pkg fetch
           blood --frozen check
           blood --frozen lint
           blood --frozen test --release
           sh scripts/build.sh
-          test "$(target/bloodmac --version)" = "bloodmac 0.1.8"
+          test "$(target/bloodmac --version)" = "bloodmac 0.2.2"
           python3 tools/conformance.py

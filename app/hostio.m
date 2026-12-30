@@ -31,9 +31,6 @@ static uint32_t g_eth_tx_len = 0;
 static uint8_t g_eth_rx[1536];
 static uint32_t g_eth_rx_len = 0;
 
-static uint8_t g_paste_buf[4096];
-static uint32_t g_paste_len = 0;
-
 #define SHARE_MAX_FILES 200
 #define SHARE_MAX_RSRC  (4 * 1024 * 1024)
 static char g_share_dir[4096];
@@ -42,6 +39,11 @@ static char g_share_names[SHARE_MAX_FILES][256];
 static uint32_t g_share_count = 0;
 static uint8_t *g_share_rsrc = NULL;
 static uint32_t g_share_rsrc_len = 0;
+
+static char g_pick_init[4096];
+static uint32_t g_pick_init_len = 0;
+static uint8_t g_pick_out[4096];
+static uint32_t g_pick_out_len = 0;
 
 #define NAT_MAX_SOCKS 16
 static int g_nat_udp[NAT_MAX_SOCKS] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
@@ -207,34 +209,6 @@ uint64_t bloodmac_eth_rx_byte(uint64_t index) {
     return 0;
 }
 
-uint64_t bloodmac_paste_begin(void) {
-    g_paste_len = 0;
-    @autoreleasepool {
-        NSString *text = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
-        if (text == nil) return 0;
-        const char *utf8 = [text UTF8String];
-        if (utf8 == NULL) return 0;
-        size_t len = strlen(utf8);
-        for (size_t i = 0; i < len && g_paste_len < sizeof(g_paste_buf); i++) {
-            uint8_t c = (uint8_t)utf8[i];
-            if (c == '\r') {
-                g_paste_buf[g_paste_len++] = '\r';
-                if (i + 1 < len && utf8[i + 1] == '\n') i++;
-            } else if (c == '\n') {
-                g_paste_buf[g_paste_len++] = '\r';
-            } else if (c == '\t' || (c >= 0x20 && c <= 0x7e)) {
-                g_paste_buf[g_paste_len++] = c;
-            }
-        }
-    }
-    return (uint64_t)g_paste_len;
-}
-
-uint64_t bloodmac_paste_byte(uint64_t index) {
-    if (index < g_paste_len) return (uint64_t)g_paste_buf[index];
-    return 0;
-}
-
 static int cmp_share_names(const void *a, const void *b) {
     return strcmp((const char *)a, (const char *)b);
 }
@@ -313,6 +287,56 @@ uint64_t bloodmac_share_load_rsrc(uint64_t index) {
 
 uint64_t bloodmac_share_rsrc_byte(uint64_t pos) {
     if (g_share_rsrc && pos < g_share_rsrc_len) return (uint64_t)g_share_rsrc[pos];
+    return 0;
+}
+
+void bloodmac_pick_folder_init_reset(void) {
+    g_pick_init_len = 0;
+    g_pick_init[0] = '\0';
+}
+
+void bloodmac_pick_folder_init_byte(uint64_t byte) {
+    if (g_pick_init_len + 1 < sizeof(g_pick_init) && byte != 0 && byte < 256) {
+        g_pick_init[g_pick_init_len++] = (char)byte;
+        g_pick_init[g_pick_init_len] = '\0';
+    }
+}
+
+uint64_t bloodmac_pick_folder(void) {
+    g_pick_out_len = 0;
+    if (![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseFiles = NO;
+        panel.canChooseDirectories = YES;
+        panel.allowsMultipleSelection = NO;
+        panel.canCreateDirectories = NO;
+        panel.title = @"Choose Bloodmac ROM & Disk Folder";
+        panel.prompt = @"Choose Folder";
+        if (g_pick_init_len > 0) {
+            NSString *dir = [[NSString alloc] initWithBytes:g_pick_init
+                                                     length:g_pick_init_len
+                                                   encoding:NSUTF8StringEncoding];
+            if (dir != nil) {
+                panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+            }
+        }
+        if ([panel runModal] == NSModalResponseOK && panel.URL != nil && panel.URL.path != nil) {
+            const char *utf8 = [panel.URL.path UTF8String];
+            if (utf8 != NULL) {
+                size_t len = strlen(utf8);
+                if (len > 0 && len < sizeof(g_pick_out)) {
+                    memcpy(g_pick_out, utf8, len);
+                    g_pick_out_len = (uint32_t)len;
+                }
+            }
+        }
+    }
+    return (uint64_t)g_pick_out_len;
+}
+
+uint64_t bloodmac_pick_folder_byte(uint64_t index) {
+    if (index < g_pick_out_len) return (uint64_t)g_pick_out[index];
     return 0;
 }
 
@@ -464,7 +488,6 @@ void bloodmac_hostio_close(void) {
     g_nat_rx_len = 0;
     g_eth_tx_len = 0;
     g_eth_rx_len = 0;
-    g_paste_len = 0;
     if (g_share_rsrc) { free(g_share_rsrc); g_share_rsrc = NULL; }
     g_share_rsrc_len = 0;
     g_share_count = 0;

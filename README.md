@@ -167,18 +167,25 @@ II/IIx/IIcx/IIci/IIsi/IIfx and onboard DP83932C SONIC DMA on Quadra
 700/650/800 with optional `127.0.0.1` UDP packet bridge), and `--eth-nat`
 (zero-setup user-mode Ethernet NAT router: ARP, BOOTP/DHCP assigning
 `10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`, ICMP ping, UDP/DNS proxy,
-and TCP NAT proxy — no root or tun/tap required). In the interactive window,
-press `F5` / `F9` to quick-save / quick-restore snapshots, `F6` / `Cmd+Shift+P`
-to pause or resume emulation, `F7` / `Cmd+Shift+T` to toggle turbo vs real-time
-speed, `F8` / `Cmd+Shift+S` to save an instant `.ppm`/`.pbm` screenshot,
-`Cmd+Shift+R` for a hard reset (preserving PRAM and mounted disks), `F11` or
-`Cmd+Shift+V` to paste host clipboard ASCII text into the guest, or drag and
-drop a raw or Disk Copy 4.2 (`.image`) floppy file onto the window to insert it
-immediately; guest resolution changes dynamically resize the display buffer.
+and TCP NAT proxy — no root or tun/tap required). In the interactive window, a
+live macOS toolbar in the top strip provides one-click buttons (and hotkeys)
+for Pause/Resume (`F6` / `Cmd+Shift+P`), Turbo vs real-time speed (`F7` /
+`Cmd+Shift+T`), quick-save / quick-restore snapshots (`F5` / `F9`), instant
+`.ppm`/`.pbm` screenshot capture (`F8` / `Cmd+Shift+S`), host clipboard ASCII
+paste (`F11` / `Cmd+Shift+V`, via native `ui.Window` clipboard), and hard reset
+(`Cmd+Shift+R`, preserving PRAM and mounted disks), plus a live resolution
+badge and dynamic `[Paused]`/`[Turbo]` window title. Drag and drop a raw or
+Disk Copy 4.2 (`.image`) floppy file onto the window to insert it immediately;
+guest resolution changes dynamically resize the display buffer. Run
+`./target/bloodmac launch` (or double-click `play.command`) to open the native
+macOS Machine Launcher, which auto-discovers ROMs and boot disks in
+`~/Library/Caches/bloodmac` (or `$BLOODMAC_MEDIA`) across all 25 classic Macs
+and remembers your last-used machine, RAM, monitor, NAT, and share-folder
+configuration.
 
-Use Blood 0.0.26 on Apple Silicon with macOS 15+ and Clang 16+.
+Use Blood 0.0.28 on Apple Silicon with macOS 15+ and Clang 16+.
 `blood pkg fetch` installs the locked dependencies before the frozen build.
-If a newer launcher rejects the workspace pin, set `BLOOD_TOOLCHAIN=0.0.26`
+If a newer launcher rejects the workspace pin, set `BLOOD_TOOLCHAIN=0.0.28`
 to use the pinned toolchain explicitly.
 Startup runs accelerated for 4,400 guest frames, then targets the Mac
 refresh rate with live CoreAudio output (`app/audio.m`) honoring guest VIA and

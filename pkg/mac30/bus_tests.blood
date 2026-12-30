@@ -767,3 +767,38 @@ test "Quadra SONIC DP83932C DMA: LCAM, RRRA, multi-fragment TXP, RX ring + VIA2 
     assert read(b, 0x00012004, 4)? == 64 && read(b, 0x00012018, 4)? == 0 // len=60+4 FCS, in_use=0
     assert b.ram[0x20000] == 0x02 && b.ram[0x2000e] == 0x45
 }
+
+test "Quadra 800 EASC stereo FIFO audio, volume attenuation, and VIA2 CB1 Level 2 IRQ" {
+    let b = quadra800(Vec.filled(1048576, 0))?
+    b.overlay = false
+    b.sound.capture_audio = true
+    write(mut b, 0x50014801, 1, 1)?    // FIFO mode
+    write(mut b, 0x50014802, 1, 2)?    // Stereo enabled
+    write(mut b, 0x50014803, 1, 0x80)? // Clear FIFOs
+    write(mut b, 0x50014806, 1, 0xe0)? // Max volume (7 << 5)
+    // Fill 520 samples in FIFO A (200) and FIFO B (100) -> stereo mix = 150 (leaves >512 even after bus-write cycles).
+    for _ in 0..520 {
+        write(mut b, 0x50014000, 1, 200)?
+        write(mut b, 0x50014400, 1, 100)?
+    }
+    b.sound.audio.clear()
+    write(mut b, 0x50f03c00, 1, 0x90)? // VIA2 IER |= CB1 (ASC/EASC IRQ)
+    assert interrupt_level(mut b) == 0
+    // Drain 5 samples -> crosses 512 half-empty threshold and fires VIA2 CB1 Level 2 IRQ!
+    b.cycles += 5 * 704
+    assert interrupt_level(mut b) == 2
+    assert b.sound.audio.len() == 5 && b.sound.audio[0] == 150 && b.sound.audio[4] == 150
+    // Reading 0x50014804 acknowledges EASC IRQ and clears VIA2 CB1 flag.
+    let flags = read_data(mut b, 0x50014804, 1)?
+    assert (flags & 0x05) == 0x05 // both A and B <= 512
+    assert interrupt_level(mut b) == 0
+}
+
+test "Quadra 800 128 MiB RAM supports full 0x00000000..0x07FFFFFF address space and open-bus above" {
+    let b = quadra800(Vec.filled(1048576, 0))?
+    b.overlay = false
+    assert set_ram(mut b, 134217728) && b.ram.len() == 134217728
+    write(mut b, 0x07fffffc, 4, 0xcafebabe)?
+    assert read(b, 0x07fffffc, 4)? == 0xcafebabe
+    assert read(b, 0x08000000, 4)? == 0xffffffff
+}

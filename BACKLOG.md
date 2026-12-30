@@ -1,6 +1,6 @@
 # Bloodmac backlog
 
-Bloodmac `0.2.1` covers **25 classic 68k Macs** across 1984–1993 (128K through
+Bloodmac `0.2.2` covers **25 classic 68k Macs** across 1984–1993 (128K through
 Color Classic II, PowerBook 100/140/170, Macintosh IIfx, and **Quadra 700 / 650 /
 800**; System 1.0 through **Mac OS 8.1**, up to 128 MiB RAM and 24-bit Millions
 of Colors; see [ROADMAP.md](ROADMAP.md)). Upcoming work is organized by track:
@@ -37,7 +37,7 @@ of Colors; see [ROADMAP.md](ROADMAP.md)). Upcoming work is organized by track:
   verify 68040 FPU/FPSP edge cases, profile Mac OS 8.1 hot paths, and calibrate
   cycle timing against physical hardware traces.
 
-## Track 5 (complete) — Daily-driver Usability & File Sharing
+## Track 5 (complete) — Daily-driver Usability, Native Launcher & File Sharing
 
 - [x] **Host folder → Mac disk (`--share-dir PATH`)** — clean-room `caps: []`
   HFS (Mac OS Standard) volume synthesizer (`pkg/macplus/hfs.blood`) with
@@ -45,10 +45,13 @@ of Colors; see [ROADMAP.md](ROADMAP.md)). Upcoming work is organized by track:
   (`..namedfork/rsrc`) support + `.BloodSCSI` `dNeedTime`/`accRun` auto-mount
   so `"Bloodmac Share"` appears directly on System 6, System 7.5.3, and Mac OS
   8.1 desktops without disk-image tools.
-- [x] **Interactive UX upgrades** — dynamic runtime display resizing when the
-  guest changes resolution/monitor mode, pause/resume (`F6` / `Cmd+Shift+P`),
-  turbo-speed toggle (`F7` / `Cmd+Shift+T`), and instant screenshot capture
-  (`F8` / `Cmd+Shift+S`).
+- [x] **Native macOS Launcher & Interactive Toolbar** — two-pane `pkg/ui`
+  machine launcher (`./target/bloodmac launch`, `play.command`) with 25-model
+  ROM/disk auto-discovery and saved `launcher.cfg` profiles, live 36pt window
+  toolbar (`Pause`, `Turbo`, `Save`, `Restore`, `Shot`, `Paste`, `Reset`,
+  resolution badge), native `ui.Window.clipboard_read` & `set_title`, dynamic
+  runtime display resizing, and verified Quadra EASC stereo FIFO + SONIC/NAT
+  end-to-end integration tests on Blood `0.0.28`.
 
 ## Track 6 (complete) — Live Quadra SONIC Networking & Built-in NAT Bridge
 

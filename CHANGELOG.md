@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.2.2
+
+- Upgrade workspace toolchain, `package.lock`, and CI to **Blood `0.0.28`**,
+  replace custom Objective-C pasteboard FFI (`bloodmac_paste_*`) with native
+  `ui.Window.clipboard_read()`, wire `ui.Window.set_title()` live
+  `[Paused]`/`[Turbo]` window titles (fixing post-boot manual Turbo toggle),
+  and remove unused `macplus.eject_scsi_at` (`0` lint findings, `0` dead
+  definitions).
+- Add **native macOS Machine Launcher** (`app/launcher.blood`,
+  `./target/bloodmac launch`, now also invoked by `play.command`): two-pane
+  `pkg/ui` picker across all 25 classic Macs with a native macOS **Choose
+  Folder…** (`NSOpenPanel`) ROM/disk folder picker, dynamic `.dsk`/`.img`/
+  `.image`/`.hfv`/`.hda` discovery, RAM/monitor/boot-disk/NAT/share-folder/
+  snapshot selectors, keyboard navigation, and persistent `launcher.cfg`
+  preferences.
+- Add **live interactive toolbar** in the emulator window's 36-point top strip
+  (`Pause`/`Resume`, `Turbo`, `Save`, `Restore`, `Shot`, `Paste`, `Reset`, and
+  live resolution badge) routed via `ui.Window.route_event_with` without
+  altering automated `ui-test` screenshot geometry.
+- Calibrate **Mac OS 7.5–8.1 ADB cursor tracking** on Quadra 700/650/800,
+  IIfx, LC III, and Color Classic II (30 Hz critically damped, non-stacking
+  controller with 1px deadband eliminating cursor orbit under Mac OS 8.1
+  acceleration).
+- Support **64/128 MiB RAM** end-to-end in interactive mode: scale `boot_turbo`
+  past the Quadra 128 MiB ROM memory test, raise snapshot read limits to
+  160 MiB, and key launcher auto-snapshots by RAM size (`${id}-${ram}m.state`).
+- Add end-to-end integration tests for **Quadra 800 SONIC DMA ↔ `NatRouter`**
+  DHCP + VIA2 Slot 9 IRQ, **IIci NuBus DP8390 ↔ `NatRouter`** ARP, **Quadra 800
+  128 MiB RAM**, and **Quadra 800 EASC stereo FIFO audio** + VIA2 CB1 IRQ.
+
 ## 0.2.1
 
 - Add **host folder → Mac desktop sharing (`--share-dir DIR`)**: clean-room

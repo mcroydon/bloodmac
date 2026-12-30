@@ -235,16 +235,6 @@ pub fn mount_scsi_cdrom_at(mut s: Scsi, id: u64, data: [u8]) {
     scsi_reset_bus(mut s)
 }
 
-pub fn eject_scsi_at(mut s: Scsi, id: u64) {
-    if id >= s.targets.len() { return }
-    s.targets[id] = ScsiTarget {}
-    let any = for i in 0..s.targets.len() {
-        if s.targets[i].kind != .None && !s.targets[i].data.is_empty() { break true }
-    } else { false }
-    s.has_targets = any
-    if s.selected_id == id { scsi_reset_bus(mut s) }
-}
-
 pub fn export_scsi_overlay_at(s: Scsi, id: u64, base: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     if id >= s.targets.len() || s.targets[id].kind != .Disk { return out }
