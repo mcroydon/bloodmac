@@ -1,0 +1,607 @@
+namespace macplus
+
+// Clean-room Apple Power Manager (M50753 PMU v1/v2) HLE for PowerBook 100, 140, and 170.
+// Communicates over an 8-bit bidirectional VIA port with active-low PMREQ (host -> PMU),
+// active-low PMACK (PMU -> host), and VIA1 CB1 interrupt (PMINT/).
+// Protocol reference: NetBSD sys/arch/mac68k/dev/pm_direct.c and MAME macprtb/macpwrbk030.
+
+pub struct Pmu {
+    enabled: bool = false,
+    is_pb100: bool = false,
+    pram: [u8; 256] = [0; 256],
+    ram: [u8; 256] = [0; 256],
+    seconds: u64 = 0x83da4f80,
+    last_sec_cycle: u64 = 0,
+    cycles_per_sec: u64 = 15667200,
+    power_ctrl: u64 = 0x7f,
+    brightness: u64 = 0x7f,
+    contrast: u64 = 0x40,
+    int_mask: u64 = 0xff,
+    from_via: u64 = 0,
+    to_via: u64 = 0,
+    req: bool = true,
+    ack: bool = true,
+    phase: u64 = 0, // 0=idle, 1=expect_len, 2=expect_data, 3=reply_wait, 4=sending_reply
+    ack_seen_high: bool = false,
+    cmd: u64 = 0,
+    rx: [u8; 32] = [0; 32],
+    rx_len: u64 = 0,
+    rx_expected: u64 = 0,
+    tx: [u8; 32] = [0; 32],
+    tx_len: u64 = 0,
+    tx_pos: u64 = 0,
+    reply_due: u64 = 0,
+    irq_pending: bool = false,
+    int_buf: [u8; 16] = [0; 16],
+    int_len: u64 = 0,
+    adb_due: u64 = 0,
+    pending_adb_irq: bool = false,
+    autopoll: bool = false,
+    autopoll_addr: u64 = 2,
+    poll_due: u64 = 0,
+    kbd_addr: u64 = 2,
+    kbd_handler: u64 = 2,
+    mouse_addr: u64 = 3,
+    mouse_handler: u64 = 1,
+    transactions: u64 = 0,
+}
+
+pub fn new_pmu(is_pb100: bool, cycles_per_sec: u64) -> Pmu {
+    let p = Pmu {
+        enabled: true,
+        is_pb100,
+        cycles_per_sec,
+        to_via: if is_pb100 { 0xff } else { 0 },
+    }
+    p.ram[0x25] = 0x5b
+    p.ram[0xe2] = 0x08 // M50753 Port 1: charger power connected
+    p.ram[0xee] = if is_pb100 { 0x20 } else { 0x30 } // M50753 IN port: normal boot (bit 5 = 1, no Target Disk Mode)
+    p
+}
+
+pub fn pmu_load_pram(mut p: Pmu, data: [u8]) {
+    let n = if data.len() < 256 { data.len() } else { 256 }
+    for i in 0..n { p.pram[i] = data[i] }
+}
+
+pub fn pmu_save_pram(p: Pmu) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(256, 0)
+    for i in 0..256 { out[i] = p.pram[i] }
+    out
+}
+
+priv fn pmu_push_tx(mut p: Pmu, byte: u64) {
+    if p.tx_len < 32 {
+        p.tx[p.tx_len] = (byte & 255).to_u8()
+        p.tx_len += 1
+    }
+}
+
+priv fn pmu_sync_clock(mut p: Pmu, now: u64) {
+    if p.cycles_per_sec == 0 { return }
+    if now > p.last_sec_cycle {
+        let secs = (now - p.last_sec_cycle) / p.cycles_per_sec
+        if secs > 0 {
+            p.seconds = (p.seconds + secs) & 0xffffffff
+            p.last_sec_cycle += secs * p.cycles_per_sec
+        }
+    }
+}
+
+priv fn pmu_set_int(mut p: Pmu, flag: u64, adb_cmd: u64, d0: u64, d1: u64, count: u64, now: u64) {
+    p.int_buf[0] = (flag & 255).to_u8()
+    p.int_len = 1
+    if count >= 1 {
+        p.int_buf[1] = (adb_cmd & 255).to_u8()
+        p.int_len = 2
+    }
+    if count >= 2 {
+        p.int_buf[2] = (d0 & 255).to_u8()
+        p.int_len = 3
+    }
+    if count >= 3 {
+        p.int_buf[3] = (d1 & 255).to_u8()
+        p.int_len = 4
+    }
+    p.pending_adb_irq = true
+    p.adb_due = now + 200
+}
+
+priv fn pmu_adb_cmd(mut p: Pmu, mut adb: Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    if p.rx_len < 1 { return }
+    let adb_cmd = p.rx[0].to_u64()
+    let flags: u64 = if p.rx_len >= 2 { p.rx[1].to_u64() } else { 0 }
+    let data_len: u64 = if p.rx_len >= 3 { p.rx[2].to_u64() } else { 0 }
+    let addr = (adb_cmd >> 4) & 15
+    let op = (adb_cmd >> 2) & 3
+    let reg = adb_cmd & 3
+
+    // Bit 2 of flags (0x04) enables autopoll on the target device (PB1xx).
+    if (flags & 4) != 0 {
+        p.autopoll = true
+        p.autopoll_addr = addr
+        p.poll_due = now + 170000
+        return
+    }
+    // Bit 1 of flags (0x02) disables autopoll.
+    if (flags & 2) != 0 {
+        p.autopoll = false
+        p.poll_due = 0
+    }
+
+    if adb_cmd == 0 {
+        // ADB SendReset
+        p.kbd_addr = 2
+        p.kbd_handler = 2
+        p.mouse_addr = 3
+        p.mouse_handler = 1
+        adb.dx = 0
+        adb.dy = 0
+        adb.button = false
+        adb.mouse_pending = false
+        key_index = keys.len()
+        pmu_set_int(mut p, 0x10, adb_cmd, 0, 0, 1, now)
+        return
+    }
+    if op == 0 {
+        // Flush
+        pmu_set_int(mut p, 0x10, adb_cmd, 0, 0, 1, now)
+        return
+    }
+    if op == 2 {
+        // Listen
+        if reg == 3 && data_len >= 2 && p.rx_len >= 5 {
+            let next_addr = p.rx[3].to_u64() & 15
+            let next_handler = p.rx[4].to_u64()
+            if addr == p.kbd_addr {
+                if next_handler == 0xfe { p.kbd_addr = next_addr }
+                else if next_handler != 0 && next_handler != 0xff { p.kbd_handler = next_handler }
+            } else if addr == p.mouse_addr {
+                if next_handler == 0xfe { p.mouse_addr = next_addr }
+                else if next_handler != 0 && next_handler != 0xff { p.mouse_handler = next_handler }
+            }
+        }
+        pmu_set_int(mut p, 0x10, adb_cmd, 0, 0, 1, now)
+        return
+    }
+    if op == 3 {
+        // Talk
+        if addr == p.kbd_addr {
+            if reg == 3 {
+                pmu_set_int(mut p, 0x10, adb_cmd, 0x60 | p.kbd_addr, p.kbd_handler, 3, now)
+                return
+            }
+            if reg == 2 {
+                pmu_set_int(mut p, 0x10, adb_cmd, 255, 255, 3, now)
+                return
+            }
+            if reg == 0 && key_index < keys.len() {
+                let first = keys[key_index].to_u64()
+                key_index += 1
+                let second: u64 = if key_index < keys.len() {
+                    let k = keys[key_index].to_u64()
+                    key_index += 1
+                    k
+                } else { 0xff }
+                if key_index >= keys.len() { keys.clear(); key_index = 0 }
+                pmu_set_int(mut p, 0x10, adb_cmd, first, second, 3, now)
+                return
+            }
+        } else if addr == p.mouse_addr {
+            if reg == 3 {
+                pmu_set_int(mut p, 0x10, adb_cmd, 0x60 | p.mouse_addr, p.mouse_handler, 3, now)
+                return
+            }
+            if reg == 0 && adb.mouse_pending {
+                let dx = if adb.dx > 15 { 15 } else if adb.dx < -15 { -15 } else { adb.dx }
+                let dy = if adb.dy > 15 { 15 } else if adb.dy < -15 { -15 } else { adb.dy }
+                adb.dx -= dx
+                adb.dy -= dy
+                if adb.dx == 0 && adb.dy == 0 { adb.mouse_pending = false }
+                let b0: u64 = (if adb.button { 0 } else { 128 }) | ((dy & 127).to_u64())
+                let b1: u64 = 128 | ((dx & 127).to_u64())
+                pmu_set_int(mut p, 0x10, adb_cmd, b0, b1, 3, now)
+                return
+            }
+        }
+        // No response / timeout: flag 0x10 + adb_cmd with 0 data bytes.
+        pmu_set_int(mut p, 0x10, adb_cmd, 0, 0, 1, now)
+    }
+}
+
+priv fn pmu_execute(mut p: Pmu, mut adb: Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    pmu_sync_clock(mut p, now)
+    p.transactions += 1
+    p.tx_len = 0
+    p.tx_pos = 0
+    let cmd = p.cmd
+    let has_reply = (cmd & 0x08) != 0
+
+    // All PB1xx replies start with [status/cmd, length, data...].
+    if has_reply {
+        pmu_push_tx(mut p, 0)
+        pmu_push_tx(mut p, 0) // placeholder for length
+    }
+
+    match cmd {
+        // Power control
+        0x10 | 0x11 => {
+            if p.rx_len >= 1 {
+                let v = p.rx[0].to_u64()
+                if (v & 0x80) != 0 { p.power_ctrl |= v & 0x7f }
+                else { p.power_ctrl &= 0x7f ^ (v & 0x7f) }
+            }
+        },
+        0x18 | 0x19 => {
+            pmu_push_tx(mut p, p.power_ctrl)
+        },
+        // ADB command
+        0x20 => {
+            pmu_adb_cmd(mut p, mut adb, mut keys, mut key_index, now)
+        },
+        0x21 => {
+            p.autopoll = false
+            p.poll_due = 0
+        },
+        // ADB result read (PowerBook 100 PMU v1)
+        0x28 => {
+            p.irq_pending = false
+            if p.int_len >= 2 {
+                // Format: [adb_cmd, status_flags, data_len, data...]
+                // status_flags bit 4 (0x10) = timeout / no response; bit 3 (0x08) = SRQ.
+                let adb_cmd = p.int_buf[1].to_u64()
+                let dlen = p.int_len - 2
+                let status: u64 = if dlen == 0 && ((adb_cmd >> 2) & 3) == 3 { 0x10 } else { 0x00 }
+                pmu_push_tx(mut p, adb_cmd)
+                pmu_push_tx(mut p, status)
+                pmu_push_tx(mut p, dlen)
+                for i in 0..dlen {
+                    pmu_push_tx(mut p, p.int_buf[2 + i].to_u64())
+                }
+                p.int_len = 0
+            } else {
+                pmu_push_tx(mut p, 0)
+                pmu_push_tx(mut p, 0)
+                pmu_push_tx(mut p, 0)
+            }
+        },
+        // RTC time (4 bytes big-endian seconds since 1904)
+        0x30 => {
+            if p.rx_len >= 4 {
+                p.seconds = (p.rx[0].to_u64() << 24) | (p.rx[1].to_u64() << 16) |
+                    (p.rx[2].to_u64() << 8) | p.rx[3].to_u64()
+                p.last_sec_cycle = now
+            }
+        },
+        0x38 => {
+            pmu_push_tx(mut p, (p.seconds >> 24) & 255)
+            pmu_push_tx(mut p, (p.seconds >> 16) & 255)
+            pmu_push_tx(mut p, (p.seconds >> 8) & 255)
+            pmu_push_tx(mut p, p.seconds & 255)
+        },
+        // Classic 20-byte PRAM
+        0x31 => {
+            let n = if p.rx_len < 20 { p.rx_len } else { 20 }
+            for i in 0..n { p.pram[i] = p.rx[i] }
+        },
+        0x39 => {
+            for i in 0..20 { pmu_push_tx(mut p, p.pram[i].to_u64()) }
+        },
+        // Extended PRAM (XPRAM)
+        0x32 => {
+            if p.rx_len >= 2 {
+                let start = p.rx[0].to_u64()
+                let len = p.rx[1].to_u64()
+                let avail = p.rx_len - 2
+                let n = if len < avail { len } else { avail }
+                for i in 0..n {
+                    p.pram[(start + i) & 255] = p.rx[2 + i]
+                }
+            }
+        },
+        0x3a => {
+            if p.rx_len >= 2 {
+                let start = p.rx[0].to_u64()
+                let len = p.rx[1].to_u64()
+                let n = if len > 28 { 28 } else { len }
+                for i in 0..n {
+                    pmu_push_tx(mut p, p.pram[(start + i) & 255].to_u64())
+                }
+            }
+        },
+        // Display brightness / contrast
+        0x40 => { if p.rx_len >= 1 { p.brightness = p.rx[0].to_u64() } },
+        0x41 => { if p.rx_len >= 1 { p.contrast = p.rx[0].to_u64() } },
+        0x48 => { pmu_push_tx(mut p, p.contrast) },
+        0x49 => { pmu_push_tx(mut p, p.brightness) },
+        // Modem / backlight / sound power
+        0x58 => { pmu_push_tx(mut p, 0x01) },
+        0x5a | 0x5b => { pmu_push_tx(mut p, 0x00); pmu_push_tx(mut p, 0x00) },
+        // Interrupt mask / battery status
+        0x60 => { if p.rx_len >= 1 { p.int_mask = p.rx[0].to_u64() } },
+        0x68 => {
+            // Battery/charger status: bit 0 = charger connected, full voltage, normal temp
+            pmu_push_tx(mut p, 0x01)
+            pmu_push_tx(mut p, 0xff)
+            pmu_push_tx(mut p, 0x40)
+        },
+        0x69 => {
+            pmu_push_tx(mut p, 0x01)
+            pmu_push_tx(mut p, 0xff)
+            pmu_push_tx(mut p, 0x40)
+        },
+        0x6a => {
+            pmu_push_tx(mut p, 0x01)
+            pmu_push_tx(mut p, 0xff)
+        },
+        0x6b => {
+            // Extended battery info (8 bytes)
+            pmu_push_tx(mut p, 0x01)
+            pmu_push_tx(mut p, 0xff)
+            pmu_push_tx(mut p, 0x40)
+            pmu_push_tx(mut p, 0x00)
+            pmu_push_tx(mut p, 0xff)
+            pmu_push_tx(mut p, 0x00)
+            pmu_push_tx(mut p, 0x00)
+            pmu_push_tx(mut p, 0x00)
+        },
+        // Interrupt data read (PMU_INT_TICK)
+        0x78 => {
+            p.irq_pending = false
+            if p.is_pb100 {
+                // PB100 PMU v1: bit 0 indicates ADB result ready (fetched via 0x28).
+                pmu_push_tx(mut p, if p.int_len > 0 { 0x01 } else { 0x00 })
+            } else if p.int_len > 0 {
+                for i in 0..p.int_len {
+                    pmu_push_tx(mut p, p.int_buf[i].to_u64())
+                }
+                p.int_len = 0
+            } else {
+                pmu_push_tx(mut p, 0x00)
+            }
+        },
+        // Wakeup timer read
+        0x88 => {
+            pmu_push_tx(mut p, 0)
+            pmu_push_tx(mut p, 0)
+            pmu_push_tx(mut p, 0)
+            pmu_push_tx(mut p, 0)
+            pmu_push_tx(mut p, 0)
+        },
+        // Misc read commands
+        0x98 | 0x99 => { pmu_push_tx(mut p, 0x00) },
+        0xa8 => { pmu_push_tx(mut p, 0x00) },
+        0xd8 | 0xd9 => { pmu_push_tx(mut p, 0x01) },
+        0xdc => { pmu_push_tx(mut p, if p.is_pb100 { 0x01 } else { 0x02 }) },
+        // PMU internal RAM write / read
+        0xe0 => {
+            if p.rx_len >= 3 {
+                let addr = ((p.rx[0].to_u64() << 8) | p.rx[1].to_u64()) & 255
+                let len = p.rx[2].to_u64()
+                let avail = p.rx_len - 3
+                let n = if len < avail { len } else { avail }
+                for i in 0..n {
+                    p.ram[(addr + i) & 255] = p.rx[3 + i]
+                }
+            }
+        },
+        0xe8 => {
+            if p.rx_len >= 3 {
+                let addr = ((p.rx[0].to_u64() << 8) | p.rx[1].to_u64()) & 255
+                let len = p.rx[2].to_u64()
+                let n = if len > 28 { 28 } else { len }
+                for i in 0..n {
+                    pmu_push_tx(mut p, p.ram[(addr + i) & 255].to_u64())
+                }
+            } else {
+                pmu_push_tx(mut p, 0)
+            }
+        },
+        0xea => { pmu_push_tx(mut p, if p.is_pb100 { 0x01 } else { 0x02 }) },
+        _ => {
+            if has_reply {
+                pmu_push_tx(mut p, 0)
+            }
+        },
+    }
+
+    if has_reply {
+        p.tx[0] = (cmd & 255).to_u8()
+        p.tx[1] = ((p.tx_len - 2) & 255).to_u8()
+    }
+}
+
+pub fn pmu_write_data(mut p: Pmu, data: u64) {
+    p.from_via = data & 255
+}
+
+pub fn pmu_read_data(p: Pmu) -> u64 {
+    p.to_via
+}
+
+pub fn pmu_read_ack(mut p: Pmu, now: u64) -> bool {
+    if p.phase == 3 {
+        if !p.ack_seen_high {
+            p.ack_seen_high = true
+            return true
+        }
+        if now >= p.reply_due {
+            p.phase = 4
+            p.tx_pos = 0
+            p.to_via = p.tx[0].to_u64()
+            p.ack = false
+            return false
+        }
+    }
+    p.ack
+}
+
+pub fn pmu_write_req(mut p: Pmu, req_high: bool, mut adb: Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    if req_high == p.req { return }
+    p.req = req_high
+    if !req_high {
+        // Host drove PMREQ low (1 -> 0).
+        if p.phase == 4 {
+            // Host is reading tx[tx_pos]; release PMACK high so host completes pm_receive_pm1.
+            p.ack = true
+            return
+        }
+        // Host is sending a byte on Port A.
+        let byte = p.from_via & 255
+        if p.phase == 0 {
+            p.cmd = byte
+            p.rx_len = 0
+            p.rx_expected = 0
+            p.phase = 1
+        } else if p.phase == 1 {
+            p.rx_expected = byte
+            p.rx_len = 0
+            p.phase = if byte == 0 { 5 } else { 2 }
+        } else if p.phase == 2 {
+            if p.rx_len < 32 {
+                p.rx[p.rx_len] = byte.to_u8()
+                p.rx_len += 1
+            }
+            if p.rx_len >= p.rx_expected {
+                p.phase = 5
+            }
+        }
+        // Pull PMACK low to acknowledge latched byte.
+        p.ack = false
+    } else {
+        // Host raised PMREQ high (0 -> 1).
+        if p.phase == 4 {
+            p.tx_pos += 1
+            if p.tx_pos < p.tx_len {
+                p.to_via = p.tx[p.tx_pos].to_u64()
+                p.ack = false
+            } else {
+                p.phase = 0
+                p.to_via = if p.is_pb100 { 0xff } else { 0 }
+                p.ack = true
+            }
+            return
+        }
+        // Release PMACK high so host finishes pm_send_pm1.
+        p.ack = true
+        if p.phase == 5 {
+            pmu_execute(mut p, mut adb, mut keys, mut key_index, now)
+            if (p.cmd & 0x08) != 0 && p.tx_len > 0 {
+                p.phase = 3
+                p.ack_seen_high = false
+                p.reply_due = now + 40
+            } else {
+                p.phase = 0
+                p.to_via = if p.is_pb100 { 0xff } else { 0 }
+            }
+        }
+    }
+}
+
+pub fn pmu_sync(mut p: Pmu, mut via1_ifr: u64, mut adb: Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    if !p.enabled { return }
+    if p.phase == 3 && p.ack_seen_high && now >= p.reply_due {
+        p.phase = 4
+        p.tx_pos = 0
+        p.to_via = p.tx[0].to_u64()
+        p.ack = false
+    }
+    if p.pending_adb_irq && now >= p.adb_due {
+        p.pending_adb_irq = false
+        p.adb_due = 0
+        p.irq_pending = true
+        via1_ifr |= 0x10 // VIA1 CB1
+    }
+    if p.autopoll && p.poll_due != 0 && now >= p.poll_due {
+        p.poll_due = now + 170000
+        if !p.irq_pending && !p.pending_adb_irq && p.phase == 0 {
+            if key_index < keys.len() {
+                let first = keys[key_index].to_u64()
+                key_index += 1
+                let second: u64 = if key_index < keys.len() {
+                    let k = keys[key_index].to_u64()
+                    key_index += 1
+                    k
+                } else { 0xff }
+                if key_index >= keys.len() { keys.clear(); key_index = 0 }
+                let adb_cmd = (p.kbd_addr << 4) | 0x0c
+                p.int_buf[0] = 0x14
+                p.int_buf[1] = adb_cmd.to_u8()
+                p.int_buf[2] = first.to_u8()
+                p.int_buf[3] = second.to_u8()
+                p.int_len = 4
+                p.irq_pending = true
+                via1_ifr |= 0x10
+            } else if adb.mouse_pending {
+                let dx = if adb.dx > 15 { 15 } else if adb.dx < -15 { -15 } else { adb.dx }
+                let dy = if adb.dy > 15 { 15 } else if adb.dy < -15 { -15 } else { adb.dy }
+                adb.dx -= dx
+                adb.dy -= dy
+                if adb.dx == 0 && adb.dy == 0 { adb.mouse_pending = false }
+                let b0: u64 = (if adb.button { 0 } else { 128 }) | ((dy & 127).to_u64())
+                let b1: u64 = 128 | ((dx & 127).to_u64())
+                let adb_cmd = (p.mouse_addr << 4) | 0x0c
+                p.int_buf[0] = 0x14
+                p.int_buf[1] = adb_cmd.to_u8()
+                p.int_buf[2] = b0.to_u8()
+                p.int_buf[3] = b1.to_u8()
+                p.int_len = 4
+                p.irq_pending = true
+                via1_ifr |= 0x10
+            }
+        }
+    }
+}
+
+pub fn pmu_next_event(p: Pmu) -> u64 {
+    if !p.enabled { return 0 }
+    let next: u64 = 0
+    if p.phase == 3 && p.reply_due != 0 { next = p.reply_due }
+    if p.pending_adb_irq && p.adb_due != 0 && (next == 0 || p.adb_due < next) { next = p.adb_due }
+    if p.autopoll && p.poll_due != 0 && (next == 0 || p.poll_due < next) { next = p.poll_due }
+    next
+}
+
+pub fn save_pmu_state(mut w: StateWriter, p: Pmu) {
+    sw_bool(mut w, p.enabled); sw_bool(mut w, p.is_pb100)
+    for i in 0..256 { sw_u8(mut w, p.pram[i]) }
+    for i in 0..256 { sw_u8(mut w, p.ram[i]) }
+    sw_u64(mut w, p.seconds); sw_u64(mut w, p.last_sec_cycle); sw_u64(mut w, p.cycles_per_sec)
+    sw_u64(mut w, p.power_ctrl); sw_u64(mut w, p.brightness); sw_u64(mut w, p.contrast)
+    sw_u64(mut w, p.int_mask); sw_u64(mut w, p.from_via); sw_u64(mut w, p.to_via)
+    sw_bool(mut w, p.req); sw_bool(mut w, p.ack); sw_u64(mut w, p.phase)
+    sw_bool(mut w, p.ack_seen_high); sw_u64(mut w, p.cmd)
+    for i in 0..32 { sw_u8(mut w, p.rx[i]) }
+    sw_u64(mut w, p.rx_len); sw_u64(mut w, p.rx_expected)
+    for i in 0..32 { sw_u8(mut w, p.tx[i]) }
+    sw_u64(mut w, p.tx_len); sw_u64(mut w, p.tx_pos); sw_u64(mut w, p.reply_due)
+    sw_bool(mut w, p.irq_pending)
+    for i in 0..16 { sw_u8(mut w, p.int_buf[i]) }
+    sw_u64(mut w, p.int_len); sw_u64(mut w, p.adb_due); sw_bool(mut w, p.pending_adb_irq)
+    sw_bool(mut w, p.autopoll); sw_u64(mut w, p.autopoll_addr); sw_u64(mut w, p.poll_due)
+    sw_u64(mut w, p.kbd_addr); sw_u64(mut w, p.kbd_handler)
+    sw_u64(mut w, p.mouse_addr); sw_u64(mut w, p.mouse_handler)
+    sw_u64(mut w, p.transactions)
+}
+
+pub fn load_pmu_state(mut r: StateReader, data: [u8], mut p: Pmu) {
+    p.enabled = sr_bool(mut r, data); p.is_pb100 = sr_bool(mut r, data)
+    for i in 0..256 { p.pram[i] = sr_u8(mut r, data) }
+    for i in 0..256 { p.ram[i] = sr_u8(mut r, data) }
+    p.seconds = sr_u64(mut r, data); p.last_sec_cycle = sr_u64(mut r, data); p.cycles_per_sec = sr_u64(mut r, data)
+    p.power_ctrl = sr_u64(mut r, data); p.brightness = sr_u64(mut r, data); p.contrast = sr_u64(mut r, data)
+    p.int_mask = sr_u64(mut r, data); p.from_via = sr_u64(mut r, data); p.to_via = sr_u64(mut r, data)
+    p.req = sr_bool(mut r, data); p.ack = sr_bool(mut r, data); p.phase = sr_u64(mut r, data)
+    p.ack_seen_high = sr_bool(mut r, data); p.cmd = sr_u64(mut r, data)
+    for i in 0..32 { p.rx[i] = sr_u8(mut r, data) }
+    p.rx_len = sr_u64(mut r, data); p.rx_expected = sr_u64(mut r, data)
+    for i in 0..32 { p.tx[i] = sr_u8(mut r, data) }
+    p.tx_len = sr_u64(mut r, data); p.tx_pos = sr_u64(mut r, data); p.reply_due = sr_u64(mut r, data)
+    p.irq_pending = sr_bool(mut r, data)
+    for i in 0..16 { p.int_buf[i] = sr_u8(mut r, data) }
+    p.int_len = sr_u64(mut r, data); p.adb_due = sr_u64(mut r, data); p.pending_adb_irq = sr_bool(mut r, data)
+    p.autopoll = sr_bool(mut r, data); p.autopoll_addr = sr_u64(mut r, data); p.poll_due = sr_u64(mut r, data)
+    p.kbd_addr = sr_u64(mut r, data); p.kbd_handler = sr_u64(mut r, data)
+    p.mouse_addr = sr_u64(mut r, data); p.mouse_handler = sr_u64(mut r, data)
+    p.transactions = sr_u64(mut r, data)
+}

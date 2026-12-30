@@ -16,11 +16,11 @@ System 1.1 disks to Finder using the PWM-controlled spindle. The 128K passes
 Finder mouse and keyboard checks.
 The Macintosh SE boots its unmodified 256 KiB ROM and 800K
 System 6.0.5 disk to Finder, with ADB mouse and keyboard input.
-The SE FDHD and Macintosh Classic (`--model classic`, 512 KiB ROM) boot both
-the 800K disk and a 1.44MB System 6.0.8 Startup disk through SWIM and pass
-the TeachText mouse and keyboard checks.
-The `pkg/mac30` 68020/68030 core boots unmodified ROMs for eleven desktop and compact
-Macs:
+The SE FDHD, Macintosh Classic (`--model classic`, 512 KiB ROM), and **Macintosh
+PowerBook 100** (`--model pb100`, 256 KiB ROM, 640×400 monochrome LCD, M50753
+PMU v1 HLE, up to 8 MiB RAM) boot through SWIM and SCSI (`tools/pb100-test.sh`).
+The `pkg/mac30` 68020/68030 core boots unmodified ROMs for fourteen desktop,
+compact, and portable Macs:
 - **Macintosh SE/30** (`se30-play` / `se30-probe`): 512×342 slot-E monochrome,
   800K System 6.0.5 and 1.44MB System 6.0.8 Finder, and native ADB UI check.
 - **Macintosh II** (`mac2-play` / `mac2-probe`): original 1987 68020 + 68851
@@ -57,8 +57,20 @@ Macs:
   clean Sonora/Ardbeg ASIC with up to **36 MiB RAM**, 768 KiB VRAM + Ariel II
   RAMDAC (`512×384` 1/2/4/8/16bpp), CUDA controller, and 36 MiB **Mac OS 7.5.3**
   Finder (`tools/cc2-test.sh`).
+- **Macintosh PowerBook 140 & 170** (`pb140-play` / `pb140-probe`, `pb170-play` /
+  `pb170-probe`): 1 MiB ROM (`420DBFF3`), 640×400 monochrome LCD, JAWS clock &
+  memory controller (16 MHz 68030 without FPU on PB140; 25 MHz 68030 + 68882 FPU
+  on PB170), up to 8 MiB RAM, clean-room M50753 PMU v2 HLE (AC charger, battery,
+  ADB, XPRAM), System 7.0.1 and **Mac OS 7.5.3** with PowerBook Control Strip
+  (`tools/pb-test.sh`).
+- **Macintosh IIfx** (`iifx-play` / `iifx-probe`): 512 KiB ROM (`4147DD77`),
+  40 MHz 68030 + 68882 FPU, OSS programmable interrupt controller, SCSI DMA,
+  dual clean-room Rockwell 65C02 + Apple 343S1021 PIC IOPs running Apple's
+  ROM-uploaded SCC and SWIM/ADB firmware (zero external IOP ROM blobs), up to
+  **128 MiB RAM**, 1.44MB System 6.0.8 floppy, System 7.0.1, and 16 MiB
+  **Mac OS 7.5.3** Finder with Display Card 8•24 (`tools/iifx-test.sh`).
 - **Apple Macintosh Display Card 8•24** (`--video-rom PATH` / 32 KiB JMFB ROM
-  `341-0868.BIN` in NuBus Slot 9 on Mac II / IIx / IIcx / IIci / IIsi): 1 MiB
+  `341-0868.BIN` in NuBus Slot 9 on Mac II / IIx / IIcx / IIci / IIsi / IIfx): 1 MiB
   VRAM, **24-bit Millions of Colors** Direct Color (`640×480` on IIci 32-bit
   mode with System 7.0.1 and Mac OS 7.5.3), plus 16" (`832×624`) and 21"
   (`1152×870`) displays via `--monitor 12|13|16|21` (`tools/video824-test.sh`).
@@ -92,6 +104,7 @@ sh scripts/build.sh
 ./target/bloodmac --model se-fdhd play /path/to/Macintosh-SE-FDHD.rom "/path/to/System 6.0.8 HD 1440K.img"
 ./target/bloodmac --model 128k play /path/to/128k.rom "/path/to/System 1.1 400K.img"
 ./target/bloodmac --model classic play "/path/to/Macintosh Classic.rom" "/path/to/System 6.0.8 HD 1440K.img"
+./target/bloodmac --model pb100 --scsi "/path/to/MacOS 7.0.1 Compilation HD1.img" play "/path/to/Macintosh PowerBook 100.rom" "/path/to/System 6.0.8 HD 1440K.img"
 ./target/bloodmac se30-play /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System 6.0.8 HD 1440K.img"
 ./target/bloodmac mac2-play "/path/to/Macintosh II.rom" /path/to/Toby-Video.rom "/path/to/System Tools.img"
 ./target/bloodmac iicx-play /path/to/SE30.rom /path/to/Toby-Video.rom "/path/to/System 6.0.8 HD 1440K.img"
@@ -103,14 +116,17 @@ sh scripts/build.sh
 ./target/bloodmac --ram 10m --scsi "/path/to/System 7.5.3 SCSI.img" cc-play "/path/to/Macintosh Color Classic.rom"
 ./target/bloodmac --ram 36m --scsi "/path/to/System 7.5.3 HD.img" lc3-play "/path/to/Macintosh LC III.rom"
 ./target/bloodmac --ram 36m --scsi "/path/to/System 7.5.3 HD.img" cc2-play "/path/to/Macintosh Color Classic II.rom"
+./target/bloodmac --ram 8m --scsi "/path/to/System 7.5.3 HD.img" pb170-play "/path/to/Macintosh PowerBook 140-170.rom"
+./target/bloodmac --ram 16m --scsi "/path/to/System 7.5.3 HD.img" iifx-play "/path/to/Macintosh IIfx.rom" /path/to/Display-Card-8-24.rom
 ./target/bloodmac --ram 16m --video-rom /path/to/Display-Card-8-24.rom --monitor 13 --scsi "/path/to/System 7.5.3 HD.img" iici-play "/path/to/Macintosh IIci.rom"
 ```
 
-Optional device flags before any subcommand: `--ram 1m|2m|4m|6m|8m|10m|16m|36m`
-(configurable RAM: 1/2/4m on Plus/SE/Classic, 2/4/6m on Classic II, 2/4/6/8/10m
-on LC II/Color Classic, 4/8/16m/36m on LC III/Color Classic II, 4/8/16m on
-SE/30/Mac II/IIcx/IIx/IIci/IIsi), `--video-rom PATH` (plug a 4 KiB Toby or
-32 KiB Apple Display Card 8•24 ROM into NuBus Slot 9 on Mac II/IIx/IIcx/IIci/IIsi),
+Optional device flags before any subcommand: `--ram 1m|2m|4m|6m|8m|10m|16m|36m|64m|128m`
+(configurable RAM: 1/2/4m on Plus/SE/Classic, 2/4/6m on Classic II, 2/4/6/8m on
+PowerBook 100/140/170, 2/4/6/8/10m on LC II/Color Classic, 4/8/16m/36m on
+LC III/Color Classic II, 4/8/16m on SE/30/Mac II/IIcx/IIx/IIci/IIsi,
+4/8/16/32/64/128m on IIfx), `--video-rom PATH` (plug a 4 KiB Toby or
+32 KiB Apple Display Card 8•24 ROM into NuBus Slot 9 on Mac II/IIx/IIcx/IIci/IIsi/IIfx),
 `--monitor 12|13|16|21` (12" 512×384 or 13" 640×480 on LC II/LC III; 12"/13"/16"
 832×624/21" 1152×870 on Display Card 8•24), `--state PATH` /
 `--save-state PATH` / `--load-state PATH` (instant bit-exact machine snapshots),
@@ -194,6 +210,9 @@ sh tools/lc2-test.sh "/path/to/Macintosh LC II.rom" "/path/to/System 6.0.8 HD 14
 sh tools/cc-test.sh "/path/to/Macintosh Color Classic.rom" "/path/to/System 7.5.3 SCSI.img"
 sh tools/lc3-test.sh "/path/to/Macintosh LC III.rom" "/path/to/System 7.5.3 HD.img"
 sh tools/cc2-test.sh "/path/to/Macintosh Color Classic II.rom" "/path/to/System 7.5.3 HD.img"
+sh tools/pb100-test.sh "/path/to/Macintosh PowerBook 100.rom" "/path/to/System 6.0.8 HD 1440K.img" "/path/to/MacOS 7.0.1 Compilation HD1.img"
+sh tools/pb-test.sh "/path/to/Macintosh PowerBook 140-170.rom" "/path/to/MacOS 7.0.1 Compilation HD1.img" "/path/to/System 7.5.3 HD.img"
+sh tools/iifx-test.sh "/path/to/Macintosh IIfx.rom" /path/to/Display-Card-8-24.rom "/path/to/System 6.0.8 HD 1440K.img" "/path/to/MacOS 7.0.1 Compilation HD1.img" "/path/to/System 7.5.3 HD.img"
 sh tools/video824-test.sh "/path/to/Macintosh IIci.rom" /path/to/SE30.rom /path/to/Display-Card-8-24.rom "/path/to/MacOS 7.0.1 Compilation HD1.img" "/path/to/System 7.5.3 HD.img"
 sh tools/scsi-test.sh /path/to/plus-v3.rom /path/to/SE30.rom /path/to/SE30-video.rom "/path/to/System Tools.img"
 sh tools/sys7-test.sh "/path/to/MacOS 7.0.1 Compilation HD1.img"

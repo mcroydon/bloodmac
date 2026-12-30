@@ -29,7 +29,7 @@ pub struct Cpu {
 
 pub fn reset(b: Bus) -> Cpu fails { Fault } {
     let c = Cpu { pc: read(b, 4, 4)?,
-        has_fpu: b.model != .ClassicII && b.model != .IIsi && b.model != .LCII && b.model != .ColorClassic && b.model != .LCIII && b.model != .ColorClassicII }
+        has_fpu: b.model != .ClassicII && b.model != .IIsi && b.model != .LCII && b.model != .ColorClassic && b.model != .LCIII && b.model != .ColorClassicII && b.model != .PowerBook140 }
     c.a[7] = read(b, 0, 4)?
     c
 }
@@ -73,7 +73,7 @@ priv fn fetch(mut c: Cpu, mut b: Bus, size: u64) -> u64 fails { Fault } {
             ((phys >= 0x00a00000 && phys < 0x00b00000) || (phys >= 0x40a00000 && phys < 0x40b00000)) {
             b.overlay = false
             b.fetch_tag = 0xffffffffffffffff
-        } else if (b.model == .IIci || b.model == .IIsi || has_sonora(b.model)) && phys >= 0x40000000 && phys < 0x50000000 {
+        } else if (b.model == .IIci || b.model == .IIsi || has_sonora(b.model) || is_pb(b.model) || b.model == .IIfx) && phys >= 0x40000000 && phys < 0x50000000 {
             b.overlay = false
             b.fetch_tag = 0xffffffffffffffff
         }

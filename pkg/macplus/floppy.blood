@@ -82,6 +82,7 @@ pub struct Drive {
     sides: u64 = 2,
     pwm_spindle: bool = false,
     superdrive: bool = false,
+    fast_step: bool = false,
     high_density: bool = false,
     mfm: bool = false,
     pwm_sum: u64 = 0,
@@ -340,7 +341,9 @@ pub fn strobe(mut d: Drive, reg: u64, now: u64) {
         2 => {
             if d.down && d.track > 0 { d.track -= 1 }
             if !d.down && d.track < 79 { d.track += 1 }
-            d.stepped = now + 7834
+            // IIfx SWIM IOP uses Sony SuperDrive buffered stepping (~50 us /STEP pulse),
+            // polling /STEP in a ~130 us loop before issuing the settle delay.
+            d.stepped = now + (if d.fast_step { 400 } else { 7834 })
         },
         3 => { if d.superdrive { d.mfm = true } },
         4 => {

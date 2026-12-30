@@ -15,6 +15,9 @@ priv fn model_id(m: Model) -> u64 {
         .ColorClassic => 9,
         .LCIII => 10,
         .ColorClassicII => 11,
+        .PowerBook140 => 12,
+        .PowerBook170 => 13,
+        .IIfx => 14,
     }
 }
 
@@ -101,6 +104,14 @@ pub fn save_state(c: Cpu, b: Bus) -> Vec<u8> {
     macplus.sw_bool(mut w, b.egret.pending_treq_high)
     macplus.sw_u64(mut w, b.egret.kbd_addr); macplus.sw_u64(mut w, b.egret.kbd_handler)
     macplus.sw_u64(mut w, b.egret.mouse_addr); macplus.sw_u64(mut w, b.egret.mouse_handler)
+    // PMU
+    macplus.save_pmu_state(mut w, b.pmu)
+    // IIfx OSS, SCSI DMA, IOPs
+    for i in 0..16 { macplus.sw_u8(mut w, b.oss_levels[i]) }
+    macplus.sw_u64(mut w, b.oss_pending); macplus.sw_u64(mut w, b.oss_rom_ctrl)
+    macplus.sw_u64(mut w, b.scsi_dma_ctrl); macplus.sw_u64(mut w, b.scsi_dma_count); macplus.sw_u64(mut w, b.scsi_dma_addr)
+    save_iop_state(mut w, b.scc_iop)
+    save_iop_state(mut w, b.swim_iop)
     // Sound (ASC)
     for i in 0..2048 { macplus.sw_u8(mut w, b.sound.table[i]) }
     for i in 0..8 { macplus.sw_u64(mut w, b.sound.channels[i]) }
@@ -190,6 +201,12 @@ pub fn load_state(mut c: Cpu, mut b: Bus, data: [u8]) -> bool {
     b.egret.pending_treq_high = macplus.sr_bool(mut r, data)
     b.egret.kbd_addr = macplus.sr_u64(mut r, data); b.egret.kbd_handler = macplus.sr_u64(mut r, data)
     b.egret.mouse_addr = macplus.sr_u64(mut r, data); b.egret.mouse_handler = macplus.sr_u64(mut r, data)
+    macplus.load_pmu_state(mut r, data, mut b.pmu)
+    for i in 0..16 { b.oss_levels[i] = macplus.sr_u8(mut r, data) }
+    b.oss_pending = macplus.sr_u64(mut r, data); b.oss_rom_ctrl = macplus.sr_u64(mut r, data)
+    b.scsi_dma_ctrl = macplus.sr_u64(mut r, data); b.scsi_dma_count = macplus.sr_u64(mut r, data); b.scsi_dma_addr = macplus.sr_u64(mut r, data)
+    load_iop_state(mut r, data, mut b.scc_iop)
+    load_iop_state(mut r, data, mut b.swim_iop)
     for i in 0..2048 { b.sound.table[i] = macplus.sr_u8(mut r, data) }
     for i in 0..8 { b.sound.channels[i] = macplus.sr_u64(mut r, data) }
     b.sound.mode = macplus.sr_u64(mut r, data); b.sound.clock = macplus.sr_u64(mut r, data)
@@ -237,6 +254,21 @@ pub fn hard_reset(mut c: Cpu, mut b: Bus) fails { Fault } {
     b.egret = if is_cuda { new_cuda() } else { new_egret() }
     b.egret.pram = saved_pram
     b.egret.seconds = secs
+    if is_pb(b.model) {
+        let pmu_pram = b.pmu.pram
+        let pmu_secs = b.pmu.seconds
+        let cps = b.pmu.cycles_per_sec
+        b.pmu = macplus.new_pmu(false, cps)
+        b.pmu.pram = pmu_pram
+        b.pmu.seconds = pmu_secs
+    }
+    if b.model == .IIfx {
+        b.scc_iop = new_iop(false)
+        b.swim_iop = new_iop(true)
+        for i in 0..16 { b.oss_levels[i] = 0 }
+        b.oss_pending = 0; b.oss_rom_ctrl = 0
+        b.scsi_dma_ctrl = 0; b.scsi_dma_count = 0; b.scsi_dma_addr = 0
+    }
     b.overlay = true
     b.via1_a = 0; b.via1_ddra = 0
     b.via1_ier = 0; b.via1_acr = 0; b.via1_pcr = 0

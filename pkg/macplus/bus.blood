@@ -52,6 +52,9 @@ pub struct Bus {
     scsi: Scsi = Scsi {},
     via: Via = Via {},
     rtc: Rtc,
+    pmu: Pmu = Pmu {},
+    vram: Vec<u8> = [],
+    asc_regs: [u8; 64] = [0; 64],
     iwm: Iwm = Iwm {},
     swim: Swim = Swim {},
     drive: Drive = Drive { media: [] },
@@ -126,7 +129,10 @@ pub fn via_schedule(mut b: Bus) {
         let t2 = b.via.t2_deadline * 10
         if t2 < next { next = t2 }
     }
-    if b.model.is_se() {
+    if b.model == .PowerBook100 {
+        let pt = pmu_next_event(b.pmu)
+        if pt != 0 && pt < next { next = pt }
+    } else if b.model.is_se() {
         if b.adb.due != 0 && b.adb.due < next { next = b.adb.due }
         if b.adb.bus_due != 0 && b.adb.bus_due < next { next = b.adb.bus_due }
         if b.adb.poll_due != 0 && b.adb.state == 3 && b.adb.phase == 0 && b.adb.poll_due < next {
@@ -139,21 +145,26 @@ pub fn via_schedule(mut b: Bus) {
 }
 
 pub fn via_sync(mut b: Bus) {
-    if b.model.is_se() { adb_sync(mut b) }
-    if !b.model.is_se() && b.key_due != 0 && b.cycles >= b.key_due {
-        b.key_due = 0
-        if (b.via.acr & 28) == 28 {
-            b.key_reply = keyboard_reply(mut b)
-            b.via.shift = 0
-        } else { b.via.shift = b.key_reply }
-        b.via.ifr |= 4
+    if b.model == .PowerBook100 {
+        pmu_sync(mut b.pmu, mut b.via.ifr, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
+    } else {
+        if b.model.is_se() { adb_sync(mut b) }
+        if !b.model.is_se() && b.key_due != 0 && b.cycles >= b.key_due {
+            b.key_due = 0
+            if (b.via.acr & 28) == 28 {
+                b.key_reply = keyboard_reply(mut b)
+                b.via.shift = 0
+            } else { b.via.shift = b.key_reply }
+            b.via.ifr |= 4
+        }
+        if !b.model.is_se() {
+            // PB6 (H4) reflects horizontal blanking on early machines.
+            b.via.inputs_b &= 0xbf
+            if b.cycles % 352 >= 256 { b.via.inputs_b |= 64 }
+        }
     }
-    if !b.model.is_se() {
-        // PB6 (H4) reflects horizontal blanking on early machines.
-        b.via.inputs_b &= 0xbf
-        if b.cycles % 352 >= 256 { b.via.inputs_b |= 64 }
-    }
-    let ticks = b.cycles / 10
+    let div: u64 = if b.model == .PowerBook100 { 20 } else { 10 }
+    let ticks = b.cycles / div
     if b.via.t1_armed && ticks >= b.via.t1_deadline {
         b.via.ifr |= 64
         if (b.via.acr & 64) != 0 {
@@ -165,25 +176,27 @@ pub fn via_sync(mut b: Bus) {
         b.via.ifr |= 32
         b.via.t2_armed = false
     }
-    // 704 pixels per line at two pixels per CPU cycle, 370 lines per frame.
+    // 704 pixels per line at two pixels per CPU cycle, 370 lines per frame (2x clock on PB100).
+    let vbl_period: u64 = if b.model == .PowerBook100 { 260480 } else { 130240 }
+    let sec_period: u64 = if b.model == .PowerBook100 { 15667200 } else { 7833600 }
     if b.cycles >= b.via.last_cycle {
         if b.cycles >= b.next_vblank {
             b.via.ifr |= 2
-            b.next_vblank = if b.cycles < b.next_vblank + 130240 {
-                b.next_vblank + 130240
-            } else { (b.cycles / 130240 + 1) * 130240 }
+            b.next_vblank = if b.cycles < b.next_vblank + vbl_period {
+                b.next_vblank + vbl_period
+            } else { (b.cycles / vbl_period + 1) * vbl_period }
         }
         if b.cycles >= b.next_sec {
             b.via.ifr |= 1
-            b.next_sec = if b.cycles < b.next_sec + 7833600 {
-                b.next_sec + 7833600
-            } else { (b.cycles / 7833600 + 1) * 7833600 }
+            b.next_sec = if b.cycles < b.next_sec + sec_period {
+                b.next_sec + sec_period
+            } else { (b.cycles / sec_period + 1) * sec_period }
         }
     } else {
-        if b.cycles / 130240 != b.via.last_cycle / 130240 { b.via.ifr |= 2 }
-        if b.cycles / 7833600 != b.via.last_cycle / 7833600 { b.via.ifr |= 1 }
-        b.next_vblank = (b.cycles / 130240 + 1) * 130240
-        b.next_sec = (b.cycles / 7833600 + 1) * 7833600
+        if b.cycles / vbl_period != b.via.last_cycle / vbl_period { b.via.ifr |= 2 }
+        if b.cycles / sec_period != b.via.last_cycle / sec_period { b.via.ifr |= 1 }
+        b.next_vblank = (b.cycles / vbl_period + 1) * vbl_period
+        b.next_sec = (b.cycles / sec_period + 1) * sec_period
     }
     b.via.last_cycle = b.cycles
     via_schedule(mut b)
@@ -201,8 +214,9 @@ priv fn via_write(mut b: Bus, addr: u64, byte: u64) fails { Fault } {
         3 => { b.via.direction_a = byte },
         4 => { b.via.t1_latch = (b.via.t1_latch & 0xff00) | byte },
         5 => {
+            let div: u64 = if b.model == .PowerBook100 { 20 } else { 10 }
             b.via.t1_latch = (b.via.t1_latch & 255) | (byte << 8)
-            b.via.t1_deadline = b.cycles / 10 + 2 + b.via.t1_latch
+            b.via.t1_deadline = b.cycles / div + 2 + b.via.t1_latch
             b.via.t1_armed = true
             b.via.ifr &= 0xbf
         },
@@ -215,19 +229,20 @@ priv fn via_write(mut b: Bus, addr: u64, byte: u64) fails { Fault } {
         9 => {
             // The VIA runs on the 68000 E clock. Writing T2CH transfers
             // the low latch and arms one interrupt on counter underflow.
-            b.via.t2_deadline = b.cycles / 10 + 2 + (byte << 8) + b.via.t2_low
+            let div: u64 = if b.model == .PowerBook100 { 20 } else { 10 }
+            b.via.t2_deadline = b.cycles / div + 2 + (byte << 8) + b.via.t2_low
             b.via.t2_armed = (b.via.acr & 32) == 0
             b.via.ifr &= 0xdf
         },
         10 => {
             b.via.shift = byte
             b.via.ifr &= 0xfb
-            if !b.model.is_se() && (b.via.acr & 28) == 28 { b.key_due = b.cycles + 23500 }
+            if !b.model.is_se() && b.model != .PowerBook100 && (b.via.acr & 28) == 28 { b.key_due = b.cycles + 23500 }
         },
         11 => {
             b.via.acr = byte
             let mode = byte & 28
-            if !b.model.is_se() {
+            if !b.model.is_se() && b.model != .PowerBook100 {
                 b.key_due = if mode == 12 || mode == 28 { b.cycles + 23500 } else { 0 }
             }
         },
@@ -239,6 +254,15 @@ priv fn via_write(mut b: Bus, addr: u64, byte: u64) fails { Fault } {
         },
         15 => { b.via.output_a = byte },
         _ => fail .Unmapped(addr),
+    }
+    if b.model == .PowerBook100 {
+        if reg == 1 || reg == 15 { pmu_write_data(mut b.pmu, byte) }
+        if reg == 0 {
+            b.via.ifr &= 0xef
+            pmu_write_req(mut b.pmu, (byte & 1) != 0, mut b.adb, mut b.keys, mut b.key_index, b.cycles)
+        }
+        via_schedule(mut b)
+        return
     }
     if reg == 0 || reg == 2 {
         let pins = port_b(b.via)
@@ -270,7 +294,12 @@ pub fn machine_with_ram(move image: Vec<u8>, model: Model, ram_bytes: u64) -> Bu
     if image.len() != model.rom_size() { fail .InvalidRom }
     let bytes = if ram_bytes == 0 { model.ram_size() } else { ram_bytes }
     if !model.valid_ram(bytes) { fail .InvalidRom }
+    let vram: Vec<u8> = if model == .PowerBook100 { Vec.filled(32768, 0) } else { [] }
+    let pmu = if model == .PowerBook100 { new_pmu(true, 15667200) } else { Pmu {} }
+    let nvbl: u64 = if model == .PowerBook100 { 260480 } else { 130240 }
+    let nsec: u64 = if model == .PowerBook100 { 15667200 } else { 7833600 }
     Bus { model, ram: Vec.filled(bytes, 0), rom: move image, rtc: new_rtc(),
+        pmu, vram: move vram, next_vblank: nvbl, next_sec: nsec,
         drive: Drive { media: [], sides: model.disk_size() / 409600,
             pwm_spindle: model == .Mac128K || model == .Mac512K, superdrive: model.has_superdrive() },
         trace: [], audio: [] }
@@ -406,9 +435,124 @@ priv fn end_overlay(mut b: Bus, addr: u64, write: bool) {
     }
 }
 
+priv fn pb100_via_read(mut b: Bus, addr: u64) -> u64 fails { Fault } {
+    via_sync(mut b)
+    let reg = (addr >> 9) & 15
+    if reg == 0 {
+        b.via.ifr &= 0xef
+        let ack = pmu_read_ack(mut b.pmu, b.cycles)
+        return 0x84 | (if ack { 2 } else { 0 }) | (if b.pmu.req { 1 } else { 0 })
+    }
+    if reg == 1 || reg == 15 {
+        if reg == 1 { b.via.ifr &= 0xfc }
+        return (b.via.output_a & b.via.direction_a) | (pmu_read_data(b.pmu) & (255 ^ b.via.direction_a))
+    }
+    if reg == 4 { b.via.ifr &= 0xbf }
+    if reg == 8 { b.via.ifr &= 0xdf }
+    if reg == 10 { b.via.ifr &= 0xfb }
+    let ticks = b.cycles / 20
+    match reg {
+        4 => ((b.via.t1_deadline + 65536 - ((ticks + 2) & 65535)) & 255),
+        5 => (((b.via.t1_deadline + 65536 - ((ticks + 2) & 65535)) >> 8) & 255),
+        8 => ((b.via.t2_deadline + 65536 - ((ticks + 2) & 65535)) & 255),
+        9 => (((b.via.t2_deadline + 65536 - ((ticks + 2) & 65535)) >> 8) & 255),
+        _ => via_read(b.via, addr)?,
+    }
+}
+
+priv fn pb100_read_byte(mut b: Bus, addr: u64) -> u64 fails { Fault } {
+    if addr < 0x900000 {
+        if b.overlay && addr < 0x100000 { return b.rom[addr & 0x3ffff].to_u64() }
+        if addr < b.ram.len() { return b.ram[addr].to_u64() }
+        return 0xff
+    }
+    if addr < 0xa00000 {
+        b.overlay = false
+        return b.rom[addr & 0x3ffff].to_u64()
+    }
+    if addr >= 0xf60000 && addr < 0xf70000 {
+        let port = port_b(b.via) & 239
+        return floppy_access(mut b.iwm, mut b.swim, mut b.drive, b.cycles / 2, addr, false, 0, port)
+    }
+    if addr >= 0xf70000 && addr < 0xf80000 { return pb100_via_read(mut b, addr)? }
+    if addr >= 0xf90000 && addr < 0xfa0000 {
+        let reg = (addr >> 4) & 7
+        if b.scsi.has_targets && (addr & 0x200) != 0 && reg == 6 { return scsi_dma_read(mut b.scsi) }
+        return scsi_read_reg(mut b.scsi, addr)
+    }
+    if addr >= 0xfa8000 && addr < 0xfb0000 { return b.vram[addr & 0x7fff].to_u64() }
+    if addr >= 0xfb0000 && addr < 0xfc0000 {
+        let off = addr & 0xfff
+        if off == 0x804 { return 0x05 }
+        if off >= 0x800 && off < 0x840 { return b.asc_regs[off - 0x800].to_u64() }
+        return 0
+    }
+    if addr >= 0xfc0000 && addr < 0xfd0000 {
+        return if b.ram.len() < 6291456 { 0xff } else { 0 }
+    }
+    if addr >= 0xfd0000 && addr < 0xfe0000 {
+        return scc_access(mut b.scc, addr, false, 0)
+    }
+    0
+}
+
+priv fn pb100_write_byte(mut b: Bus, addr: u64, byte: u64) fails { Fault } {
+    if addr < 0x900000 {
+        if !b.overlay && addr < b.ram.len() { b.ram[addr] = (byte & 255).to_u8() }
+        return
+    }
+    if addr < 0xa00000 { return }
+    if addr >= 0xf60000 && addr < 0xf70000 {
+        let port = port_b(b.via) & 239
+        let _ = floppy_access(mut b.iwm, mut b.swim, mut b.drive, b.cycles / 2, addr, true, byte & 255, port)
+        return
+    }
+    if addr >= 0xf70000 && addr < 0xf80000 { via_write(mut b, addr, byte & 255)?; return }
+    if addr >= 0xf90000 && addr < 0xfa0000 {
+        let reg = (addr >> 4) & 7
+        if b.scsi.has_targets && (addr & 0x200) != 0 && reg == 0 { scsi_dma_write(mut b.scsi, byte & 255); return }
+        scsi_write(mut b.scsi, addr, byte & 255)
+        return
+    }
+    if addr >= 0xfa8000 && addr < 0xfb0000 { b.vram[addr & 0x7fff] = (byte & 255).to_u8(); return }
+    if addr >= 0xfb0000 && addr < 0xfc0000 {
+        let off = addr & 0xfff
+        if off >= 0x800 && off < 0x840 { b.asc_regs[off - 0x800] = (byte & 255).to_u8() }
+        return
+    }
+    if addr >= 0xfd0000 && addr < 0xfe0000 {
+        let _ = scc_access(mut b.scc, addr, true, byte & 255)
+        return
+    }
+}
+
 pub fn read_word(mut b: Bus, address: u64, fc: u64) -> u64 fails { Fault } {
     let addr = address & 0xffffff
     if (addr & 1) != 0 { fail .Address(addr) }
+    if b.model == .PowerBook100 {
+        let value = if !b.overlay && addr + 2 <= b.ram.len() {
+            word_at(b.ram, addr)
+        } else if addr >= 0x900000 && addr < 0xa00000 {
+            b.overlay = false
+            word_at(b.rom, addr & 0x3ffff)
+        } else if b.overlay && addr < 0x100000 {
+            word_at(b.rom, addr & 0x3ffff)
+        } else if addr >= 0xfa8000 && addr + 2 <= 0xfb0000 {
+            word_at(b.vram, addr & 0x7fff)
+        } else if addr >= 0xf90000 && addr < 0xfa0000 && b.scsi.has_targets && (addr & 0x200) != 0 {
+            let hi = scsi_dma_read(mut b.scsi)
+            let lo = scsi_dma_read(mut b.scsi)
+            (hi << 8) | lo
+        } else if addr >= 0xfc0000 && addr < 0xfd0000 {
+            if b.ram.len() < 6291456 { 0xffff } else { 0 }
+        } else {
+            let hi = pb100_read_byte(mut b, addr)?
+            let lo = pb100_read_byte(mut b, addr + 1)?
+            (hi << 8) | lo
+        }
+        record(mut b, addr, value, fc, false)
+        return value
+    }
     if !b.overlay && addr < 0x400000 {
         let offset = if b.ram.len() == 0x1000000 { addr } else { addr & (b.ram.len() - 1) }
         ram_grant(mut b)
@@ -439,6 +583,12 @@ pub fn read_word(mut b: Bus, address: u64, fc: u64) -> u64 fails { Fault } {
 }
 
 pub fn read_byte(mut b: Bus, address: u64, fc: u64) -> u64 fails { Fault } {
+    if b.model == .PowerBook100 {
+        let addr = address & 0xffffff
+        let value = pb100_read_byte(mut b, addr)?
+        byte_cycle(mut b, address, fc, value, false)
+        return value
+    }
     let addr = address & 0xfffffe
     let odd = (address & 1) != 0
     end_overlay(mut b, addr, false)
@@ -492,6 +642,11 @@ priv fn byte_cycle(mut b: Bus, address: u64, fc: u64, value: u64, write: bool) {
 pub fn write_byte(mut b: Bus, address: u64, value: u64, fc: u64) fails { Fault } {
     let addr = address & 0xffffff
     let byte = value & 255
+    if b.model == .PowerBook100 {
+        pb100_write_byte(mut b, addr, byte)?
+        byte_cycle(mut b, addr, fc, byte, true)
+        return
+    }
     end_overlay(mut b, addr, true)
     peripheral_grant(mut b, addr)
     if !b.rom.is_empty() && (if b.model.is_se() {
@@ -536,6 +691,21 @@ pub fn write_byte(mut b: Bus, address: u64, value: u64, fc: u64) fails { Fault }
 pub fn write_word(mut b: Bus, address: u64, value: u64, fc: u64) fails { Fault } {
     let addr = address & 0xffffff
     if (addr & 1) != 0 { fail .Address(addr) }
+    if b.model == .PowerBook100 {
+        if !b.overlay && addr + 2 <= b.ram.len() {
+            put_word(mut b.ram, addr, value)
+        } else if addr >= 0xfa8000 && addr + 2 <= 0xfb0000 {
+            put_word(mut b.vram, addr & 0x7fff, value)
+        } else if addr >= 0xf90000 && addr < 0xfa0000 && b.scsi.has_targets && (addr & 0x200) != 0 {
+            scsi_dma_write(mut b.scsi, (value >> 8) & 255)
+            scsi_dma_write(mut b.scsi, value & 255)
+        } else {
+            pb100_write_byte(mut b, addr, (value >> 8) & 255)?
+            pb100_write_byte(mut b, addr + 1, value & 255)?
+        }
+        record(mut b, addr, value & 65535, fc, true)
+        return
+    }
     if !b.overlay && addr < 0x400000 {
         let offset = if b.ram.len() == 0x1000000 { addr } else { addr & (b.ram.len() - 1) }
         ram_grant(mut b)

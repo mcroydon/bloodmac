@@ -746,3 +746,110 @@ test "macplus save_state and load_state round-trip exact state and reject wrong 
     hard_reset(mut c2, mut b2)?
     assert b2.cycles == 40 && b2.overlay && b2.rtc.pram[0] == 0xab
 }
+
+priv fn pmu_send_byte(mut p: Pmu, b: u64, mut adb: Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    pmu_write_data(mut p, b)
+    pmu_write_req(mut p, false, mut adb, mut keys, mut key_index, now)
+    assert !pmu_read_ack(mut p, now)
+    pmu_write_req(mut p, true, mut adb, mut keys, mut key_index, now)
+    assert pmu_read_ack(mut p, now)
+}
+
+priv fn pmu_recv_byte(mut p: Pmu, mut adb: Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) -> u64 {
+    assert !pmu_read_ack(mut p, now)
+    let v = pmu_read_data(p)
+    pmu_write_req(mut p, false, mut adb, mut keys, mut key_index, now)
+    assert pmu_read_ack(mut p, now)
+    pmu_write_req(mut p, true, mut adb, mut keys, mut key_index, now)
+    v
+}
+
+test "PMU v1 (PowerBook 100) and v2 (PowerBook 140/170) handshake, PRAM, battery, ADB, and save/load" {
+    let p1 = new_pmu(true, 15667200)
+    let adb = Adb {}
+    let keys: Vec<u8> = []
+    let kidx: u64 = 0
+    let ifr: u64 = 0
+    assert pmu_read_data(p1) == 0xff && p1.ram[0xee] == 0x20 && p1.ram[0xe2] == 0x08
+    // Read M50753 IN port 0x00EE via cmd 0xE8 -> [0xE8, 1, 0x20] (normal boot, no Target Disk Mode).
+    pmu_send_byte(mut p1, 0xe8, mut adb, mut keys, mut kidx, 100)
+    pmu_send_byte(mut p1, 3, mut adb, mut keys, mut kidx, 110)
+    pmu_send_byte(mut p1, 0x00, mut adb, mut keys, mut kidx, 120)
+    pmu_send_byte(mut p1, 0xee, mut adb, mut keys, mut kidx, 130)
+    pmu_send_byte(mut p1, 1, mut adb, mut keys, mut kidx, 140)
+    pmu_sync(mut p1, mut ifr, mut adb, mut keys, mut kidx, 200)
+    assert pmu_recv_byte(mut p1, mut adb, mut keys, mut kidx, 200) == 0xe8
+    assert pmu_recv_byte(mut p1, mut adb, mut keys, mut kidx, 200) == 1
+    assert pmu_recv_byte(mut p1, mut adb, mut keys, mut kidx, 200) == 0x20
+    assert pmu_read_data(p1) == 0xff
+    // PB100 ADB Talk R3 keyboard (0x2F) followed by 0x28 result fetch (status 0x00 = valid).
+    pmu_send_byte(mut p1, 0x20, mut adb, mut keys, mut kidx, 300)
+    pmu_send_byte(mut p1, 3, mut adb, mut keys, mut kidx, 310)
+    pmu_send_byte(mut p1, 0x2f, mut adb, mut keys, mut kidx, 320)
+    pmu_send_byte(mut p1, 0x00, mut adb, mut keys, mut kidx, 330)
+    pmu_send_byte(mut p1, 0x00, mut adb, mut keys, mut kidx, 340)
+    pmu_sync(mut p1, mut ifr, mut adb, mut keys, mut kidx, 600)
+    assert (ifr & 0x10) != 0
+    pmu_send_byte(mut p1, 0x28, mut adb, mut keys, mut kidx, 700)
+    pmu_send_byte(mut p1, 0, mut adb, mut keys, mut kidx, 710)
+    pmu_sync(mut p1, mut ifr, mut adb, mut keys, mut kidx, 800)
+    assert pmu_recv_byte(mut p1, mut adb, mut keys, mut kidx, 800) == 0x28
+    let rlen = pmu_recv_byte(mut p1, mut adb, mut keys, mut kidx, 800)
+    let rcmd = pmu_recv_byte(mut p1, mut adb, mut keys, mut kidx, 800)
+    let rstat = pmu_recv_byte(mut p1, mut adb, mut keys, mut kidx, 800)
+    let rdlen = pmu_recv_byte(mut p1, mut adb, mut keys, mut kidx, 800)
+    let rd0 = pmu_recv_byte(mut p1, mut adb, mut keys, mut kidx, 800)
+    let rd1 = pmu_recv_byte(mut p1, mut adb, mut keys, mut kidx, 800)
+    assert rlen == 5 && rcmd == 0x2f && rstat == 0x00 && rdlen == 2 && rd0 == 0x62 && rd1 == 0x02
+
+    // PMU v2 (PowerBook 140/170): XPRAM write/read, battery query, and save/load state.
+    let p2 = new_pmu(false, 25000000)
+    assert pmu_read_data(p2) != 0x7f
+    pmu_send_byte(mut p2, 0x32, mut adb, mut keys, mut kidx, 100)
+    pmu_send_byte(mut p2, 3, mut adb, mut keys, mut kidx, 110)
+    pmu_send_byte(mut p2, 0x10, mut adb, mut keys, mut kidx, 120)
+    pmu_send_byte(mut p2, 1, mut adb, mut keys, mut kidx, 130)
+    pmu_send_byte(mut p2, 0x5c, mut adb, mut keys, mut kidx, 140)
+    pmu_send_byte(mut p2, 0x3a, mut adb, mut keys, mut kidx, 200)
+    pmu_send_byte(mut p2, 2, mut adb, mut keys, mut kidx, 210)
+    pmu_send_byte(mut p2, 0x10, mut adb, mut keys, mut kidx, 220)
+    pmu_send_byte(mut p2, 1, mut adb, mut keys, mut kidx, 230)
+    pmu_sync(mut p2, mut ifr, mut adb, mut keys, mut kidx, 300)
+    assert pmu_recv_byte(mut p2, mut adb, mut keys, mut kidx, 300) == 0x3a
+    assert pmu_recv_byte(mut p2, mut adb, mut keys, mut kidx, 300) == 1
+    assert pmu_recv_byte(mut p2, mut adb, mut keys, mut kidx, 300) == 0x5c
+    let w = new_state_writer(1024)
+    save_pmu_state(mut w, p2)
+    let p2_copy = new_pmu(false, 25000000)
+    let r = StateReader {}
+    load_pmu_state(mut r, w.buf, mut p2_copy)
+    assert p2_copy.pram[0x10] == 0x5c && p2_copy.transactions == p2.transactions
+}
+
+test "PowerBook 100 bus map, 640x400 LCD, RAM sizes, and save/load state" {
+    let rom: Vec<u8> = Vec.filled(262144, 0)
+    rom[0] = 0x00; rom[1] = 0x01; rom[2] = 0x00; rom[3] = 0x00 // SP
+    rom[4] = 0x00; rom[5] = 0x90; rom[6] = 0x00; rom[7] = 0x10 // PC = 0x900010
+    rom[0x10] = 0x4e; rom[0x11] = 0x71 // NOP
+    rom[0x12] = 0x60; rom[0x13] = 0xfe // BRA.S .
+    let b = machine_with_ram(move rom, .PowerBook100, 4194304)?
+    assert b.model.rom_size() == 262144 && b.model.has_scsi() && b.model.has_superdrive()
+    assert b.model.accepts_disk(1474560) && b.model.accepts_disk(819200) && !b.model.accepts_disk(409600)
+    assert b.model.valid_ram(2097152) && b.model.valid_ram(4194304) && b.model.valid_ram(6291456) && b.model.valid_ram(8388608)
+    assert !b.model.valid_ram(1048576) && !b.model.valid_ram(16777216)
+    let c = reset(mut b)?
+    assert c.pc == 0x900010
+    step(mut c, mut b)?
+    assert !b.overlay // ROM access at 0x900000 clears overlay on PB100
+    // LCD framebuffer at 0xFA8000 -> PBM P4 640x400.
+    write_byte(mut b, 0xfa8000, 0x80, 5)?
+    assert read_byte(mut b, 0xfa8000, 5)? == 0x80
+    let pbm = screen(b)
+    assert pbm.len() == 11 + 32000 && pbm[11] == 0x80
+    // Save/load state round-trip.
+    let snap = save_state(c, b)
+    let b2 = machine(Vec.filled(262144, 0), .PowerBook100)?
+    let c2 = reset(mut b2)?
+    assert load_state(mut c2, mut b2, snap)
+    assert c2.pc == c.pc && read_byte(mut b2, 0xfa8000, 5)? == 0x80
+}

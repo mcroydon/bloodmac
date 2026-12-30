@@ -978,7 +978,7 @@ priv fn control_mode(op: u64) -> bool {
 
 pub fn step(mut c: Cpu, mut b: Bus) fails { Fault } {
     if b.via.ier != 0 && (b.cycles >= b.via_next_event || b.cycles < b.via.last_cycle) { via_sync(mut b) }
-    let level = if b.ipl < 2 && b.scc.pending != 0 && (b.scc.master & 8) != 0 { 2 }
+    let level = if b.ipl < 2 && ((b.scc.pending != 0 && (b.scc.master & 8) != 0) || (b.model == .PowerBook100 && scc_irq_active(b.scc))) { 2 }
         else if b.ipl == 0 && (b.via.ier & b.via.ifr) != 0 { 1 } else { b.ipl }
     if b.level7_pending || (level != 7 && level > ((c.sr >> 8) & 7)) {
         let accepted = if b.level7_pending { 7 } else { level }

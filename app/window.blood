@@ -60,9 +60,10 @@ priv fn draw_display(d: Display, mut v: ui.View<u64>) {
 }
 
 priv fn expand_screen(bits: [u8], mut rgba: Vec<u8>) {
-    if bits.len() < 21888 || rgba.len() < 21888 * 32 { return }
+    let n = bits.len()
+    if n == 0 || rgba.len() < n * 32 { return }
     let p: u64 = 0
-    for i in 0..21888 {
+    for i in 0..n {
         let byte = bits[i].to_u64()
         let s0: u8 = if (byte & 128) == 0 { 255 } else { 0 }
         let s1: u8 = if (byte & 64) == 0 { 255 } else { 0 }
@@ -179,7 +180,7 @@ priv fn follow(mut b: macplus.Bus, mut p: Pointer, mut c: macplus.Cpu) fails { m
     if !p.active { return }
     let motion = pointer_motion(mut p, macplus.word_at(b.ram, 0x832), macplus.word_at(b.ram, 0x830), 6)
     if motion.button is .Some(down) { macplus.mouse_button(mut b, down) }
-    if b.model.is_se() {
+    if b.model.is_se() || b.model == .PowerBook100 {
         macplus.adb_motion(mut b,
             if motion.right { motion.x.to_i64() } else { 0 - motion.x.to_i64() },
             if motion.down { motion.y.to_i64() } else { 0 - motion.y.to_i64() })
@@ -230,10 +231,15 @@ impl WindowGuest for CompactGuest {
     fn release_mouse(mut g: CompactGuest) { macplus.mouse_button(mut g.bus, false) }
     fn tick_frame(mut g: CompactGuest, mut pointer: Pointer, frame: u64) fails { macplus.Fault, mac30.Fault } {
         follow(mut g.bus, mut pointer, mut g.cpu)?
-        let end = frame * 130240
+        let frame_cycles: u64 = if g.bus.model == .PowerBook100 { 260480 } else { 130240 }
+        let end = frame * frame_cycles
         while g.bus.cycles < end { macplus.step(mut g.cpu, mut g.bus)? }
     }
     fn pixels(mut g: CompactGuest, mut rgba: Vec<u8>) {
+        if g.bus.model == .PowerBook100 {
+            expand_screen(g.bus.vram.view_of()[0..32000], mut rgba)
+            return
+        }
         macplus.sync_video(mut g.bus)
         expand_screen(g.bus.raster, mut rgba)
     }
@@ -264,7 +270,10 @@ impl WindowGuest for CompactGuest {
     fn hard_reset(mut g: CompactGuest) fails { macplus.Fault, mac30.Fault } {
         macplus.hard_reset(mut g.cpu, mut g.bus)?
     }
-    fn current_frame(g: CompactGuest) -> u64 { g.bus.cycles / 130240 }
+    fn current_frame(g: CompactGuest) -> u64 {
+        let frame_cycles: u64 = if g.bus.model == .PowerBook100 { 260480 } else { 130240 }
+        g.bus.cycles / frame_cycles
+    }
 }
 
 priv struct Se30Guest {
@@ -292,7 +301,7 @@ impl WindowGuest for Se30Guest {
                 g.bus.adb.button = down
                 g.bus.adb.mouse_pending = true
             }
-            let is_egret = g.bus.model == .ClassicII || g.bus.model == .IIsi || g.bus.model == .LCII || g.bus.model == .ColorClassic || g.bus.model == .LCIII || g.bus.model == .ColorClassicII
+            let is_egret = g.bus.model == .ClassicII || g.bus.model == .IIsi || g.bus.model == .LCII || g.bus.model == .ColorClassic || g.bus.model == .LCIII || g.bus.model == .ColorClassicII || g.bus.model == .PowerBook140 || g.bus.model == .PowerBook170
             let step_x = if is_egret {
                 if motion.x > 30 { 15 } else if motion.x > 1 { motion.x / 2 } else { motion.x }
             } else { motion.x }
@@ -307,7 +316,7 @@ impl WindowGuest for Se30Guest {
         mac30.run_until_cycle(mut g.cpu, mut g.bus, end)?
     }
     fn pixels(mut g: Se30Guest, mut rgba: Vec<u8>) {
-        if g.bus.model == .Se30 || g.bus.model == .ClassicII { expand_screen(mac30.frame_bits(g.bus), mut rgba) }
+        if g.bus.model == .Se30 || g.bus.model == .ClassicII || g.bus.model == .PowerBook140 || g.bus.model == .PowerBook170 { expand_screen(mac30.frame_bits(g.bus), mut rgba) }
         else { mac30.render_rgba(g.bus, mut rgba) }
     }
     fn capture(g: Se30Guest) -> Vec<u8> { mac30.screen(g.bus) }
@@ -426,7 +435,10 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
     }
     let b = macplus.machine_with_ram(move image, model, opts.ram_bytes)?
     let pram_in = read_optional(opts.pram_path, 4096)
-    if !pram_in.is_empty() { macplus.load_pram(mut b.rtc, pram_in) }
+    if !pram_in.is_empty() {
+        if model == .PowerBook100 { macplus.pmu_load_pram(mut b.pmu, pram_in) }
+        else { macplus.load_pram(mut b.rtc, pram_in) }
+    }
     let scsi_base: Vec<u8> = []
     if !opts.scsi_path.is_empty() {
         let scsi_img = read_optional(opts.scsi_path, MAX_SCSI_BYTES)
@@ -470,18 +482,24 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
         .SE => "Bloodmac — Macintosh SE",
         .SeFdhd => "Bloodmac — Macintosh SE FDHD",
         .Classic => "Bloodmac — Macintosh Classic",
+        .PowerBook100 => "Bloodmac — Macintosh PowerBook 100",
     }
     let has_cd = for m in opts.scsi_mounts.view_of() { if m.cdrom { break true } } else { false }
     let (serial_live, _) = if check.is_empty() { open_host_io(opts, false) } else { (false, false) }
     let title = format_window_title(base_title, b.ram.len(), b.scsi.has_targets, has_cd, false, serial_live)
     let hd = b.drive.high_density
+    let gw: u64 = if model == .PowerBook100 { 640 } else { 512 }
+    let gh: u64 = if model == .PowerBook100 { 400 } else { 342 }
     let guest = CompactGuest { bus: move b, cpu: move c }
     let swaps = load_swap_disks(opts.swap_disks, model.has_superdrive(), model.disk_size())
-    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, 512, 342, swaps, serial_live, false, model.has_superdrive(), model.disk_size(), state_path)?
+    let rc = play_window(mut guest, title, check, hd, model == .Mac128K, false, gw, gh, swaps, serial_live, false, model.has_superdrive(), model.disk_size(), state_path)?
     if !opts.state_save_path.is_empty() {
         std.sys.Fs.write(opts.state_save_path, guest.save_snapshot())?
     }
-    if !opts.pram_path.is_empty() { std.sys.Fs.write(opts.pram_path, macplus.save_pram(guest.bus.rtc))? }
+    if !opts.pram_path.is_empty() {
+        let pdata = if model == .PowerBook100 { macplus.pmu_save_pram(guest.bus.pmu) } else { macplus.save_pram(guest.bus.rtc) }
+        std.sys.Fs.write(opts.pram_path, pdata)?
+    }
     if !opts.overlay_path.is_empty() && guest.bus.drive.dirty {
         std.sys.Fs.write(opts.overlay_path, macplus.export_overlay(guest.bus.drive, disk))?
     }
@@ -503,6 +521,9 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
         .ColorClassic => mac30.color_classic(move image)?,
         .LCIII => mac30.lc3(move image)?,
         .ColorClassicII => mac30.color_classic2(move image)?,
+        .PowerBook140 => mac30.pb140(move image)?,
+        .PowerBook170 => mac30.pb170(move image)?,
+        .IIfx => mac30.iifx(move image, move video)?,
         .Se30 => mac30.machine(move image, move video)?,
     }
     if !mac30.set_ram(mut b, opts.ram_bytes) {
@@ -540,7 +561,7 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
     }
     mount_extra_scsi(mut b.scsi, opts.scsi_mounts.view_of())
     b.scc.loopback = opts.serial_loopback
-    if (opts.ethernet || opts.eth_local_port != 0) && (model == .MacII || model == .IIci || model == .IIsi || model == .IIcx || model == .IIx) {
+    if (opts.ethernet || opts.eth_local_port != 0) && (model == .MacII || model == .IIci || model == .IIsi || model == .IIcx || model == .IIx || model == .IIfx) {
         mac30.enable_ethernet(mut b.eth)
     }
     if !disk.is_empty() {
@@ -578,6 +599,9 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
         .ColorClassic => "Bloodmac — Macintosh Color Classic",
         .LCIII => "Bloodmac — Macintosh LC III",
         .ColorClassicII => "Bloodmac — Macintosh Color Classic II",
+        .PowerBook140 => "Bloodmac — Macintosh PowerBook 140",
+        .PowerBook170 => "Bloodmac — Macintosh PowerBook 170",
+        .IIfx => "Bloodmac — Macintosh IIfx",
         .Se30 => "Bloodmac — Macintosh SE/30",
     }
     let has_cd = for m in opts.scsi_mounts.view_of() { if m.cdrom { break true } } else { false }

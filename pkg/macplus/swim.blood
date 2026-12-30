@@ -98,6 +98,15 @@ priv fn swim_receive(mut s: Swim, mut d: Drive, side: u64, now: u64) {
     }
 }
 
+pub fn swim_dat1byte(mut chip: Swim, mut drive: Drive, now: u64, port: u64) -> bool {
+    if (chip.mode & 64) == 0 { return false }
+    let side = (port >> 5) & 1
+    let internal = (port & 16) == 0 && swim_internal(chip, now)
+    if (chip.mode & 16) != 0 { return internal && (chip.mode & 8) != 0 } // write mode ready
+    if internal { swim_receive(mut chip, mut drive, side, now) }
+    chip.count > 0
+}
+
 pub fn swim_access(mut chip: Swim, mut drive: Drive, now: u64, addr: u64, write: bool, value: u64, port: u64) -> u64 {
     let side = (port >> 5) & 1
     let internal = (port & 16) == 0 && swim_internal(chip, now)
@@ -194,8 +203,8 @@ pub fn swim_access(mut chip: Swim, mut drive: Drive, now: u64, addr: u64, write:
         _ => {
             let last = if s.count == 0 { 0 } else if s.count == 1 { s.first } else { s.second }
             (if s.count > 0 && (s.first & 256) != 0 { 1 } else { 0 }) |
-            (if (last & 512) == 0 { 2 } else { 0 }) |
-            (if !internal || sense(drive, pins, now) { 8 } else { 0 }) |
+            (if (if s.count == 0 { s.crc != 0 } else { (last & 512) == 0 }) { 2 } else { 0 }) |
+            (if !internal || sense(drive, pins, now) { 12 } else { 0 }) |
             (if (s.mode & 128) != 0 || now < s.hold { 16 } else { 0 }) |
             (if s.error != 0 { 32 } else { 0 }) |
             (if s.count == 2 { 64 } else { 0 }) |

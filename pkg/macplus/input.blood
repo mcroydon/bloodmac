@@ -32,7 +32,7 @@ pub fn mouse_edge(mut b: Bus, axis: u64, positive: bool) {
 }
 
 pub fn mouse_button(mut b: Bus, down: bool) {
-    if b.model.is_se() { adb_button(mut b, down); return }
+    if b.model.is_se() || b.model == .PowerBook100 { adb_button(mut b, down); return }
     if down { b.via.inputs_b &= 247 } else { b.via.inputs_b |= 8 }
 }
 
@@ -71,8 +71,9 @@ pub fn host_key_to_adb(code: u64) -> u64 {
 }
 
 pub fn key_change(mut b: Bus, mut held: u64, code: u64, down: bool) {
-    let mapped = if b.model.is_se() { host_key_to_adb(code) } else { code }
-    queue_key(mut b.keys, mut held, mapped, down, b.model.is_se())
+    let adb = b.model.is_se() || b.model == .PowerBook100
+    let mapped = if adb { host_key_to_adb(code) } else { code }
+    queue_key(mut b.keys, mut held, mapped, down, adb)
 }
 
 pub fn queue_adb_key(mut keys: Vec<u8>, mut held: u64, code: u64, down: bool) {

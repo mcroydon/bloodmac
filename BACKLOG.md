@@ -1,11 +1,11 @@
 # Bloodmac backlog
 
-Bloodmac `0.1.7` covers 18 classic 68k Macs across 1984–1993 (128K through
-Color Classic II, System 1.0 through Mac OS 7.5.3, up to 36 MiB RAM and 24-bit
-Millions of Colors; see [ROADMAP.md](ROADMAP.md)). Upcoming work is organized
-by track:
+Bloodmac `0.1.8` covers **22 classic 68k Macs** across 1984–1993 (128K through
+Color Classic II, PowerBook 100/140/170, and Macintosh IIfx; System 1.0 through
+Mac OS 7.5.3, up to 128 MiB RAM and 24-bit Millions of Colors; see
+[ROADMAP.md](ROADMAP.md)). Upcoming work is organized by track:
 
-## Track 3 (remaining) — Portables & Macintosh IIfx
+## Track 3 (complete) — Portables & Macintosh IIfx
 
 - [x] **Macintosh LC III / Color Classic II** — 32-bit clean Sonora/Ardbeg bus
   with up to 36 MiB RAM, 768 KiB VRAM, and `640×480` / `512×384` 16bpp Thousands
@@ -13,9 +13,13 @@ by track:
 - [x] **24-bit NuBus Direct Color card** — Apple Macintosh Display Card 8•24
   (`341-0868.BIN` / JMFB, 1 MiB VRAM, `--video-rom PATH`, `--monitor 12|13|16|21`)
   supporting 24-bit Millions of Colors (`640×480`), 16" (`832×624`), and 21"
-  (`1152×870`) displays on Mac II / IIx / IIcx / IIci / IIsi.
-- [ ] **PowerBook 100 / 140 / 170** — M50753 PMU controller + 640×400 LCD.
-- [ ] **Macintosh IIfx** — OSS interrupt controller, SCSI DMA, and dual 65C02 IOPs.
+  (`1152×870`) displays on Mac II / IIx / IIcx / IIci / IIsi / IIfx.
+- [x] **PowerBook 100 / 140 / 170** — clean-room M50753 PMU v1/v2 HLE + 640×400
+  LCD + JAWS (`--model pb100`, `pb140-*`, `pb170-*`, verified on System 6.0.8,
+  System 7.0.1, and 8 MiB Mac OS 7.5.3 with Control Strip).
+- [x] **Macintosh IIfx** — OSS interrupt controller, SCSI DMA, and dual
+  clean-room Rockwell 65C02 + Apple 343S1021 PIC IOPs (`iifx-*`, verified on
+  1.44MB System 6.0.8 floppy, System 7.0.1, and 16 MiB Mac OS 7.5.3).
 
 ## Track 4 (remaining) — Engine speed & deep verification
 

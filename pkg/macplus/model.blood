@@ -11,6 +11,7 @@ pub enum Model {
     SE,
     SeFdhd,
     Classic,
+    PowerBook100,
 }
 
 pub fn Model.ram_size(model: Model) -> u64 {
@@ -19,7 +20,7 @@ pub fn Model.ram_size(model: Model) -> u64 {
         .Mac512Ke => 524288,
         .Mac128K => 131072,
         .Mac512K => 524288,
-        .SE | .SeFdhd | .Classic => 4194304,
+        .SE | .SeFdhd | .Classic | .PowerBook100 => 4194304,
     }
 }
 
@@ -28,11 +29,12 @@ pub fn Model.valid_ram(model: Model, bytes: u64) -> bool {
         .Mac128K => bytes == 131072,
         .Mac512K | .Mac512Ke => bytes == 524288,
         .Plus | .SE | .SeFdhd | .Classic => bytes == 1048576 || bytes == 2097152 || bytes == 4194304,
+        .PowerBook100 => bytes == 2097152 || bytes == 4194304 || bytes == 6291456 || bytes == 8388608,
     }
 }
 
 pub fn Model.has_scsi(model: Model) -> bool {
-    model == .Plus || model.is_se()
+    model == .Plus || model.is_se() || model == .PowerBook100
 }
 
 pub fn Model.is_se(model: Model) -> bool {
@@ -40,12 +42,12 @@ pub fn Model.is_se(model: Model) -> bool {
 }
 
 pub fn Model.has_superdrive(model: Model) -> bool {
-    model == .SeFdhd || model == .Classic
+    model == .SeFdhd || model == .Classic || model == .PowerBook100
 }
 
 pub fn Model.rom_size(model: Model) -> u64 {
     if model == .Classic { 524288 }
-    else if model.is_se() { 262144 }
+    else if model.is_se() || model == .PowerBook100 { 262144 }
     else if model == .Mac128K || model == .Mac512K { 65536 }
     else { 131072 }
 }

@@ -196,6 +196,7 @@ priv fn model_id(m: Model) -> u64 {
         .SE => 5,
         .SeFdhd => 6,
         .Classic => 7,
+        .PowerBook100 => 8,
     }
 }
 
@@ -224,6 +225,9 @@ pub fn save_state(c: Cpu, b: Bus) -> Vec<u8> {
     save_scc_state(mut w, b.scc)
     save_adb_state(mut w, b.adb)
     save_floppy_state(mut w, b.iwm, b.swim, b.drive)
+    save_pmu_state(mut w, b.pmu)
+    sw_bytes(mut w, b.vram.view_of())
+    for i in 0..64 { sw_u8(mut w, b.asc_regs[i]) }
     sw_bytes(mut w, b.ram.view_of())
     sw_bytes(mut w, b.raster.view_of())
     move w.buf
@@ -255,6 +259,9 @@ pub fn load_state(mut c: Cpu, mut b: Bus, data: [u8]) -> bool {
     load_scc_state(mut r, data, mut b.scc)
     load_adb_state(mut r, data, mut b.adb)
     load_floppy_state(mut r, data, mut b.iwm, mut b.swim, mut b.drive)
+    load_pmu_state(mut r, data, mut b.pmu)
+    sr_copy_exact(mut r, data, mut b.vram)
+    for i in 0..64 { b.asc_regs[i] = sr_u8(mut r, data) }
     sr_copy_exact(mut r, data, mut b.ram)
     let rn = sr_u32(mut r, data)
     if !r.ok || r.pos + rn > data.len() { return false }
@@ -272,6 +279,8 @@ pub fn load_state(mut c: Cpu, mut b: Bus, data: [u8]) -> bool {
 
 pub fn hard_reset(mut c: Cpu, mut b: Bus) fails { Fault } {
     for i in 0..b.ram.len() { b.ram[i] = 0 }
+    for i in 0..b.vram.len() { b.vram[i] = 0 }
+    for i in 0..64 { b.asc_regs[i] = 0 }
     for i in 0..b.raster.len() { b.raster[i] = 0 }
     b.overlay = true
     b.cycles = 0
@@ -281,8 +290,15 @@ pub fn hard_reset(mut c: Cpu, mut b: Bus) fails { Fault } {
     b.frame_end = 130240
     b.line_start = 0
     b.line_end = 352
-    b.next_vblank = 130240
-    b.next_sec = 7833600
+    b.next_vblank = if b.model == .PowerBook100 { 260480 } else { 130240 }
+    b.next_sec = if b.model == .PowerBook100 { 15667200 } else { 7833600 }
+    if b.model == .PowerBook100 {
+        let saved_pram = b.pmu.pram
+        let secs = b.pmu.seconds
+        b.pmu = new_pmu(true, 15667200)
+        b.pmu.pram = saved_pram
+        b.pmu.seconds = secs
+    }
     b.via_next_event = 0
     b.next_fetch = 9856
     b.fetch_index = 0

@@ -526,3 +526,100 @@ test "Apple Display Card 8-24 JMFB 24-bit direct color pack/unpack, extended sen
     render_rgba(b, mut rgba)
     assert rgba[0] == 0x12 && rgba[1] == 0x34 && rgba[2] == 0x56 && rgba[3] == 255
 }
+
+test "PowerBook 140 and PowerBook 170 JAWS ID, FPU, 640x400 LCD mirror, and save/load state" {
+    let rom140: Vec<u8> = Vec.filled(1048576, 0)
+    rom140[0] = 0x00; rom140[1] = 0x01; rom140[2] = 0x00; rom140[3] = 0x00
+    rom140[4] = 0x40; rom140[5] = 0x80; rom140[6] = 0x00; rom140[7] = 0x10
+    rom140[0x10] = 0xf2; rom140[0x11] = 0x80; rom140[0x12] = 0x00; rom140[0x13] = 0x00 // FNOP
+    let b140 = pb140(move rom140)?
+    let c140 = reset(b140)?
+    b140.overlay = false
+    // Vector 11 (F-line trap) at 0x2c -> 0x40800100; PB140 has no FPU so FNOP traps to F-line.
+    write(mut b140, 0x2c, 4, 0x40800100)?
+    step(mut c140, mut b140)?
+    assert c140.pc == 0x40800100 && read(b140, 0x50fb4000, 1)? == 0
+    assert display_width(b140) == 640 && display_height(b140) == 400
+    assert set_ram(mut b140, 2097152) && set_ram(mut b140, 4194304) && set_ram(mut b140, 6291456) && set_ram(mut b140, 8388608)
+    assert !set_ram(mut b140, 1048576) && !set_ram(mut b140, 16777216)
+
+    let rom170: Vec<u8> = Vec.filled(1048576, 0)
+    rom170[0] = 0x00; rom170[1] = 0x01; rom170[2] = 0x00; rom170[3] = 0x00
+    rom170[4] = 0x40; rom170[5] = 0x80; rom170[6] = 0x00; rom170[7] = 0x10
+    rom170[0x10] = 0xf2; rom170[0x11] = 0x80; rom170[0x12] = 0x00; rom170[0x13] = 0x00 // FNOP
+    let b170 = pb170(move rom170)?
+    let c170 = reset(b170)?
+    b170.overlay = false
+    // PB170 has 68882 FPU so FNOP advances PC past 4-byte instruction without trapping.
+    step(mut c170, mut b170)?
+    assert c170.pc == 0x40800014 && read(b170, 0x50fb4000, 1)? == 1
+    // 32 KiB monochrome LCD at 0xFEE00000 mirrors at 0xFEE08000 and renders PBM P4 640x400.
+    write(mut b170, 0xfee00000, 1, 0x80)?
+    assert read(b170, 0xfee08000, 1)? == 0x80
+    let pbm = screen(b170)
+    assert pbm.len() == 11 + 32000 && pbm[11] == 0x80
+    // Save/load state round-trip.
+    let snap = save_state(c170, b170)
+    let b170_2 = pb170(Vec.filled(1048576, 0))?
+    let c170_2 = reset(b170_2)?
+    assert load_state(mut c170_2, mut b170_2, snap)
+    assert c170_2.pc == c170.pc && read(b170_2, 0xfee00000, 1)? == 0x80
+}
+
+test "Macintosh IIfx 65C02 IOP CPU, PIC timer/host IRQ, OSS, SCSI DMA, and save/load state" {
+    let rom: Vec<u8> = Vec.filled(524288, 0)
+    rom[0] = 0x00; rom[1] = 0x01; rom[2] = 0x00; rom[3] = 0x00
+    rom[4] = 0x40; rom[5] = 0x80; rom[6] = 0x00; rom[7] = 0x10
+    rom[0x10] = 0x4e; rom[0x11] = 0x71 // NOP
+    let vrom: Vec<u8> = Vec.filled(32768, 0)
+    vrom[0x7fff] = 0x78
+    let b = iifx(move rom, move vrom)?
+    let c = reset(b)?
+    b.overlay = false
+    // VIA1 PA reports IIfx machine ID 0xD3; RAM supports 4m..128m.
+    assert read(b, 0x50f01e00, 1)? == 0xd3
+    assert b.model.valid_ram(4194304) && b.model.valid_ram(16777216) && b.model.valid_ram(134217728)
+    assert !b.model.valid_ram(2097152)
+    // OSS IRQ level programming and 60 Hz VBL clear at 0x50F1A207.
+    write(mut b, 0x50f1a00a, 1, 1)? // OSS_60HZ = level 1
+    b.oss_pending |= 1 << 10
+    assert (read_data(mut b, 0x50f1a202, 1)? & 4) != 0
+    write(mut b, 0x50f1a207, 1, 0)?
+    assert (b.oss_pending & (1 << 10)) == 0 && (read_data(mut b, 0x50f1a202, 1)? & 4) == 0
+    // IIfx bus error probe range 0x50F24000..0x50F27FFF faults cleanly.
+    let faulted = try { let _ = read(b, 0x50f24000, 1)?; false } catch { Fault.EmptySlot(_) => true, _ => ? }
+    assert faulted
+    // Upload a 65C02 + Rockwell bit-op + BCD + host-IRQ test program into swim_iop via host registers!
+    // Program at 0x0400:
+    //   LDA #$15; SED; CLC; ADC #$27; CLD -> A=$42; STA $10
+    //   STZ $11; SMB3 $11; BBS3 $11, +2; STZ $10; RMB3 $11; BBR3 $11, +2; STZ $10
+    //   LDA #$04; STA $F035 (raise INTHST0!); STP
+    let prog: Vec<u8> = [
+        0xa9, 0x15, 0xf8, 0x18, 0x69, 0x27, 0xd8, 0x85, 0x10,
+        0x64, 0x11, 0xb7, 0x11, 0xbf, 0x11, 0x02, 0x64, 0x10,
+        0x37, 0x11, 0x3f, 0x11, 0x02, 0x64, 0x10,
+        0xa9, 0x04, 0x8d, 0x35, 0xf0, 0xdb,
+    ]
+    // Enable auto-increment (bit 1) while keeping /RSTPIC asserted (bit 2 = 0).
+    write(mut b, 0x50f12004, 1, 0x02)?
+    write(mut b, 0x50f12000, 1, 0x04)?; write(mut b, 0x50f12002, 1, 0x00)?
+    for byte in prog.view_of() { write(mut b, 0x50f12008, 1, byte.to_u64())? }
+    // Reset vector at 0x7FFC = 0x0400.
+    write(mut b, 0x50f12000, 1, 0x7f)?; write(mut b, 0x50f12002, 1, 0xfc)?
+    write(mut b, 0x50f12008, 1, 0x00)?; write(mut b, 0x50f12008, 1, 0x04)?
+    // Release /RSTPIC (bit 2 = 1) and advance bus cycles so 65C02 runs.
+    write(mut b, 0x50f12004, 1, 0x06)?
+    b.cycles += 2000
+    iop_sync(mut b.swim_iop, b.cycles, mut b.scc, mut b.iwm, mut b.swim, mut b.drive, mut b.adb, mut b.keys, mut b.key_index, b.via1_a)
+    assert b.swim_iop.ram[0x10] == 0x42 && b.swim_iop.ram[0x11] == 0x00 && b.swim_iop.hint && b.swim_iop.stopped
+    // Host acknowledges INTHST0 (bit 4 = 0x10) -> clears hint.
+    write(mut b, 0x50f12004, 1, 0x16)?
+    assert !b.swim_iop.hint
+    // Save/load state round-trip preserves IOP RAM and OSS levels.
+    step(mut c, mut b)?
+    let snap = save_state(c, b)
+    let b2 = iifx(Vec.filled(524288, 0), Vec.filled(32768, 0))?
+    let c2 = reset(b2)?
+    assert load_state(mut c2, mut b2, snap)
+    assert c2.pc == c.pc && b2.swim_iop.ram[0x10] == 0x42 && b2.oss_levels[10] == 1
+}

@@ -223,7 +223,7 @@ pub fn floppy_access(mut iwm: Iwm, mut swim: Swim, mut drive: Drive, now: u64, a
 // Drain elapsed HBlanks before RAM or VIA writes can change the sample.
 // Internal CPU cycles may cross more than one event before a bus write.
 pub fn sync_audio(mut b: Bus) {
-    if !b.capture_audio && !b.drive.pwm_spindle { return }
+    if b.model == .PowerBook100 || (!b.capture_audio && !b.drive.pwm_spindle) { return }
     while b.next_sample <= b.cycles {
         if b.capture_audio { sample_audio(mut b) }
         else {
@@ -260,7 +260,7 @@ pub fn sample_audio(mut b: Bus) {
 // before page changes, video RAM writes and capture, preserving pixels the
 // beam already passed even if the CPU repaints them later in the same frame.
 pub fn sync_video(mut b: Bus) {
-    if b.raster.is_empty() || b.next_fetch > b.cycles { return }
+    if b.model == .PowerBook100 || b.raster.is_empty() || b.next_fetch > b.cycles { return }
     let base = screen_base(b)
     while b.next_fetch <= b.cycles {
         let i = b.fetch_index
@@ -284,6 +284,11 @@ priv fn screen_base(b: Bus) -> u64 {
 
 pub fn screen(b: Bus) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
+    if b.model == .PowerBook100 {
+        out.push_str("P4\n640 400\n")
+        out.push_bytes(b.vram.view_of()[0..32000])
+        return std.bytes.Bytes.into_vec(move out)
+    }
     out.push_str("P4\n512 342\n")
     if b.raster.is_empty() {
         let base = screen_base(b)

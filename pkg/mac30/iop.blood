@@ -1,0 +1,1091 @@
+namespace mac30
+
+// Clean-room Rockwell 65C02 CPU core + Apple 343S1021 PIC (IOP) + 1-wire ADB bus
+// for Macintosh IIfx (SCC IOP and SWIM/ADB IOP).
+// Executes unmodified IOP firmware uploaded directly from the Macintosh IIfx ROM
+// into each PIC's 32 KiB shared RAM — zero external IOP ROM blobs required.
+// Hardware reference: MAME applepic.cpp, maciifx.cpp, and Linux asm/mac_iop.h.
+
+// 1-wire open-collector ADB bus driven by SWIM IOP GPOUT0 / GPIN.
+// IOP 65C02 runs at C15M / 8 = 1.9584 MHz (~2 cycles per microsecond).
+pub struct AdbWire {
+    host_low: bool = false,
+    dev_low: bool = false,
+    last_edge: u64 = 0,
+    state: u64 = 0, // 0=idle, 1=attn_low, 2=sync_high, 3=cmd_low, 4=cmd_high, 5=tlt, 6=tx_bits, 7=rx_listen_start, 8=rx_listen_low, 9=rx_listen_high
+    cmd: u64 = 0,
+    bit_count: u64 = 0,
+    low_dur: u64 = 0,
+    listen_data: [u8; 8] = [0; 8],
+    listen_len: u64 = 0,
+    tx_bits: [u8; 80] = [0; 80], // 0=0-bit, 1=1-bit, 2=stop-bit
+    tx_len: u64 = 0,
+    tx_pos: u64 = 0,
+    tx_phase: u64 = 0, // 0=low half, 1=high half
+    next_event: u64 = 0,
+    kbd_addr: u64 = 2,
+    kbd_handler: u64 = 2,
+    mouse_addr: u64 = 3,
+    mouse_handler: u64 = 1,
+}
+
+priv fn adb_wire_prepare_talk(mut w: AdbWire, mut adb: macplus.Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    let addr = (w.cmd >> 4) & 15
+    let reg = w.cmd & 3
+    let d0: u64 = 0
+    let d1: u64 = 0
+    let has_data = false
+    if addr == w.kbd_addr {
+        if reg == 3 {
+            d0 = 0x60 | w.kbd_addr
+            d1 = w.kbd_handler
+            has_data = true
+        } else if reg == 2 {
+            d0 = 0xff
+            d1 = 0xff
+            has_data = true
+        } else if reg == 0 && key_index < keys.len() {
+            d0 = keys[key_index].to_u64()
+            key_index += 1
+            d1 = if key_index < keys.len() {
+                let k = keys[key_index].to_u64()
+                key_index += 1
+                k
+            } else { 0xff }
+            if key_index >= keys.len() { keys.clear(); key_index = 0 }
+            has_data = true
+        }
+    } else if addr == w.mouse_addr {
+        if reg == 3 {
+            d0 = 0x60 | w.mouse_addr
+            d1 = w.mouse_handler
+            has_data = true
+        } else if reg == 0 && adb.mouse_pending {
+            let dx = if adb.dx > 15 { 15 } else if adb.dx < -15 { -15 } else { adb.dx }
+            let dy = if adb.dy > 15 { 15 } else if adb.dy < -15 { -15 } else { adb.dy }
+            adb.dx -= dx
+            adb.dy -= dy
+            if adb.dx == 0 && adb.dy == 0 { adb.mouse_pending = false }
+            d0 = (if adb.button { 0 } else { 128 }) | ((dy & 127).to_u64())
+            d1 = 128 | ((dx & 127).to_u64())
+            has_data = true
+        }
+    }
+    if !has_data {
+        w.state = 0
+        w.next_event = 0
+        return
+    }
+    // Build bit sequence: Start bit (1), 16 data bits (MSB first), Stop bit (2).
+    w.tx_bits[0] = 1
+    for i in 0..8 { w.tx_bits[1 + i] = ((d0 >> (7 - i)) & 1).to_u8() }
+    for i in 0..8 { w.tx_bits[9 + i] = ((d1 >> (7 - i)) & 1).to_u8() }
+    w.tx_bits[17] = 2
+    w.tx_len = 18
+    w.tx_pos = 0
+    w.tx_phase = 0
+    w.state = 5 // Tlt wait (~180 us = 350 65C02 cycles)
+    w.next_event = now + 350
+}
+
+priv fn adb_wire_finish_listen(mut w: AdbWire) {
+    let addr = (w.cmd >> 4) & 15
+    let reg = w.cmd & 3
+    if reg == 3 && w.listen_len >= 2 {
+        let next_addr = w.listen_data[0].to_u64() & 15
+        let next_handler = w.listen_data[1].to_u64()
+        if addr == w.kbd_addr {
+            if next_handler == 0xfe { w.kbd_addr = next_addr }
+            else if next_handler != 0 && next_handler != 0xff { w.kbd_handler = next_handler }
+        } else if addr == w.mouse_addr {
+            if next_handler == 0xfe { w.mouse_addr = next_addr }
+            else if next_handler != 0 && next_handler != 0xff { w.mouse_handler = next_handler }
+        }
+    }
+}
+
+priv fn adb_wire_host_write(mut w: AdbWire, pull_low: bool, mut adb: macplus.Adb, mut keys: Vec<u8>, mut key_index: u64, now: u64) {
+    if pull_low == w.host_low { return }
+    let dt = if now >= w.last_edge { now - w.last_edge } else { 0 }
+    w.last_edge = now
+    w.host_low = pull_low
+    if pull_low {
+        // Falling edge from host (high -> low).
+        if w.state == 5 || w.state == 6 {
+            // Host interrupted device response; abort.
+            w.dev_low = false
+            w.state = 1
+            w.next_event = 0
+            return
+        }
+        if w.state == 0 {
+            w.state = 1 // potential attention or reset
+        } else if w.state == 2 {
+            // End of sync high -> start of command bit 0 low
+            w.cmd = 0
+            w.bit_count = 0
+            w.state = 3
+        } else if w.state == 4 {
+            // End of previous command bit high -> next command bit low (or stop bit)
+            if w.bit_count < 8 {
+                let bit: u64 = if w.low_dur < dt { 1 } else { 0 }
+                w.cmd = (w.cmd << 1) | bit
+                w.bit_count += 1
+            }
+            w.state = 3
+        } else if w.state == 7 {
+            // Start of Listen data start bit
+            w.listen_len = 0
+            w.bit_count = 0
+            w.state = 8
+        } else if w.state == 9 {
+            // End of previous Listen bit high -> next bit low
+            let bit: u64 = if w.low_dur < dt { 1 } else { 0 }
+            if w.bit_count > 0 {
+                // bit_count == 1..64 are data bits (bit_count == 0 was Start bit)
+                let idx = (w.bit_count - 1) / 8
+                if idx < 8 {
+                    w.listen_data[idx] = ((w.listen_data[idx].to_u64() << 1) | bit).to_u8()
+                    if ((w.bit_count - 1) & 7) == 7 { w.listen_len = idx + 1 }
+                }
+            }
+            w.bit_count += 1
+            w.state = 8
+        }
+    } else {
+        // Rising edge from host (low -> high).
+        if dt >= 3500 {
+            // ADB Reset (>1.8 ms low)
+            w.kbd_addr = 2
+            w.kbd_handler = 2
+            w.mouse_addr = 3
+            w.mouse_handler = 1
+            adb.dx = 0
+            adb.dy = 0
+            adb.button = false
+            adb.mouse_pending = false
+            key_index = keys.len()
+            w.dev_low = false
+            w.state = 0
+            w.next_event = 0
+            return
+        }
+        if dt >= 700 {
+            // Attention pulse (~800 us = ~1560 cycles)
+            w.dev_low = false
+            w.state = 2 // sync high
+            w.next_event = 0
+            return
+        }
+        if w.state == 3 {
+            if w.bit_count >= 8 {
+                // Stop bit just ended!
+                let op = (w.cmd >> 2) & 3
+                if w.cmd == 0 {
+                    w.kbd_addr = 2; w.kbd_handler = 2; w.mouse_addr = 3; w.mouse_handler = 1
+                    adb.dx = 0; adb.dy = 0; adb.button = false; adb.mouse_pending = false
+                    key_index = keys.len()
+                    w.state = 0
+                } else if op == 3 {
+                    // Talk!
+                    adb_wire_prepare_talk(mut w, mut adb, mut keys, mut key_index, now)
+                } else if op == 2 {
+                    // Listen!
+                    w.state = 7
+                    w.next_event = now + 1000
+                } else {
+                    w.state = 0
+                }
+            } else {
+                w.low_dur = dt
+                w.state = 4
+            }
+        } else if w.state == 8 {
+            // Listen data bit rising edge
+            w.low_dur = dt
+            w.state = 9
+            w.next_event = now + 300
+        } else {
+            w.state = 0
+        }
+    }
+}
+
+priv fn adb_wire_sync(mut w: AdbWire, now: u64) {
+    if w.next_event == 0 || now < w.next_event { return }
+    if w.state == 5 {
+        // End of Tlt -> drive Start bit low!
+        w.state = 6
+        w.tx_pos = 0
+        w.tx_phase = 0
+        w.dev_low = true
+        let b = w.tx_bits[0].to_u64()
+        w.next_event = now + (if b == 1 { 68 } else { 128 })
+    } else if w.state == 6 {
+        if w.tx_phase == 0 {
+            // Low half done -> release high!
+            w.dev_low = false
+            let b = w.tx_bits[w.tx_pos].to_u64()
+            if b == 2 {
+                // Stop bit finished!
+                w.state = 0
+                w.next_event = 0
+            } else {
+                w.tx_phase = 1
+                w.next_event = now + (if b == 1 { 128 } else { 68 })
+            }
+        } else {
+            // High half done -> next bit low!
+            w.tx_pos += 1
+            if w.tx_pos >= w.tx_len {
+                w.dev_low = false
+                w.state = 0
+                w.next_event = 0
+            } else {
+                w.tx_phase = 0
+                w.dev_low = true
+                let b = w.tx_bits[w.tx_pos].to_u64()
+                w.next_event = now + (if b == 1 { 68 } else { 128 })
+            }
+        }
+    } else if w.state == 7 || w.state == 9 {
+        // Listen finished (stop bit stayed high)
+        adb_wire_finish_listen(mut w)
+        w.state = 0
+        w.next_event = 0
+    }
+}
+
+priv fn adb_wire_line(w: AdbWire) -> u64 {
+    if w.host_low || w.dev_low { 0 } else { 1 }
+}
+
+// Apple 343S1021 PIC (65C02 + 32 KiB shared RAM + timer + 2-ch DMA + bypass).
+pub struct Iop {
+    is_swim: bool = false,
+    ram: Vec<u8> = [],
+    // 65C02 CPU state
+    a: u64 = 0,
+    x: u64 = 0,
+    y: u64 = 0,
+    sp: u64 = 0xfd,
+    p: u64 = 0x24, // NV1BDIZC (bit 5 always 1, I=1 on reset)
+    pc: u64 = 0,
+    in_reset: bool = true,
+    waiting: bool = false,
+    stopped: bool = false,
+    cycles: u64 = 0,
+    // PIC host/internal registers
+    ram_addr: u64 = 0,
+    status_reg: u64 = 0x80,
+    timer_latch: u64 = 0,
+    timer_deadline: u64 = 0,
+    timer_running: bool = false,
+    timer_last_expired: u64 = 0,
+    dma_ctrl: [u64; 2] = [0; 2],
+    dma_map: [u64; 2] = [0; 2],
+    dma_tc: [u64; 2] = [0; 2],
+    dma_req: [bool; 2] = [false; 2],
+    scc_control: u64 = 0,
+    io_control: u64 = 0,
+    timer_dpll: u64 = 0,
+    int_mask: u64 = 0,
+    int_reg: u64 = 0,
+    hint: bool = false,
+    adb_wire: AdbWire = AdbWire {},
+}
+
+pub fn new_iop(is_swim: bool) -> Iop {
+    Iop {
+        is_swim,
+        ram: Vec.filled(32768, 0),
+    }
+}
+
+pub fn iop_reset_cpu(mut iop: Iop) {
+    iop.sp = 0xfd
+    iop.p = 0x24
+    iop.waiting = false
+    iop.stopped = false
+    let lo = iop.ram[0x7ffc].to_u64()
+    let hi = iop.ram[0x7ffd].to_u64()
+    iop.pc = (hi << 8) | lo
+}
+
+priv fn iop_irq_active(iop: Iop) -> bool {
+    (iop.int_reg & iop.int_mask) != 0
+}
+
+priv fn iop_set_irq(mut iop: Iop, which: u64) {
+    iop.int_reg |= 1 << which
+}
+
+priv fn iop_clear_irq(mut iop: Iop, which: u64) {
+    iop.int_reg &= 255 ^ (1 << which)
+}
+
+priv fn iop_timer_count(iop: Iop) -> u64 {
+    if iop.timer_running {
+        if iop.timer_deadline > iop.cycles { (iop.timer_deadline - iop.cycles) & 0xffff } else { 0 }
+    } else {
+        let elapsed = if iop.cycles >= iop.timer_last_expired { iop.cycles - iop.timer_last_expired } else { 0 }
+        (0xffff - (elapsed & 0xffff)) & 0xffff
+    }
+}
+
+priv fn iop_timer_sync(mut iop: Iop) {
+    if iop.timer_running && iop.cycles >= iop.timer_deadline {
+        iop_set_irq(mut iop, 5) // IRQ_TIMER
+        if (iop.timer_dpll & 1) != 0 {
+            let period = iop.timer_latch + 2
+            let elapsed = (iop.cycles - iop.timer_deadline) / period + 1
+            iop.timer_deadline += elapsed * period
+        } else {
+            iop.timer_running = false
+            iop.timer_last_expired = iop.timer_deadline
+        }
+    }
+}
+
+priv fn iop_periph_read(iop: Iop, reg: u64, mut scc: macplus.Scc, mut iwm: macplus.Iwm, mut swim: macplus.Swim, mut drive: macplus.Drive, bus_cycles: u64, via1_pa: u64) -> u64 {
+    if iop.is_swim {
+        // SWIM registers 0..15 map to floppy_access (addr >> 9) & 15.
+        // On IIfx, SWIM1 drives HDSEL directly from mode bit 5 (0x20) in ISM mode.
+        let fake_addr = (reg & 15) << 9
+        let port = if (swim.mode & 64) != 0 { swim.mode & 32 } else { (via1_pa & 239) | (swim.mode & 32) }
+        let now = if iop.in_reset { bus_cycles / 2 } else { iop.cycles * 4 }
+        return macplus.floppy_access(mut iwm, mut swim, mut drive, now, fake_addr, false, 0, port)
+    }
+    // SCC registers: reg 0=B ctl, 1=A ctl, 2=B data, 3=A data -> scc_access uses bit 1 (A/B) and bit 2 (D/C).
+    let fake_addr = ((reg & 1) << 1) | ((reg & 2) << 1)
+    macplus.scc_access(mut scc, fake_addr, false, 0)
+}
+
+priv fn iop_periph_write(iop: Iop, reg: u64, val: u64, mut scc: macplus.Scc, mut iwm: macplus.Iwm, mut swim: macplus.Swim, mut drive: macplus.Drive, bus_cycles: u64, via1_pa: u64) {
+    if iop.is_swim {
+        let fake_addr = (reg & 15) << 9
+        let port = if (swim.mode & 64) != 0 { swim.mode & 32 } else { (via1_pa & 239) | (swim.mode & 32) }
+        let now = if iop.in_reset { bus_cycles / 2 } else { iop.cycles * 4 }
+        let _ = macplus.floppy_access(mut iwm, mut swim, mut drive, now, fake_addr, true, val & 255, port)
+        return
+    }
+    let fake_addr = ((reg & 1) << 1) | ((reg & 2) << 1)
+    let _ = macplus.scc_access(mut scc, fake_addr, true, val & 255)
+}
+
+pub fn iop_host_read(mut iop: Iop, offset: u64, mut scc: macplus.Scc, mut iwm: macplus.Iwm, mut swim: macplus.Swim, mut drive: macplus.Drive, bus_cycles: u64, via1_pa: u64) -> u64 {
+    if (offset & 16) != 0 {
+        if (iop.scc_control & 1) != 0 {
+            return iop_periph_read(iop, offset & 15, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+        }
+        return 0
+    }
+    if (offset & 4) != 0 {
+        let data = iop.ram[iop.ram_addr & 0x7fff].to_u64()
+        if (iop.status_reg & 2) != 0 { iop.ram_addr = (iop.ram_addr + 1) & 0xffff }
+        return data
+    }
+    if (offset & 2) != 0 {
+        return if (iop.scc_control & 1) != 0 { iop.status_reg | 1 } else { (iop.status_reg & 0x3f) | 0x80 }
+    }
+    if (offset & 1) != 0 { return iop.ram_addr & 255 }
+    (iop.ram_addr >> 8) & 255
+}
+
+pub fn iop_host_write(mut iop: Iop, offset: u64, data: u64, mut scc: macplus.Scc, mut iwm: macplus.Iwm, mut swim: macplus.Swim, mut drive: macplus.Drive, bus_cycles: u64, via1_pa: u64) {
+    let val = data & 255
+    if (offset & 16) != 0 {
+        if (iop.scc_control & 1) != 0 {
+            iop_periph_write(iop, offset & 15, val, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+        }
+        return
+    }
+    if (offset & 4) != 0 {
+        iop.ram[iop.ram_addr & 0x7fff] = val.to_u8()
+        if (iop.status_reg & 2) != 0 { iop.ram_addr = (iop.ram_addr + 1) & 0xffff }
+        return
+    }
+    if (offset & 2) != 0 {
+        let old_run = (iop.status_reg & 4) != 0
+        let new_run = (val & 4) != 0
+        if old_run != new_run {
+            iop.in_reset = !new_run
+            if new_run {
+                iop.cycles = bus_cycles / 8
+                iop_reset_cpu(mut iop)
+            }
+        }
+        if (val & 8) != 0 { iop_set_irq(mut iop, 4) } // IRQ_HOST
+        if (iop.status_reg & val & 0x30) != 0 {
+            iop.status_reg &= 255 ^ (val & 0x30)
+            if (iop.status_reg & 0x30) == 0 { iop.hint = false }
+        }
+        iop.status_reg = (val & 6) | (iop.status_reg & 0xf0)
+        return
+    }
+    if (offset & 1) != 0 {
+        iop.ram_addr = (iop.ram_addr & 0xff00) | val
+    } else {
+        iop.ram_addr = (val << 8) | (iop.ram_addr & 255)
+    }
+}
+
+priv fn iop_mem_read(mut iop: Iop, addr: u64, mut scc: macplus.Scc, mut iwm: macplus.Iwm, mut swim: macplus.Swim, mut drive: macplus.Drive, bus_cycles: u64, via1_pa: u64) -> u64 {
+    let a = addr & 0xffff
+    if a >= 0xf010 && a <= 0xf04f {
+        if a <= 0xf013 {
+            iop_timer_sync(mut iop)
+            let reg = if (a & 2) != 0 { iop.timer_latch } else { iop_timer_count(iop) }
+            if (a & 1) != 0 { return (reg >> 8) & 255 }
+            if a == 0xf010 { iop_clear_irq(mut iop, 5) }
+            return reg & 255
+        }
+        if a >= 0xf020 && a <= 0xf02f {
+            let ch = (a >> 3) & 1
+            return match a & 7 {
+                0 => iop.dma_ctrl[ch],
+                1 => iop.dma_map[ch] & 255,
+                2 => (iop.dma_map[ch] >> 8) & 255,
+                3 => iop.dma_tc[ch] & 255,
+                4 => (iop.dma_tc[ch] >> 8) & 7,
+                _ => 0,
+            }
+        }
+        if a == 0xf030 { return iop.scc_control }
+        if a == 0xf031 { return iop.io_control }
+        if a == 0xf032 {
+            if iop.is_swim {
+                adb_wire_sync(mut iop.adb_wire, iop.cycles)
+                return iop.timer_dpll | (adb_wire_line(iop.adb_wire) << 2)
+            }
+            return iop.timer_dpll
+        }
+        if a == 0xf033 { return iop.int_mask }
+        if a == 0xf034 { return iop.int_reg & iop.int_mask }
+        if a == 0xf035 { return (iop.status_reg & 0x30) >> 2 }
+        if a >= 0xf040 && a <= 0xf04f {
+            if (iop.scc_control & 1) != 0 { return 0 }
+            return iop_periph_read(iop, a & 15, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+        }
+        return 0
+    }
+    iop.ram[a & 0x7fff].to_u64()
+}
+
+priv fn iop_mem_write(mut iop: Iop, addr: u64, val: u64, mut scc: macplus.Scc, mut iwm: macplus.Iwm, mut swim: macplus.Swim, mut drive: macplus.Drive, mut adb: macplus.Adb, mut keys: Vec<u8>, mut key_index: u64, bus_cycles: u64, via1_pa: u64) {
+    let a = addr & 0xffff
+    let b = val & 255
+    if a >= 0xf010 && a <= 0xf04f {
+        if a <= 0xf013 {
+            if (a & 1) != 0 {
+                iop.timer_latch = (b << 8) | (iop.timer_latch & 255)
+                if a == 0xf011 {
+                    iop_clear_irq(mut iop, 5)
+                    iop.timer_deadline = iop.cycles + iop.timer_latch + 2
+                    iop.timer_running = true
+                }
+            } else {
+                iop.timer_latch = (iop.timer_latch & 0xff00) | b
+            }
+            return
+        }
+        if a >= 0xf020 && a <= 0xf02f {
+            let ch = (a >> 3) & 1
+            match a & 7 {
+                0 => { iop.dma_ctrl[ch] = (b & 0xfd) | (iop.dma_ctrl[ch] & 2) },
+                1 => { iop.dma_map[ch] = (iop.dma_map[ch] & 0xff00) | b },
+                2 => { iop.dma_map[ch] = (b << 8) | (iop.dma_map[ch] & 255) },
+                3 => { iop.dma_tc[ch] = (iop.dma_tc[ch] & 0x700) | b },
+                4 => { iop.dma_tc[ch] = ((b & 7) << 8) | (iop.dma_tc[ch] & 255) },
+                _ => {},
+            }
+            return
+        }
+        if a == 0xf030 {
+            iop.scc_control = b
+            if (b & 1) == 0 && (iop.status_reg & 0x40) != 0 { iop_set_irq(mut iop, 3) }
+            else { iop_clear_irq(mut iop, 3) }
+            return
+        }
+        if a == 0xf031 { iop.io_control = b; return }
+        if a == 0xf032 {
+            iop.timer_dpll = (iop.timer_dpll & 0xa0) | (b & 0x53)
+            if iop.is_swim {
+                adb_wire_sync(mut iop.adb_wire, iop.cycles)
+                adb_wire_host_write(mut iop.adb_wire, (b & 2) != 0, mut adb, mut keys, mut key_index, iop.cycles)
+            }
+            return
+        }
+        if a == 0xf033 { iop.int_mask = b & 0x3e; return }
+        if a == 0xf034 { iop.int_reg &= 255 ^ b; return }
+        if a == 0xf035 {
+            iop.status_reg |= (b & 0x0c) << 2
+            if (b & 0x0c) != 0 { iop.hint = true }
+            return
+        }
+        if a >= 0xf040 && a <= 0xf04f {
+            if (iop.scc_control & 1) == 0 {
+                iop_periph_write(iop, a & 15, b, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+            }
+            return
+        }
+        return
+    }
+    iop.ram[a & 0x7fff] = b.to_u8()
+}
+
+// 65C02 ALU / flag helpers
+priv fn c02_nz(mut iop: Iop, v: u64) -> u64 {
+    let b = v & 255
+    iop.p = (iop.p & 0x7d) | (b & 0x80) | (if b == 0 { 2 } else { 0 })
+    b
+}
+
+priv fn c02_push(mut iop: Iop, v: u64) {
+    iop.ram[0x100 + (iop.sp & 255)] = (v & 255).to_u8()
+    iop.sp = (iop.sp + 255) & 255
+}
+
+priv fn c02_pull(mut iop: Iop) -> u64 {
+    iop.sp = (iop.sp + 1) & 255
+    iop.ram[0x100 + (iop.sp & 255)].to_u64()
+}
+
+priv fn c02_adc(mut iop: Iop, v: u64) {
+    let c = iop.p & 1
+    if (iop.p & 8) != 0 {
+        // 65C02 BCD ADC
+        let lo = (iop.a & 15) + (v & 15) + c
+        let carry_lo: u64 = if lo > 9 { lo += 6; 1 } else { 0 }
+        let hi = (iop.a >> 4) + (v >> 4) + carry_lo
+        let ov = (((iop.a ^ (hi << 4)) & (v ^ (hi << 4)) & 0x80) != 0)
+        let cy = hi > 9
+        if cy { hi += 6 }
+        let res = ((hi & 15) << 4) | (lo & 15)
+        iop.a = c02_nz(mut iop, res)
+        iop.p = (iop.p & 0xbe) | (if cy { 1 } else { 0 }) | (if ov { 0x40 } else { 0 })
+        iop.cycles += 1
+    } else {
+        let sum = iop.a + v + c
+        let ov = ((iop.a ^ sum) & (v ^ sum) & 0x80) != 0
+        iop.a = c02_nz(mut iop, sum)
+        iop.p = (iop.p & 0xbe) | (if sum > 255 { 1 } else { 0 }) | (if ov { 0x40 } else { 0 })
+    }
+}
+
+priv fn c02_sbc(mut iop: Iop, v: u64) {
+    let borrow = 1 - (iop.p & 1)
+    if (iop.p & 8) != 0 {
+        // 65C02 BCD SBC
+        let diff = (iop.a + 256 - v - borrow) & 0x1ff
+        let cy = (iop.a >= v + borrow)
+        let ov = ((iop.a ^ v) & (iop.a ^ diff) & 0x80) != 0
+        let lo = (iop.a & 15).to_i64() - (v & 15).to_i64() - borrow.to_i64()
+        let hi_b: i64 = if lo < 0 { lo += 10; 1 } else { 0 }
+        let hi = (iop.a >> 4).to_i64() - (v >> 4).to_i64() - hi_b
+        if hi < 0 { hi += 10 }
+        let res = (((hi & 15).to_u64()) << 4) | ((lo & 15).to_u64())
+        iop.a = c02_nz(mut iop, res)
+        iop.p = (iop.p & 0xbe) | (if cy { 1 } else { 0 }) | (if ov { 0x40 } else { 0 })
+        iop.cycles += 1
+    } else {
+        let inv = v ^ 255
+        let sum = iop.a + inv + (iop.p & 1)
+        let ov = ((iop.a ^ sum) & (inv ^ sum) & 0x80) != 0
+        iop.a = c02_nz(mut iop, sum)
+        iop.p = (iop.p & 0xbe) | (if sum > 255 { 1 } else { 0 }) | (if ov { 0x40 } else { 0 })
+    }
+}
+
+priv fn c02_cmp(mut iop: Iop, lhs: u64, rhs: u64) {
+    let diff = (lhs + 256 - rhs) & 255
+    let _ = c02_nz(mut iop, diff)
+    iop.p = (iop.p & 0xfe) | (if lhs >= rhs { 1 } else { 0 })
+}
+
+priv fn c02_branch(mut iop: Iop, cond: bool, rel: u64) {
+    if cond {
+        let disp: i64 = if rel >= 128 { rel.to_i64() - 256 } else { rel.to_i64() }
+        let target = (iop.pc.to_i64() + disp).to_u64() & 0xffff
+        iop.cycles += if (target & 0xff00) != (iop.pc & 0xff00) { 2 } else { 1 }
+        iop.pc = target
+    }
+}
+
+priv fn c02_fetch8(mut iop: Iop) -> u64 {
+    let v = iop.ram[iop.pc & 0x7fff].to_u64()
+    iop.pc = (iop.pc + 1) & 0xffff
+    v
+}
+
+priv fn c02_fetch16(mut iop: Iop) -> u64 {
+    let lo = c02_fetch8(mut iop)
+    let hi = c02_fetch8(mut iop)
+    (hi << 8) | lo
+}
+
+priv fn c02_zp_ptr(iop: Iop, zp: u64) -> u64 {
+    let lo = iop.ram[zp & 255].to_u64()
+    let hi = iop.ram[(zp + 1) & 255].to_u64()
+    (hi << 8) | lo
+}
+
+priv fn iop_step_one(mut iop: Iop, mut scc: macplus.Scc, mut iwm: macplus.Iwm, mut swim: macplus.Swim, mut drive: macplus.Drive, mut adb: macplus.Adb, mut keys: Vec<u8>, mut key_index: u64, bus_cycles: u64, via1_pa: u64) {
+    iop_timer_sync(mut iop)
+    if iop.is_swim { adb_wire_sync(mut iop.adb_wire, iop.cycles) }
+    if iop.stopped { iop.cycles += 2; return }
+    if iop_irq_active(iop) {
+        iop.waiting = false
+        if (iop.p & 4) == 0 {
+            c02_push(mut iop, (iop.pc >> 8) & 255)
+            c02_push(mut iop, iop.pc & 255)
+            c02_push(mut iop, (iop.p | 0x20) & 0xef)
+            iop.p = (iop.p | 4) & 0xf7 // set I, clear D on 65C02
+            let lo = iop.ram[0x7ffe].to_u64()
+            let hi = iop.ram[0x7fff].to_u64()
+            iop.pc = (hi << 8) | lo
+            iop.cycles += 7
+            return
+        }
+    }
+    if iop.waiting { iop.cycles += 2; return }
+
+    let op = c02_fetch8(mut iop)
+    // Rockwell BBR0..7 (0F..7F) and BBS0..7 (8F..FF)
+    if (op & 0x0f) == 0x0f {
+        let bit = (op >> 4) & 7
+        let zp = c02_fetch8(mut iop)
+        let rel = c02_fetch8(mut iop)
+        let v = iop.ram[zp].to_u64()
+        let is_set = (v & (1 << bit)) != 0
+        let want_set = (op & 0x80) != 0
+        iop.cycles += 5
+        c02_branch(mut iop, is_set == want_set, rel)
+        return
+    }
+    // Rockwell RMB0..7 (07..77) and SMB0..7 (87..F7)
+    if (op & 0x0f) == 0x07 {
+        let bit = (op >> 4) & 7
+        let zp = c02_fetch8(mut iop)
+        if (op & 0x80) != 0 { iop.ram[zp] = (iop.ram[zp].to_u64() | (1 << bit)).to_u8() }
+        else { iop.ram[zp] = (iop.ram[zp].to_u64() & (255 ^ (1 << bit))).to_u8() }
+        iop.cycles += 5
+        return
+    }
+    // Conditional branches + BRA (0x80)
+    if (op & 0x1f) == 0x10 || op == 0x80 {
+        let rel = c02_fetch8(mut iop)
+        let cond = match op {
+            0x10 => (iop.p & 0x80) == 0, // BPL
+            0x30 => (iop.p & 0x80) != 0, // BMI
+            0x50 => (iop.p & 0x40) == 0, // BVC
+            0x70 => (iop.p & 0x40) != 0, // BVS
+            0x80 => true,                // BRA
+            0x90 => (iop.p & 0x01) == 0, // BCC
+            0xb0 => (iop.p & 0x01) != 0, // BCS
+            0xd0 => (iop.p & 0x02) == 0, // BNE
+            _ => (iop.p & 0x02) != 0,    // BEQ
+        }
+        iop.cycles += 2
+        c02_branch(mut iop, cond, rel)
+        return
+    }
+
+    match op {
+        // BRK / RTI / RTS / JSR / JMP
+        0x00 => {
+            let _ = c02_fetch8(mut iop)
+            c02_push(mut iop, (iop.pc >> 8) & 255)
+            c02_push(mut iop, iop.pc & 255)
+            c02_push(mut iop, iop.p | 0x30)
+            iop.p = (iop.p | 4) & 0xf7
+            iop.pc = (iop.ram[0x7fff].to_u64() << 8) | iop.ram[0x7ffe].to_u64()
+            iop.cycles += 7
+        },
+        0x20 => { // JSR abs
+            let target = c02_fetch16(mut iop)
+            let ret = (iop.pc + 0xffff) & 0xffff
+            c02_push(mut iop, (ret >> 8) & 255)
+            c02_push(mut iop, ret & 255)
+            iop.pc = target
+            iop.cycles += 6
+        },
+        0x40 => { // RTI
+            iop.p = (c02_pull(mut iop) & 0xef) | 0x20
+            let lo = c02_pull(mut iop)
+            let hi = c02_pull(mut iop)
+            iop.pc = (hi << 8) | lo
+            iop.cycles += 6
+        },
+        0x60 => { // RTS
+            let lo = c02_pull(mut iop)
+            let hi = c02_pull(mut iop)
+            iop.pc = (((hi << 8) | lo) + 1) & 0xffff
+            iop.cycles += 6
+        },
+        0x4c => { iop.pc = c02_fetch16(mut iop); iop.cycles += 3 }, // JMP abs
+        0x6c => { // JMP (abs) - 65C02 fixed wrap
+            let ptr = c02_fetch16(mut iop)
+            let lo = iop_mem_read(mut iop, ptr, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+            let hi = iop_mem_read(mut iop, (ptr + 1) & 0xffff, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+            iop.pc = (hi << 8) | lo
+            iop.cycles += 6
+        },
+        0x7c => { // JMP (abs,X)
+            let ptr = (c02_fetch16(mut iop) + iop.x) & 0xffff
+            let lo = iop_mem_read(mut iop, ptr, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+            let hi = iop_mem_read(mut iop, (ptr + 1) & 0xffff, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+            iop.pc = (hi << 8) | lo
+            iop.cycles += 6
+        },
+
+        // Stack ops
+        0x08 => { c02_push(mut iop, iop.p | 0x30); iop.cycles += 3 }, // PHP
+        0x28 => { iop.p = (c02_pull(mut iop) & 0xef) | 0x20; iop.cycles += 4 }, // PLP
+        0x48 => { c02_push(mut iop, iop.a); iop.cycles += 3 }, // PHA
+        0x68 => { let v = c02_pull(mut iop); iop.a = c02_nz(mut iop, v); iop.cycles += 4 }, // PLA
+        0x5a => { c02_push(mut iop, iop.y); iop.cycles += 3 }, // PHY
+        0x7a => { let v = c02_pull(mut iop); iop.y = c02_nz(mut iop, v); iop.cycles += 4 }, // PLY
+        0xda => { c02_push(mut iop, iop.x); iop.cycles += 3 }, // PHX
+        0xfa => { let v = c02_pull(mut iop); iop.x = c02_nz(mut iop, v); iop.cycles += 4 }, // PLX
+
+        // Flag & transfer & inc/dec implied ops
+        0x18 => { iop.p &= 0xfe; iop.cycles += 2 }, // CLC
+        0x38 => { iop.p |= 0x01; iop.cycles += 2 }, // SEC
+        0x58 => { iop.p &= 0xfb; iop.cycles += 2 }, // CLI
+        0x78 => { iop.p |= 0x04; iop.cycles += 2 }, // SEI
+        0xb8 => { iop.p &= 0xbf; iop.cycles += 2 }, // CLV
+        0xd8 => { iop.p &= 0xf7; iop.cycles += 2 }, // CLD
+        0xf8 => { iop.p |= 0x08; iop.cycles += 2 }, // SED
+        0x8a => { iop.a = c02_nz(mut iop, iop.x); iop.cycles += 2 }, // TXA
+        0x98 => { iop.a = c02_nz(mut iop, iop.y); iop.cycles += 2 }, // TYA
+        0x9a => { iop.sp = iop.x; iop.cycles += 2 }, // TXS
+        0xa8 => { iop.y = c02_nz(mut iop, iop.a); iop.cycles += 2 }, // TAY
+        0xaa => { iop.x = c02_nz(mut iop, iop.a); iop.cycles += 2 }, // TAX
+        0xba => { iop.x = c02_nz(mut iop, iop.sp); iop.cycles += 2 }, // TSX
+        0x1a => { iop.a = c02_nz(mut iop, iop.a + 1); iop.cycles += 2 }, // INC A
+        0x3a => { iop.a = c02_nz(mut iop, iop.a + 255); iop.cycles += 2 }, // DEC A
+        0x88 => { iop.y = c02_nz(mut iop, iop.y + 255); iop.cycles += 2 }, // DEY
+        0xc8 => { iop.y = c02_nz(mut iop, iop.y + 1); iop.cycles += 2 }, // INY
+        0xca => { iop.x = c02_nz(mut iop, iop.x + 255); iop.cycles += 2 }, // DEX
+        0xe8 => { iop.x = c02_nz(mut iop, iop.x + 1); iop.cycles += 2 }, // INX
+        0xcb => { iop.waiting = true; iop.cycles += 3 }, // WAI
+        0xdb => { iop.stopped = true; iop.cycles += 3 }, // STP
+        0xea => { iop.cycles += 2 }, // NOP
+
+        // Shifts on A
+        0x0a => {
+            iop.p = (iop.p & 0xfe) | ((iop.a >> 7) & 1)
+            iop.a = c02_nz(mut iop, iop.a << 1)
+            iop.cycles += 2
+        },
+        0x2a => {
+            let old_c = iop.p & 1
+            iop.p = (iop.p & 0xfe) | ((iop.a >> 7) & 1)
+            iop.a = c02_nz(mut iop, (iop.a << 1) | old_c)
+            iop.cycles += 2
+        },
+        0x4a => {
+            iop.p = (iop.p & 0xfe) | (iop.a & 1)
+            iop.a = c02_nz(mut iop, iop.a >> 1)
+            iop.cycles += 2
+        },
+        0x6a => {
+            let old_c = iop.p & 1
+            iop.p = (iop.p & 0xfe) | (iop.a & 1)
+            iop.a = c02_nz(mut iop, (iop.a >> 1) | (old_c << 7))
+            iop.cycles += 2
+        },
+
+        // TSB / TRB
+        0x04 | 0x0c | 0x14 | 0x1c => {
+            let is_abs = (op & 8) != 0
+            let is_trb = (op & 16) != 0
+            let addr = if is_abs { c02_fetch16(mut iop) } else { c02_fetch8(mut iop) }
+            let v = iop_mem_read(mut iop, addr, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+            iop.p = (iop.p & 0xfd) | (if (iop.a & v) == 0 { 2 } else { 0 })
+            let nv = if is_trb { v & (255 ^ iop.a) } else { v | iop.a }
+            iop_mem_write(mut iop, addr, nv, mut scc, mut iwm, mut swim, mut drive, mut adb, mut keys, mut key_index, bus_cycles, via1_pa)
+            iop.cycles += if is_abs { 6 } else { 5 }
+        },
+
+        // BIT
+        0x89 => { // BIT #imm (65C02: only modifies Z!)
+            let v = c02_fetch8(mut iop)
+            iop.p = (iop.p & 0xfd) | (if (iop.a & v) == 0 { 2 } else { 0 })
+            iop.cycles += 2
+        },
+        0x24 | 0x2c | 0x34 | 0x3c => {
+            let addr = match op {
+                0x24 => { iop.cycles += 3; c02_fetch8(mut iop) },
+                0x34 => { iop.cycles += 4; (c02_fetch8(mut iop) + iop.x) & 255 },
+                0x2c => { iop.cycles += 4; c02_fetch16(mut iop) },
+                _ => { iop.cycles += 4; (c02_fetch16(mut iop) + iop.x) & 0xffff },
+            }
+            let v = iop_mem_read(mut iop, addr, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+            iop.p = (iop.p & 0x3d) | (v & 0xc0) | (if (iop.a & v) == 0 { 2 } else { 0 })
+        },
+
+        // STZ (65C02)
+        0x64 | 0x74 | 0x9c | 0x9e => {
+            let addr = match op {
+                0x64 => { iop.cycles += 3; c02_fetch8(mut iop) },
+                0x74 => { iop.cycles += 4; (c02_fetch8(mut iop) + iop.x) & 255 },
+                0x9c => { iop.cycles += 4; c02_fetch16(mut iop) },
+                _ => { iop.cycles += 5; (c02_fetch16(mut iop) + iop.x) & 0xffff },
+            }
+            iop_mem_write(mut iop, addr, 0, mut scc, mut iwm, mut swim, mut drive, mut adb, mut keys, mut key_index, bus_cycles, via1_pa)
+        },
+
+        // STX / STY
+        0x86 | 0x96 | 0x8e => {
+            let addr = match op {
+                0x86 => { iop.cycles += 3; c02_fetch8(mut iop) },
+                0x96 => { iop.cycles += 4; (c02_fetch8(mut iop) + iop.y) & 255 },
+                _ => { iop.cycles += 4; c02_fetch16(mut iop) },
+            }
+            iop_mem_write(mut iop, addr, iop.x, mut scc, mut iwm, mut swim, mut drive, mut adb, mut keys, mut key_index, bus_cycles, via1_pa)
+        },
+        0x84 | 0x94 | 0x8c => {
+            let addr = match op {
+                0x84 => { iop.cycles += 3; c02_fetch8(mut iop) },
+                0x94 => { iop.cycles += 4; (c02_fetch8(mut iop) + iop.x) & 255 },
+                _ => { iop.cycles += 4; c02_fetch16(mut iop) },
+            }
+            iop_mem_write(mut iop, addr, iop.y, mut scc, mut iwm, mut swim, mut drive, mut adb, mut keys, mut key_index, bus_cycles, via1_pa)
+        },
+
+        // LDX / LDY
+        0xa2 | 0xa6 | 0xb6 | 0xae | 0xbe => {
+            let v = match op {
+                0xa2 => { iop.cycles += 2; c02_fetch8(mut iop) },
+                0xa6 => { iop.cycles += 3; let a = c02_fetch8(mut iop); iop_mem_read(mut iop, a, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa) },
+                0xb6 => { iop.cycles += 4; let a = (c02_fetch8(mut iop) + iop.y) & 255; iop_mem_read(mut iop, a, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa) },
+                0xae => { iop.cycles += 4; let a = c02_fetch16(mut iop); iop_mem_read(mut iop, a, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa) },
+                _ => { iop.cycles += 4; let a = (c02_fetch16(mut iop) + iop.y) & 0xffff; iop_mem_read(mut iop, a, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa) },
+            }
+            iop.x = c02_nz(mut iop, v)
+        },
+        0xa0 | 0xa4 | 0xb4 | 0xac | 0xbc => {
+            let v = match op {
+                0xa0 => { iop.cycles += 2; c02_fetch8(mut iop) },
+                0xa4 => { iop.cycles += 3; let a = c02_fetch8(mut iop); iop_mem_read(mut iop, a, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa) },
+                0xb4 => { iop.cycles += 4; let a = (c02_fetch8(mut iop) + iop.x) & 255; iop_mem_read(mut iop, a, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa) },
+                0xac => { iop.cycles += 4; let a = c02_fetch16(mut iop); iop_mem_read(mut iop, a, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa) },
+                _ => { iop.cycles += 4; let a = (c02_fetch16(mut iop) + iop.x) & 0xffff; iop_mem_read(mut iop, a, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa) },
+            }
+            iop.y = c02_nz(mut iop, v)
+        },
+
+        // CPX / CPY
+        0xe0 | 0xe4 | 0xec => {
+            let v = match op {
+                0xe0 => { iop.cycles += 2; c02_fetch8(mut iop) },
+                0xe4 => { iop.cycles += 3; let a = c02_fetch8(mut iop); iop_mem_read(mut iop, a, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa) },
+                _ => { iop.cycles += 4; let a = c02_fetch16(mut iop); iop_mem_read(mut iop, a, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa) },
+            }
+            c02_cmp(mut iop, iop.x, v)
+        },
+        0xc0 | 0xc4 | 0xcc => {
+            let v = match op {
+                0xc0 => { iop.cycles += 2; c02_fetch8(mut iop) },
+                0xc4 => { iop.cycles += 3; let a = c02_fetch8(mut iop); iop_mem_read(mut iop, a, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa) },
+                _ => { iop.cycles += 4; let a = c02_fetch16(mut iop); iop_mem_read(mut iop, a, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa) },
+            }
+            c02_cmp(mut iop, iop.y, v)
+        },
+
+        // RMW memory ops: ASL(0), ROL(1), LSR(2), ROR(3), DEC(6), INC(7)
+        0x06 | 0x16 | 0x0e | 0x1e |
+        0x26 | 0x36 | 0x2e | 0x3e |
+        0x46 | 0x56 | 0x4e | 0x5e |
+        0x66 | 0x76 | 0x6e | 0x7e |
+        0xc6 | 0xd6 | 0xce | 0xde |
+        0xe6 | 0xf6 | 0xee | 0xfe => {
+            let mode = (op >> 2) & 7
+            let addr = match mode {
+                1 => { iop.cycles += 5; c02_fetch8(mut iop) },
+                5 => { iop.cycles += 6; (c02_fetch8(mut iop) + iop.x) & 255 },
+                3 => { iop.cycles += 6; c02_fetch16(mut iop) },
+                _ => { iop.cycles += 7; (c02_fetch16(mut iop) + iop.x) & 0xffff },
+            }
+            let v = iop_mem_read(mut iop, addr, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+            let res = match op >> 5 {
+                0 => { iop.p = (iop.p & 0xfe) | ((v >> 7) & 1); c02_nz(mut iop, v << 1) },
+                1 => { let c = iop.p & 1; iop.p = (iop.p & 0xfe) | ((v >> 7) & 1); c02_nz(mut iop, (v << 1) | c) },
+                2 => { iop.p = (iop.p & 0xfe) | (v & 1); c02_nz(mut iop, v >> 1) },
+                3 => { let c = iop.p & 1; iop.p = (iop.p & 0xfe) | (v & 1); c02_nz(mut iop, (v >> 1) | (c << 7)) },
+                6 => c02_nz(mut iop, v + 255),
+                _ => c02_nz(mut iop, v + 1),
+            }
+            iop_mem_write(mut iop, addr, res, mut scc, mut iwm, mut swim, mut drive, mut adb, mut keys, mut key_index, bus_cycles, via1_pa)
+        },
+
+        // Group 1 ALU & LDA/STA (including 65C02 (zp) at xx12!)
+        _ => {
+            let is_zp_ind = (op & 0x1f) == 0x12
+            if (op & 3) == 1 || is_zp_ind {
+                let kind = op >> 5
+                let is_imm = !is_zp_ind && ((op >> 2) & 7) == 2
+                if kind == 4 && !is_imm {
+                    // STA
+                    let addr = if is_zp_ind {
+                        iop.cycles += 5
+                        let zp = c02_fetch8(mut iop)
+                        c02_zp_ptr(iop, zp)
+                    } else {
+                        match (op >> 2) & 7 {
+                            0 => { iop.cycles += 6; let zp = (c02_fetch8(mut iop) + iop.x) & 255; c02_zp_ptr(iop, zp) },
+                            1 => { iop.cycles += 3; c02_fetch8(mut iop) },
+                            3 => { iop.cycles += 4; c02_fetch16(mut iop) },
+                            4 => { iop.cycles += 6; let zp = c02_fetch8(mut iop); (c02_zp_ptr(iop, zp) + iop.y) & 0xffff },
+                            5 => { iop.cycles += 4; (c02_fetch8(mut iop) + iop.x) & 255 },
+                            6 => { iop.cycles += 5; (c02_fetch16(mut iop) + iop.y) & 0xffff },
+                            _ => { iop.cycles += 5; (c02_fetch16(mut iop) + iop.x) & 0xffff },
+                        }
+                    }
+                    iop_mem_write(mut iop, addr, iop.a, mut scc, mut iwm, mut swim, mut drive, mut adb, mut keys, mut key_index, bus_cycles, via1_pa)
+                } else {
+                    let v = if is_imm {
+                        iop.cycles += 2
+                        c02_fetch8(mut iop)
+                    } else {
+                        let addr = if is_zp_ind {
+                            iop.cycles += 5
+                            let zp = c02_fetch8(mut iop)
+                            c02_zp_ptr(iop, zp)
+                        } else {
+                            match (op >> 2) & 7 {
+                                0 => { iop.cycles += 6; let zp = (c02_fetch8(mut iop) + iop.x) & 255; c02_zp_ptr(iop, zp) },
+                                1 => { iop.cycles += 3; c02_fetch8(mut iop) },
+                                3 => { iop.cycles += 4; c02_fetch16(mut iop) },
+                                4 => { iop.cycles += 5; let zp = c02_fetch8(mut iop); (c02_zp_ptr(iop, zp) + iop.y) & 0xffff },
+                                5 => { iop.cycles += 4; (c02_fetch8(mut iop) + iop.x) & 255 },
+                                6 => { iop.cycles += 4; (c02_fetch16(mut iop) + iop.y) & 0xffff },
+                                _ => { iop.cycles += 4; (c02_fetch16(mut iop) + iop.x) & 0xffff },
+                            }
+                        }
+                        iop_mem_read(mut iop, addr, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+                    }
+                    match kind {
+                        0 => { iop.a = c02_nz(mut iop, iop.a | v) }, // ORA
+                        1 => { iop.a = c02_nz(mut iop, iop.a & v) }, // AND
+                        2 => { iop.a = c02_nz(mut iop, iop.a ^ v) }, // EOR
+                        3 => { c02_adc(mut iop, v) },                // ADC
+                        5 => { iop.a = c02_nz(mut iop, v) },         // LDA
+                        6 => { c02_cmp(mut iop, iop.a, v) },         // CMP
+                        _ => { c02_sbc(mut iop, v) },                // SBC
+                    }
+                }
+            } else {
+                // 65C02 undefined NOPs (1, 2, or 3 bytes per WDC 65C02 table)
+                if op == 0x5c || op == 0xdc || op == 0xfc {
+                    let _ = c02_fetch16(mut iop)
+                    iop.cycles += 4
+                } else if (op & 0x0f) == 0x02 || (op & 0x0f) == 0x04 || op == 0x44 || op == 0x54 || op == 0xd4 || op == 0xf4 {
+                    let _ = c02_fetch8(mut iop)
+                    iop.cycles += 3
+                } else {
+                    iop.cycles += 1
+                }
+            }
+        },
+    }
+}
+
+pub fn iop_sync(mut iop: Iop, bus_cycles: u64, mut scc: macplus.Scc, mut iwm: macplus.Iwm, mut swim: macplus.Swim, mut drive: macplus.Drive, mut adb: macplus.Adb, mut keys: Vec<u8>, mut key_index: u64, via1_pa: u64) {
+    let target = bus_cycles / 8
+    if iop.in_reset {
+        iop.cycles = target
+        return
+    }
+    // Sync SCC peripheral interrupt line on sccpic
+    if !iop.is_swim {
+        let pint = macplus.scc_irq_active(scc)
+        if pint {
+            iop.status_reg |= 0x40
+            if (iop.scc_control & 1) == 0 { iop_set_irq(mut iop, 3) }
+        } else {
+            iop.status_reg &= 0xbf
+            if (iop.scc_control & 1) == 0 { iop_clear_irq(mut iop, 3) }
+        }
+    }
+    let guard: u64 = 0
+    while iop.cycles < target && guard < 20000 {
+        if iop.is_swim && (iop.dma_ctrl[0] & 1) != 0 {
+            let ready = macplus.swim_dat1byte(mut swim, mut drive, iop.cycles * 4, swim.mode & 32)
+            iop.dma_req[0] = ready
+            iop.dma_ctrl[0] = (iop.dma_ctrl[0] & 0xfd) | (if ready { 2 } else { 0 })
+        }
+        // Check DMA channels if active
+        for ch in 0..2 {
+            if (iop.dma_ctrl[ch] & 1) != 0 && iop.dma_req[ch] && iop.dma_tc[ch] > 0 {
+                let reg = (iop.dma_ctrl[ch] >> 4) & 15
+                if (iop.dma_ctrl[ch] & 4) != 0 {
+                    let v = iop_periph_read(iop, reg, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+                    iop.ram[iop.dma_map[ch] & 0x7fff] = (v & 255).to_u8()
+                } else {
+                    let v = iop.ram[iop.dma_map[ch] & 0x7fff].to_u64()
+                    iop_periph_write(iop, reg, v, mut scc, mut iwm, mut swim, mut drive, bus_cycles, via1_pa)
+                }
+                iop.dma_map[ch] = (iop.dma_map[ch] + 1) & 0xffff
+                iop.dma_tc[ch] -= 1
+                if iop.dma_tc[ch] == 0 {
+                    iop.dma_ctrl[ch] &= 0xfe
+                    let other = ch ^ 1
+                    if (iop.dma_ctrl[other] & 8) != 0 { iop.dma_ctrl[other] |= 1 }
+                    iop_set_irq(mut iop, 1 + ch)
+                }
+            }
+        }
+        iop_step_one(mut iop, mut scc, mut iwm, mut swim, mut drive, mut adb, mut keys, mut key_index, bus_cycles, via1_pa)
+        guard += 1
+    }
+    if iop.cycles < target { iop.cycles = target }
+}
+
+pub fn save_iop_state(mut w: macplus.StateWriter, iop: Iop) {
+    macplus.sw_bool(mut w, iop.is_swim)
+    macplus.sw_u64(mut w, iop.a); macplus.sw_u64(mut w, iop.x); macplus.sw_u64(mut w, iop.y)
+    macplus.sw_u64(mut w, iop.sp); macplus.sw_u64(mut w, iop.p); macplus.sw_u64(mut w, iop.pc)
+    macplus.sw_bool(mut w, iop.in_reset); macplus.sw_bool(mut w, iop.waiting); macplus.sw_bool(mut w, iop.stopped)
+    macplus.sw_u64(mut w, iop.cycles)
+    macplus.sw_u64(mut w, iop.ram_addr); macplus.sw_u64(mut w, iop.status_reg)
+    macplus.sw_u64(mut w, iop.timer_latch); macplus.sw_u64(mut w, iop.timer_deadline)
+    macplus.sw_bool(mut w, iop.timer_running); macplus.sw_u64(mut w, iop.timer_last_expired)
+    for i in 0..2 {
+        macplus.sw_u64(mut w, iop.dma_ctrl[i]); macplus.sw_u64(mut w, iop.dma_map[i])
+        macplus.sw_u64(mut w, iop.dma_tc[i]); macplus.sw_bool(mut w, iop.dma_req[i])
+    }
+    macplus.sw_u64(mut w, iop.scc_control); macplus.sw_u64(mut w, iop.io_control)
+    macplus.sw_u64(mut w, iop.timer_dpll); macplus.sw_u64(mut w, iop.int_mask)
+    macplus.sw_u64(mut w, iop.int_reg); macplus.sw_bool(mut w, iop.hint)
+    macplus.sw_u64(mut w, iop.adb_wire.kbd_addr); macplus.sw_u64(mut w, iop.adb_wire.kbd_handler)
+    macplus.sw_u64(mut w, iop.adb_wire.mouse_addr); macplus.sw_u64(mut w, iop.adb_wire.mouse_handler)
+    macplus.sw_bytes(mut w, iop.ram.view_of())
+}
+
+pub fn load_iop_state(mut r: macplus.StateReader, data: [u8], mut iop: Iop) {
+    iop.is_swim = macplus.sr_bool(mut r, data)
+    iop.a = macplus.sr_u64(mut r, data); iop.x = macplus.sr_u64(mut r, data); iop.y = macplus.sr_u64(mut r, data)
+    iop.sp = macplus.sr_u64(mut r, data); iop.p = macplus.sr_u64(mut r, data); iop.pc = macplus.sr_u64(mut r, data)
+    iop.in_reset = macplus.sr_bool(mut r, data); iop.waiting = macplus.sr_bool(mut r, data); iop.stopped = macplus.sr_bool(mut r, data)
+    iop.cycles = macplus.sr_u64(mut r, data)
+    iop.ram_addr = macplus.sr_u64(mut r, data); iop.status_reg = macplus.sr_u64(mut r, data)
+    iop.timer_latch = macplus.sr_u64(mut r, data); iop.timer_deadline = macplus.sr_u64(mut r, data)
+    iop.timer_running = macplus.sr_bool(mut r, data); iop.timer_last_expired = macplus.sr_u64(mut r, data)
+    for i in 0..2 {
+        iop.dma_ctrl[i] = macplus.sr_u64(mut r, data); iop.dma_map[i] = macplus.sr_u64(mut r, data)
+        iop.dma_tc[i] = macplus.sr_u64(mut r, data); iop.dma_req[i] = macplus.sr_bool(mut r, data)
+    }
+    iop.scc_control = macplus.sr_u64(mut r, data); iop.io_control = macplus.sr_u64(mut r, data)
+    iop.timer_dpll = macplus.sr_u64(mut r, data); iop.int_mask = macplus.sr_u64(mut r, data)
+    iop.int_reg = macplus.sr_u64(mut r, data); iop.hint = macplus.sr_bool(mut r, data)
+    iop.adb_wire = AdbWire {
+        kbd_addr: macplus.sr_u64(mut r, data),
+        kbd_handler: macplus.sr_u64(mut r, data),
+        mouse_addr: macplus.sr_u64(mut r, data),
+        mouse_handler: macplus.sr_u64(mut r, data),
+    }
+    macplus.sr_copy_exact(mut r, data, mut iop.ram)
+}
