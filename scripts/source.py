@@ -16,9 +16,9 @@ README_SCREENSHOTS = {
 }
 
 ALLOWED = set("""
-.gitattributes .gitignore .githooks/pre-commit .github/workflows/ci.yml
+.gitattributes .gitignore .githooks/pre-commit .github/workflows/ci.yml .github/workflows/release.yml
 AGENTS.md BACKLOG.md CHANGELOG.md LICENSE README.md ROADMAP.md THIRD-PARTY-NOTICES.md
-workspace.blood package.lock play.command scripts/build.sh scripts/source.py
+workspace.blood package.lock play.command scripts/build.sh scripts/bundle-macos.sh scripts/make-icon.py scripts/source.py
 app/afp.blood app/audio.m app/cursor.m app/hostio.m app/launcher.blood app/main.blood app/net.blood app/package.blood app/vectors.blood app/window.blood
 tools/boot-test.sh tools/cc-test.sh tools/cc2-test.sh tools/classic-test.sh tools/classic2-test.sh tools/conformance.py tools/early-test.sh tools/extra.sha256 tools/fdhd-test.sh tools/iici-test.sh tools/iicx-test.sh tools/iifx-test.sh tools/iisi-test.sh tools/iix-test.sh tools/lc2-test.sh tools/lc3-test.sh tools/mac2-test.sh tools/model-test.sh tools/pb-test.sh tools/pb100-test.sh tools/pb500-test.sh tools/pm6100-test.sh tools/pm7500-test.sh tools/q700-test.sh tools/q800-test.sh tools/q900-test.sh tools/scsi-test.sh tools/se-test.sh tools/se30-test.sh tools/sys7-test.sh tools/ui-test.sh tools/video824-test.sh
 """.split())
@@ -60,10 +60,18 @@ def checked_files():
     return files
 
 
+def app_version(files):
+    text = files["app/package.blood"][1].decode("utf-8")
+    m = re.search(r'^\s*version:\s*"([^"]+)"', text, re.MULTILINE)
+    if not m:
+        raise SystemExit("Could not parse version from app/package.blood")
+    return m.group(1)
+
+
 def archive(files):
     if ALLOWED != files.keys():
         raise SystemExit(f"Missing source: {sorted(ALLOWED - files.keys())}")
-    root = "bloodmac-0.4.3"
+    root = f"bloodmac-{app_version(files)}"
     path = Path("target") / f"{root}-source.tar.gz"
     path.parent.mkdir(exist_ok=True)
     with path.open("wb") as output:

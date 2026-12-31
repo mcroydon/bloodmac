@@ -424,6 +424,61 @@ priv fn pick_media_folder(current: str) -> Option<str> needs { HostIo } {
     .None
 }
 
+priv fn poll_opened_file() -> Option<str> needs { HostIo } {
+    let n = HostIo.open_file_poll()
+    if n == 0 { return .None }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n { bytes.push(HostIo.open_file_byte(i).to_u8()) }
+    let decoded = try std.text.from_utf8_slice(bytes.view_of())
+    if decoded is .Ok(path) { if !path.is_empty() { return .Some(move path) } }
+    .None
+}
+
+priv fn split_parent_and_name(path: str) -> Option<(str, str)> {
+    let slash = path.len()
+    for i in 0..path.len() {
+        if path.byte(i) == 47 { slash = i }
+    }
+    if slash == 0 || slash >= path.len() - 1 { return .None }
+    .Some((path[0..slash].clone(), path[slash + 1..path.len()].clone()))
+}
+
+priv fn apply_opened_file(mut st: LauncherState, path: str) needs { std.sys.Fs } {
+    let .Some((dir, name)) = split_parent_and_name(path) else { return }
+    st.media_dir = dir.clone()
+    rescan_media(mut st)
+    // Match against discovered disks first.
+    let matched_disk = for i in 0..st.disks.len() {
+        if st.disks[i].path == path { break i }
+    } else { st.disks.len() }
+    if matched_disk < st.disks.len() {
+        let d = st.disks[matched_disk]
+        if !st.presets[st.selected].ready || !disk_compatible(st.presets[st.selected], d) {
+            for pi in 0..st.presets.len() {
+                if st.presets[pi].ready && disk_compatible(st.presets[pi], d) {
+                    st.selected = pi
+                    sync_selected_defaults(mut st)
+                    break
+                }
+            }
+        }
+        st.disk_idx = matched_disk
+        if st.cd_idx > 0 && st.cd_idx - 1 == matched_disk { st.cd_idx = 0 }
+        st.status_msg = "Opened disk: $name"
+        return
+    }
+    // Otherwise match against discovered ROMs / video ROMs.
+    for pi in 0..st.presets.len() {
+        if st.presets[pi].found_rom == name || st.presets[pi].found_vrom == name {
+            st.selected = pi
+            sync_selected_defaults(mut st)
+            st.status_msg = "Opened ROM: $name"
+            return
+        }
+    }
+    st.status_msg = "Opened folder: ${display_dir(dir, st.home_dir)}"
+}
+
 priv fn display_dir(path: str, home: str) -> str {
     if !home.is_empty() && path.starts_with(home) {
         let rest = path[home.len()..path.len()]
@@ -770,6 +825,7 @@ priv fn macplus_model_for_id(id: str) -> macplus.Model {
 }
 
 pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+    HostIo.install_open_handler()
     let home = std.sys.Env.var("HOME") ?? "."
     let cfg_dir = "$home/Library/Caches/bloodmac"
     let cfg_path = "$cfg_dir/launcher.cfg"
@@ -835,6 +891,9 @@ pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, Cursor
     }
     let events = Vec.filled(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     loop {
+        if poll_opened_file() is .Some(opened) {
+            apply_opened_file(mut st, opened)
+        }
         scene.invalidate()
         let kind = scene.step_host_with(st, mut sh, draw_launcher)
         let _ = sh.present(mut scene, kind, true)
@@ -1008,6 +1067,12 @@ test "launcher config round-trip and preset table sanity" {
     assert parsed.eth_nat && !parsed.writable_hd && parsed.share_mode == 2 && parsed.persist_state
     assert overlay_path_for("/tmp/disk.img") == "/tmp/disk.img.bmov"
     assert display_dir("/Users/alice/MacROMs", "/Users/alice") == "~/MacROMs"
+    if split_parent_and_name("/Users/alice/MacROMs/Mac OS 9.1.toast") is .Some((d, n)) {
+        assert d == "/Users/alice/MacROMs" && n == "Mac OS 9.1.toast"
+    } else {
+        assert false
+    }
+    assert split_parent_and_name("relative.rom") is .None
     assert rom_checksum_matches("pm7500", 4194304, 0x9630c68b)
     assert rom_checksum_matches("pm8500", 4194304, 0x9630c68b)
     assert rom_checksum_matches("pm6100", 4194304, 0x9feb69b3)

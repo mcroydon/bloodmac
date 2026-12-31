@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.4
+
+- Add **standalone `Bloodmac.app` macOS bundle & automated GitHub Releases**
+  (`scripts/bundle-macos.sh`, `scripts/make-icon.py`, `.github/workflows/release.yml`,
+  `.github/workflows/ci.yml`):
+  - Added pure-Python procedural macOS icon generator (`scripts/make-icon.py`)
+    building a 10-size Retina `Bloodmac.icns` (`16×16` through `512×512@2x`)
+    with zero binary icon assets in Git.
+  - Added `scripts/bundle-macos.sh` assembling, linting (`plutil -lint`), and
+    ad-hoc signing (`codesign --force --deep --sign -`) a self-contained
+    `Bloodmac.app` bundle (zero third-party dylibs, `LSMinimumSystemVersion`
+    `15.0`, `.rom`/`.dsk`/`.img`/`.image`/`.hfv`/`.hda`/`.iso`/`.toast`/`.cdr`
+    document associations) plus optional `--zip` (`ditto`) and `--dmg`
+    (userspace `hdiutil makehybrid` + `UDZO`) archives with `.sha256` checksums.
+  - Added app-bundle detection (`bloodmac_is_app_bundle`), `-psn_*` LaunchServices
+    arg handling, automatic Native Launcher startup when launched from Finder,
+    an `NSAppleEventManager` `kAEOpenDocuments` handler to open ROMs/disks from
+    Finder/Dock into the Launcher, and writable `~/Desktop` screenshot and
+    `~/Library/Caches/bloodmac/bloodmac.state` default snapshot paths.
+  - Updated CI to check `--version` dynamically and verify `Bloodmac.app`
+    bundling, added `.github/workflows/release.yml` to publish tagged Apple
+    Silicon `.dmg`, `.zip`, `-source.tar.gz`, and `.sha256` GitHub Release
+    assets, and updated `scripts/source.py` to derive archive version from
+    `app/package.blood`.
+- Updated [README.md](README.md) with `Bloodmac.app` installation & bundling
+  docs and added Track 14 (Mac OS 9 performance, CD-DA audio, HFS+) to
+  [BACKLOG.md](BACKLOG.md).
+
 ## 0.4.3
 
 - Fix **PowerPC 601/604 IEEE-754 FPU edge cases** (`pkg/macppc/fpu.blood`):

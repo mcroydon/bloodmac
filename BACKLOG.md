@@ -172,11 +172,29 @@ organized by track:
   IDE/ATA DBDMA storage, and **Mac OS 9.2.2** (completing the entire 1984–2002
   Classic Mac OS arc).
 
-## Track 13 — Standalone `Bloodmac.app` Bundle & GitHub Releases
+## Track 13 (complete) — Standalone `Bloodmac.app` Bundle & GitHub Releases
 
-- [ ] **Standalone macOS `.app` bundle & release pipeline** — `scripts/bundle-macos.sh`
-  packaging `Bloodmac.app` (icon, `Info.plist`, `.rom`/`.dsk`/`.iso`/`.toast`
-  associations) and tagged Apple Silicon GitHub Release binaries.
+- [x] **Standalone macOS `.app` bundle & release pipeline** — clean-room
+  procedural `scripts/make-icon.py` (`Bloodmac.icns`, 16px–1024px Retina),
+  `scripts/bundle-macos.sh` assembling and ad-hoc signing `Bloodmac.app` (with
+  `Info.plist`, `.rom`/`.dsk`/`.img`/`.image`/`.hfv`/`.hda`/`.iso`/`.toast`/
+  `.cdr` associations, and `--zip`/`--dmg` SHA-256 archives), app-bundle
+  auto-launcher + Finder `kAEOpenDocuments` handler + writable Desktop/Cache
+  defaults, CI bundle verification, and tagged Apple Silicon GitHub Releases
+  (`.github/workflows/release.yml`).
+
+## Track 14 — Mac OS 9 Performance, CD-DA Audio & HFS+ Storage
+
+- [ ] **Mac OS 9 / PowerPC performance pass** — profile Mac OS 9.1/9.2.2 and add
+  basic-block / threaded dispatch or further PowerPC 604/750 hot-path speedups
+  beyond the current 60–117 MIPS to make Mac OS 9 feel closer to real G3 speed.
+- [ ] **CD-DA (Red Book) audio & `.cue`/`.bin` CD images** — parse `.cue`/`.bin`
+  multi-track CD images and stream Red Book audio tracks (`PLAY AUDIO(10)` /
+  `PLAY AUDIO MSF` / `READ SUB-CHANNEL`) through the existing 16-bit 44.1 kHz
+  stereo CoreAudio pipeline for classic Mac CD-ROM games.
+- [ ] **HFS+ (`create-hd --hfsplus`) & larger writable disks** — clean-room
+  HFS+ (Mac OS Extended) volume formatter for `create-hd` and the Launcher so
+  Mac OS 8.1–9.2.2 can use larger writable volumes beyond classic HFS limits.
 
 ## Track 2 (complete — `0.2.0`) — 68040 Quadra family (Mac OS 7.5.3 – 8.1)
 

@@ -1,6 +1,6 @@
 Package {
     name: "bloodmac"
-    version: "0.4.3"
+    version: "0.4.4"
     entry: "bloodmac.main"
     ffi: .Some { value: Ffi {
         symbols: [
@@ -53,6 +53,10 @@ Package {
             "bloodmac_afp_data_push",
             "bloodmac_afp_data_byte",
             "bloodmac_afp_op",
+            "bloodmac_is_app_bundle",
+            "bloodmac_install_open_handler",
+            "bloodmac_open_file_poll",
+            "bloodmac_open_file_byte",
             "bloodmac_hostio_close",
         ]
         macos: Link {

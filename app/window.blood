@@ -56,6 +56,10 @@ pub extern service HostIo {
     fn afp_data_push(byte: u64) = "bloodmac_afp_data_push";
     fn afp_data_byte(idx: u64) -> u64 = "bloodmac_afp_data_byte";
     fn afp_op(op: u64, a1: u64, a2: u64, a3: u64) -> u64 = "bloodmac_afp_op";
+    fn is_app_bundle() -> u64 = "bloodmac_is_app_bundle";
+    fn install_open_handler() = "bloodmac_install_open_handler";
+    fn open_file_poll() -> u64 = "bloodmac_open_file_poll";
+    fn open_file_byte(index: u64) -> u64 = "bloodmac_open_file_byte";
     fn close() = "bloodmac_hostio_close";
 }
 
@@ -860,7 +864,29 @@ priv fn read_optional(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs }
     if r is .Ok(bytes) { std.bytes.Bytes.into_vec(move bytes) } else { [] }
 }
 
-pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+priv fn default_state_path(opts: RunOpts) -> str needs { HostIo, std.sys.Env, std.sys.Fs } {
+    if !opts.state_save_path.is_empty() { return opts.state_save_path.clone() }
+    if !opts.state_load_path.is_empty() { return opts.state_load_path.clone() }
+    if HostIo.is_app_bundle() != 0 {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            let dir = "$home/Library/Caches/bloodmac"
+            let mk = try std.sys.Fs.make_dir_all(dir)
+            if mk is .Ok(_) { return "$dir/bloodmac.state" }
+        }
+    }
+    "bloodmac.state"
+}
+
+priv fn default_shot_path(frame: u64, ext: str) -> str needs { HostIo, std.sys.Env } {
+    if HostIo.is_app_bundle() != 0 {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            return "$home/Desktop/bloodmac-shot-${frame}.${ext}"
+        }
+    }
+    "bloodmac-shot-${frame}.${ext}"
+}
+
+pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     if opts.ram_bytes != 0 && !model.valid_ram(opts.ram_bytes) {
         std.sys.Stdio.eprintln("RAM size is not valid for selected compact Mac model (use 1m, 2m or 4m on Plus/SE/Classic)")
         return 2
@@ -904,9 +930,7 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
             }
         }
     }
-    let state_path = if !opts.state_save_path.is_empty() { opts.state_save_path.clone() }
-        else if !opts.state_load_path.is_empty() { opts.state_load_path.clone() }
-        else { "bloodmac.state" }
+    let state_path = default_state_path(opts)
     let base_title = match model {
         .Plus => "Bloodmac — Macintosh Plus",
         .Mac512Ke => "Bloodmac — Macintosh 512Ke",
@@ -943,7 +967,7 @@ pub fn play(move image: Vec<u8>, model: macplus.Model, disk: [u8], check: str, o
     rc
 }
 
-pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let b = match model {
         .MacII => mac30.mac2(move image, move video)?,
         .IIcx => mac30.iicx(move image, move video)?,
@@ -1024,9 +1048,7 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
             }
         }
     }
-    let state_path = if !opts.state_save_path.is_empty() { opts.state_save_path.clone() }
-        else if !opts.state_load_path.is_empty() { opts.state_load_path.clone() }
-        else { "bloodmac.state" }
+    let state_path = default_state_path(opts)
     let hd = b.drive.high_density
     let gw = mac30.display_width(b)
     let gh = mac30.display_height(b)
@@ -1081,7 +1103,7 @@ pub fn play_mac30(model: mac30.Model, move image: Vec<u8>, move video: Vec<u8>, 
     rc
 }
 
-pub fn play_macppc(model: macppc.Model, move rom: Vec<u8>, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+pub fn play_macppc(model: macppc.Model, move rom: Vec<u8>, disk: [u8], check: str, opts: RunOpts) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     if rom.len() != 4194304 {
         std.sys.Stdio.eprintln("expected 4 MiB Power Macintosh ROM")
         return 2
@@ -1150,9 +1172,7 @@ pub fn play_macppc(model: macppc.Model, move rom: Vec<u8>, disk: [u8], check: st
             }
         }
     }
-    let state_path = if !opts.state_save_path.is_empty() { opts.state_save_path.clone() }
-        else if !opts.state_load_path.is_empty() { opts.state_load_path.clone() }
-        else { "bloodmac.state" }
+    let state_path = default_state_path(opts)
     let (gw, gh) = if is_tnt { macppc.tnt_screen_size(b.tnt) } else { (macppc.pdm_video_width(b.pdm), macppc.pdm_video_height(b.pdm)) }
     let base_title = match model {
         .PowerMac6100 => "Bloodmac — Power Macintosh 6100",
@@ -1205,7 +1225,7 @@ priv fn load_swap_disks(paths: [str], superdrive: bool, base_size: u64) -> Vec<V
     out
 }
 
-priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64, ram_bytes: u64, swaps: [Vec<u8>], serial_live: bool, eth_live: bool, nat_live: bool, superdrive: bool, base_disk_size: u64, state_path: str, share_dir: str) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
+priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_density: bool, early: bool, se30: bool, guest_w: u64, guest_h: u64, ram_bytes: u64, swaps: [Vec<u8>], serial_live: bool, eth_live: bool, nat_live: bool, superdrive: bool, base_disk_size: u64, state_path: str, share_dir: str) -> u8 needs { ui.WindowHost, CursorHost, AudioHost, HostIo, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { macplus.Fault, mac30.Fault, std.sys.IoError } {
     let init_scale: f32 = if guest_w > 512 { 1.5 } else { 2.0 }
     let init_w = guest_w.to_f32() * init_scale
     let init_h = guest_h.to_f32() * init_scale
@@ -1361,7 +1381,7 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                             .Screenshot => {
                                 let cap = guest.capture()
                                 let ext = if cap.len() >= 2 && cap[0] == 80 && cap[1] == 54 { "ppm" } else { "pbm" }
-                                let shot_path = "bloodmac-shot-${frame}.${ext}"
+                                let shot_path = default_shot_path(frame, ext)
                                 let w = try std.sys.Fs.write(shot_path, cap)
                                 if w is .Ok(_) { std.sys.Stdio.eprintln("saved screenshot to $shot_path") }
                                 else { std.sys.Stdio.eprintln("warning: failed to save screenshot to $shot_path") }
@@ -1476,7 +1496,7 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                 if e.kind == 7 && (e.b == 100 || (e.b == 1 && (e.mods & 3) == 3)) {
                     let cap = guest.capture()
                     let ext = if cap.len() >= 2 && cap[0] == 80 && cap[1] == 54 { "ppm" } else { "pbm" }
-                    let shot_path = "bloodmac-shot-${frame}.${ext}"
+                    let shot_path = default_shot_path(frame, ext)
                     let w = try std.sys.Fs.write(shot_path, cap)
                     if w is .Ok(_) { std.sys.Stdio.eprintln("saved screenshot to $shot_path") }
                     else { std.sys.Stdio.eprintln("warning: failed to save screenshot to $shot_path") }

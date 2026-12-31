@@ -47,6 +47,70 @@ static char g_pick_init[4096];
 static uint32_t g_pick_init_len = 0;
 static uint8_t g_pick_out[4096];
 static uint32_t g_pick_out_len = 0;
+static uint8_t g_open_path[4096];
+static uint32_t g_open_path_len = 0;
+static BOOL g_open_path_ready = NO;
+
+@interface BloodmacOpenHandler : NSObject
+- (void)handleOpenDocuments:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)reply;
+@end
+
+@implementation BloodmacOpenHandler
+- (void)handleOpenDocuments:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)reply {
+    (void)reply;
+    NSAppleEventDescriptor *direct = [event paramDescriptorForKeyword:0x2d2d2d2d]; // '----' keyDirectObject
+    if (direct == nil) return;
+    NSAppleEventDescriptor *item = (direct.descriptorType == 0x6c697374) // 'list' typeAEList
+        ? [direct descriptorAtIndex:1]
+        : direct;
+    if (item == nil) return;
+    NSAppleEventDescriptor *furl = [item coerceToDescriptorType:0x6675726c]; // 'furl' typeFileURL
+    if (furl == nil || furl.data == nil) return;
+    NSString *urlStr = [[NSString alloc] initWithData:furl.data encoding:NSUTF8StringEncoding];
+    if (urlStr == nil) return;
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (url == nil || !url.isFileURL || url.path == nil) return;
+    const char *utf8 = [url.path UTF8String];
+    if (utf8 == NULL) return;
+    size_t len = strlen(utf8);
+    if (len == 0 || len >= sizeof(g_open_path)) return;
+    memcpy(g_open_path, utf8, len);
+    g_open_path_len = (uint32_t)len;
+    g_open_path_ready = YES;
+}
+@end
+
+static BloodmacOpenHandler *g_open_handler = nil;
+
+uint64_t bloodmac_is_app_bundle(void) {
+    @autoreleasepool {
+        NSString *bp = [[NSBundle mainBundle] bundlePath];
+        return (bp != nil && [bp hasSuffix:@".app"]) ? 1 : 0;
+    }
+}
+
+void bloodmac_install_open_handler(void) {
+    if (g_open_handler != nil || ![NSThread isMainThread]) return;
+    @autoreleasepool {
+        g_open_handler = [[BloodmacOpenHandler alloc] init];
+        [[NSAppleEventManager sharedAppleEventManager]
+            setEventHandler:g_open_handler
+                andSelector:@selector(handleOpenDocuments:withReplyEvent:)
+              forEventClass:0x61657674  // 'aevt' kCoreEventClass
+                 andEventID:0x6f646f63]; // 'odoc' kAEOpenDocuments
+    }
+}
+
+uint64_t bloodmac_open_file_poll(void) {
+    if (!g_open_path_ready) return 0;
+    g_open_path_ready = NO;
+    return (uint64_t)g_open_path_len;
+}
+
+uint64_t bloodmac_open_file_byte(uint64_t index) {
+    if (index < g_open_path_len) return (uint64_t)g_open_path[index];
+    return 0;
+}
 
 #define NAT_MAX_SOCKS 16
 static int g_nat_udp[NAT_MAX_SOCKS] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};

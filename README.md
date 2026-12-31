@@ -84,6 +84,20 @@ For a more mature, daily-driver classic Mac emulator, try
 
 ## Quick Start & Interactive Macintosh
 
+### Standalone `Bloodmac.app` (macOS Apple Silicon)
+
+Download the latest **`Bloodmac-<version>-macos-arm64.dmg`** (or `.zip`) from
+**GitHub Releases**, drag `Bloodmac.app` to `/Applications`, and double-click to
+open the native 34-model Classic Macintosh Launcher. `Bloodmac.app` is
+self-contained (zero third-party dynamic libraries), registers `.rom`, `.dsk`,
+`.img`, `.image`, `.hfv`, `.hda`, `.iso`, `.toast`, and `.cdr` file
+associations, and saves screenshots to `~/Desktop` and quick snapshots under
+`~/Library/Caches/bloodmac`. Because releases are ad-hoc signed, clear the
+quarantine attribute (`xattr -dr com.apple.quarantine /Applications/Bloodmac.app`)
+or use **System Settings → Privacy & Security → Open Anyway** on first launch.
+
+### Building from Source
+
 Use **Blood 0.0.28** on Apple Silicon with macOS 15+ and Clang 16+.
 `blood pkg fetch` installs locked dependencies before the frozen build. If a
 newer launcher rejects the workspace pin, set `BLOOD_TOOLCHAIN=0.0.28`.
@@ -92,6 +106,14 @@ newer launcher rejects the workspace pin, set `BLOOD_TOOLCHAIN=0.0.28`.
 blood pkg fetch
 sh scripts/build.sh
 ./target/bloodmac launch
+```
+
+To build a standalone macOS `.app` bundle (plus optional `.zip` and `.dmg`
+release archives with SHA-256 checksums):
+
+```sh
+sh scripts/bundle-macos.sh            # creates target/Bloodmac.app
+sh scripts/bundle-macos.sh --zip --dmg
 ```
 
 Or double-click `play.command` on macOS. The **Native Machine Launcher**
@@ -167,6 +189,7 @@ blood --frozen check
 blood --frozen lint --dead
 blood --frozen test --release
 sh scripts/build.sh
+sh scripts/bundle-macos.sh --skip-build
 python3 scripts/source.py
 ./target/bloodmac
 ./target/bloodmac bench

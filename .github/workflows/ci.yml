@@ -6,7 +6,7 @@ jobs:
   verify:
     runs-on: macos-15-arm64
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@11d5960a326750d145ebedb7248e0b92a86780d14c8c211
       - run: python3 scripts/source.py --archive
       - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211
       - run: |
@@ -15,5 +15,7 @@ jobs:
           blood --frozen lint
           blood --frozen test --release
           sh scripts/build.sh
-          test "$(target/bloodmac --version)" = "bloodmac 0.3.0"
+          VER=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' app/package.blood | head -n 1)
+          test "$(target/bloodmac --version)" = "bloodmac $VER"
+          sh scripts/bundle-macos.sh --skip-build
           python3 tools/conformance.py

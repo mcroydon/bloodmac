@@ -1,6 +1,6 @@
 namespace bloodmac
 
-priv const VERSION: str = "0.4.2"
+priv const VERSION: str = "0.4.4"
 priv const MAX_ROM_BYTES: u64 = 4194304
 priv const MAX_VIDEO_ROM_BYTES: u64 = 131072
 priv const MAX_FLOPPY_BYTES: u64 = 2097152
@@ -459,6 +459,9 @@ priv fn probe_macppc(model: macppc.Model, rom: str, limit: u64, capture: str, di
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, ui.WindowHost, CursorHost, AudioHost, HostIo } {
         let args = std.os.args()
+        if args.len() > 0 && args[0].starts_with("-psn_") {
+            args = args.slice(1, args.len())
+        }
         let model: macplus.Model = .Plus
         let opts = RunOpts {}
         while args.len() > 0 {
@@ -582,6 +585,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         }
         try {
             if args.len() == 0 {
+                if HostIo.is_app_bundle() != 0 {
+                    return run_launcher(move opts)?
+                }
                 inspect(macplus.diagnostic(), model)?
             } else if args.len() == 1 && args[0] == "--version" {
                 std.sys.Stdio.write_out("bloodmac $VERSION\n")?

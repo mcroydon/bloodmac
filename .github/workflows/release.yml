@@ -1,0 +1,49 @@
+name: Release
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  macos-arm64:
+    runs-on: macos-15-arm64
+    steps:
+      - uses: actions/checkout@11d5960a326750d145ebedb7248e0b92a86780d14c8c211
+      - run: python3 scripts/source.py --archive
+      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211
+      - run: |
+          blood pkg fetch
+          blood --frozen check
+          blood --frozen lint
+          blood --frozen test --release
+          sh scripts/build.sh
+          VER=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' app/package.blood | head -n 1)
+          test "$(target/bloodmac --version)" = "bloodmac $VER"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            test "${GITHUB_REF_NAME}" = "v$VER"
+          fi
+          sh scripts/bundle-macos.sh --skip-build --zip --dmg
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' app/package.blood | head -n 1)
+          TAG="v$VER"
+          ASSETS=(
+            "target/Bloodmac-${VER}-macos-arm64.dmg"
+            "target/Bloodmac-${VER}-macos-arm64.dmg.sha256"
+            "target/Bloodmac-${VER}-macos-arm64.zip"
+            "target/Bloodmac-${VER}-macos-arm64.zip.sha256"
+            "target/bloodmac-${VER}-source.tar.gz"
+            "target/bloodmac-${VER}-source.tar.gz.sha256"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "Bloodmac $VER" \
+              --generate-notes
+          fi
