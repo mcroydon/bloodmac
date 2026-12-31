@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.4.3
+
+- Fix **PowerPC 601/604 IEEE-754 FPU edge cases** (`pkg/macppc/fpu.blood`):
+  - Added `FPSCR_VXSOFT` (`0x00000400`) and `FPSCR_VXSQRT` (`0x00000200`) to
+    `FPSCR` and `fpscr_refresh_summary`.
+  - Fixed `fnmadd`/`fnmsub`/`fnmadds`/`fnmsubs` to negate via bit-level sign
+    flip (`negate_bits`) so IEEE-754 `-0.0` is preserved.
+  - Added `VXSNAN`, `VXSQRT` (negative `fsqrt`/`fsqrts`/`frsqrte`), and FMA
+    invalid (`VXIMZ`/`VXISI`) exception reporting.
+- Add **PowerPC 601/604 ISA, FPU & 604 MMU conformance suite**
+  (`pkg/macppc/conformance_tests.blood`, `scripts/source.py`):
+  - Covers FPU rounding modes (`fctiw`/`fctiwz`), `NaN`/`SNaN`/`fsel`/`mcrfs`/
+    `fcmpu`/`fcmpo`, integer carry/overflow (`addc`/`adde`/`addo.`/`nego`/
+    `divwo`/`mulhw`), wrapped rotate masks (`rlwinm`/`rlwimi`), byte-reversed
+    and string load/stores (`lwbrx`/`stwbrx`/`lswi`/`stswi`), PowerPC 604
+    split IBAT/DBAT + secondary HTAB PTEG + cross-page DSI `DAR` faults,
+    Grand Central Machine ID bits, and SCSI Manager 4.3 APM wrapping.
+- Fix **TNT Grand Central Open Firmware MESH discovery**
+  (`pkg/macppc/tnt.blood`, `tools/pm7500-test.sh`):
+  - Corrected Grand Central's Machine ID register (`0xF301A000`, read in 32-bit
+    little-endian via `lwbrx` by Open Firmware and shifted right by 11): LE bit
+    14 (`0x40`) now exposes `/bandit/gc/mesh` (`AAPL,343S1146`) whenever
+    internal MESH targets are mounted, and LE bit 13 (`0x20`) authentically
+    distinguishes `AAPL,7500` (no Sixty6) from `AAPL,8500`.
+- Add **clean-room Universal SCSI Manager 4.3 + Classic 1.0 Fallback Driver**
+  (`pkg/macplus/scsi.blood`):
+  - Added a 972-byte clean-room MIT 68000 driver (`.BloodSCSI4`) inside the
+    existing 2-block APM header for non-bootable/blank HFS volumes (`create-hd`
+    / Launcher `New 128 MB HD`) and `--share-dir` volumes, while keeping
+    bootable `'LK'` images bit-exact on `.BloodSCSI`.
+  - Runtime-detects `_SCSIAtomic` (`$A089`) via `_GetOSTrapAddress`/
+    `_GetToolTrapAddress`: uses `SCSIAction` (`D0 = 1`) with a 512-byte
+    `SCSIExecIOPB`, automatic Bus 0 ↔ Bus 1 retry, and `UTableBase` free-slot
+    scanning on Mac OS 7.5.3–9.1 (including Power Mac 7500/8500 MESH), and
+    falls back cleanly to Classic `_SCSIDispatch` (`$A815`) on System 6/7 68k
+    Macs.
+- Add **end-to-end Power Macintosh 8500 MACE DBDMA + `--eth-nat` + AFP 2.2
+  integration test** (`app/afp.blood`) and mark Track 11 complete in
+  [BACKLOG.md](BACKLOG.md) and [README.md](README.md).
+
 ## 0.4.2
 
 - Add **real-speed interactive PowerPC pacing** (`pkg/macppc/tnt.blood`,

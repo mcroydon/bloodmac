@@ -49,10 +49,10 @@ For a more mature, daily-driver classic Mac emulator, try
 - **Three capability-free (`caps: []`) hardware packages**: `pkg/macplus` (68000 compact Macs + PowerBook 100), `pkg/mac30` (68020/68030/68040 desktops, color compacts, Quadras, and PowerBooks), and `pkg/macppc` (PowerPC 601 PDM & PowerPC 604 TNT PCI Power Macs). `app/` owns the CLI, native Blood `pkg/ui` window & launcher, CoreAudio, and host I/O bridges.
 - **Full-speed pure-Blood interpreter**: On Apple Silicon (`--release`), `pkg/macppc` sustains **107–117 MIPS** on Power Macintosh 7500/8500 (above real-time vs. a 100 MHz PowerPC 604) and **~139 MIPS** on Power Macintosh 6100/7100/8100 (~2.3× real-time vs. a 60 MHz PowerPC 601) — without a JIT.
 - **Rich peripheral emulation**:
-  - **Storage**: 400K/800K GCR & 1.44MB MFM floppies (IWM, SWIM, SWIM3 DMA, Disk Copy 4.2 `.image` unwrapping, runtime swaps, drag-and-drop), NCR 5380, NCR 53C96 ESP, Curio 53C94, and Apple MESH Fast SCSI-2 hard disks & CD-ROMs, non-destructive diff overlays (`--floppy-overlay`, `--scsi-overlay`), and zero-copy CD/disk mounting.
+  - **Storage**: 400K/800K GCR & 1.44MB MFM floppies (IWM, SWIM, SWIM3 DMA, Disk Copy 4.2 `.image` unwrapping, runtime swaps, drag-and-drop), NCR 5380, NCR 53C96 ESP, Curio 53C94, and Apple MESH Fast SCSI-2 hard disks & CD-ROMs, a clean-room universal SCSI Manager 4.3 (`_SCSIAtomic`) + Classic 1.0 (`_SCSIDispatch`) driver for blank HFS hard disks (`create-hd` / `New 128 MB HD`) and `--share-dir` volumes from System 6 through Mac OS 9.1, non-destructive `.bmov` diff overlays (`--floppy-overlay`, `--scsi-overlay`), and zero-copy CD/disk mounting with live runtime CD-ROM swapping.
   - **Video**: 1-bit monochrome, NuBus Toby (8bpp), RBV/VDAC (8bpp), V8/Sonora Ariel/Ariel II (16bpp), Apple Display Card 8•24 (24bpp), DAFB/DAFB II (16/24bpp, up to 21" `1152×870`), PowerBook CSC color LCD (16bpp), and PCI Control/RaDACal live CRTC (32-bit Millions of Colors).
-  - **Audio**: Compact VIA PWM sound, ASC/EASC stereo FIFO, and PowerPC AWACS 44.1 kHz stereo DBDMA/AMIC DMA routed live to macOS CoreAudio.
-  - **Input & System Controllers**: Quadrature mouse/keyboard, ADB transceiver, Egret, CUDA, M50753 PMU v1/v2, PG&E dual smart-battery PMU, and clean-room dual 65C02 IOPs (IIfx, Quadra 900/950) running Apple's ROM-uploaded firmware.
+  - **Audio**: Native 16-bit 44.1 kHz stereo CoreAudio output driven by PowerPC AWACS 44.1 kHz stereo DBDMA/AMIC DMA, ASC/EASC stereo FIFO, and Compact VIA PWM sound (with smooth 2× interpolated upsampling).
+  - **Input & System Controllers**: Full 128-key extended ADB keyboard (Forward Delete, Home/End, Page Up/Down, Help, numeric keypad, F1–F4, right modifiers), quadrature mouse/keyboard, ADB transceiver, Egret, CUDA, M50753 PMU v1/v2, PG&E dual smart-battery PMU, and clean-room dual 65C02 IOPs (IIfx, Quadra 900/950) running Apple's ROM-uploaded firmware.
   - **Networking & Host Sharing**: NuBus DP8390, SONIC DP83932C, and MACE Am79C940 Ethernet with zero-setup user-mode NAT (`--eth-nat`: ARP, DHCP, ICMP, UDP/DNS, TCP) plus built-in **AFP 2.2 over TCP** and in-memory HFS `"Bloodmac Share"` volume synthesis (`--share-dir`, unpacking MacBinary II/III, AppleDouble, and macOS resource forks).
 
 ---
@@ -97,12 +97,15 @@ sh scripts/build.sh
 Or double-click `play.command` on macOS. The **Native Machine Launcher**
 auto-discovers ROMs and boot disks in `~/Library/Caches/bloodmac` (or
 `$BLOODMAC_MEDIA`, or via the in-app **Choose Folder...** picker) across all 34
-models and remembers your last-used machine, RAM, monitor, NAT, and share-folder
-settings.
+models, provides separate Hard Disk + Extra CD slots, a **New 128 MB HD** blank
+HFS creator, and automatic per-disk **Writable HD Overlay** (`.bmov`)
+persistence, and remembers your last-used machine, RAM, monitor, NAT, and
+share-folder settings.
 
 ### Direct CLI Launch Examples
 
 ```sh
+./target/bloodmac create-hd /path/to/Macintosh-HD.img 128
 ./target/bloodmac --model 128k play "/path/to/Macintosh 128K original.rom" "/path/to/System 1.0 400K.img"
 ./target/bloodmac --model 512k play "/path/to/Macintosh 512K original.rom" "/path/to/System 1.1 400K.img"
 ./target/bloodmac play /path/to/plus-v3.rom "/path/to/System Tools.img"
@@ -118,7 +121,7 @@ settings.
 ./target/bloodmac --ram 16m --scsi "/path/to/System 7.5.3 HD.img" iifx-play "/path/to/Macintosh IIfx.rom" /path/to/Display-Card-8-24.rom
 ./target/bloodmac --ram 16m --monitor 16 --scsi "/path/to/MacOS 8.1.dsk" --eth-nat q800-play "/path/to/Macintosh Quadra 800.rom"
 ./target/bloodmac --ram 32m --scsi-cd "/path/to/Mac OS 8.1.iso" --eth-nat pm6100-play "/path/to/Power Macintosh 6100.rom"
-./target/bloodmac --ram 64m --scsi-cd "/path/to/Mac OS 9.1.toast" --eth-nat pm8500-play "/path/to/Power Macintosh 7500.rom"
+./target/bloodmac --ram 64m --scsi /path/to/Macintosh-HD.img --scsi-overlay /path/to/Macintosh-HD.bmov --scsi-cd "/path/to/Mac OS 9.1.toast" --eth-nat pm8500-play "/path/to/Power Macintosh 7500.rom"
 ```
 
 ### Optional Device Flags
@@ -131,7 +134,7 @@ Pass any of these before the subcommand:
 - `--state PATH` / `--save-state PATH` / `--load-state PATH` — instant bit-exact machine snapshots (`"BMST"`).
 - `--pram PATH` — persistent 256-byte PRAM.
 - `--floppy-overlay PATH` / `--swap-floppy PATH` — non-destructive writable GCR/MFM sector diff overlay and repeatable runtime floppy swap (`F12`, `Cmd+Opt+E`, or guest eject).
-- `--scsi PATH` / `--scsi-id N:PATH` / `--scsi-overlay PATH` — SCSI hard disks (raw unpartitioned HFS `.dsk`/`.img` volumes are auto-wrapped in memory with an Apple Partition Map and clean-room MIT 68000 SCSI boot driver) plus non-destructive 512-byte diff overlays.
+- `--scsi PATH` / `--scsi-id N:PATH` / `--scsi-overlay PATH` — SCSI hard disks (raw unpartitioned HFS `.dsk`/`.img` volumes are auto-wrapped in memory with an Apple Partition Map and clean-room MIT 68000 SCSI driver — using a universal SCSI Manager 4.3 `_SCSIAtomic` + Classic 1.0 `_SCSIDispatch` fallback driver on blank/non-bootable HFS volumes so they mount natively across all 34 Macs through Mac OS 9.1 MESH) plus non-destructive 512-byte `.bmov` diff overlays.
 - `--scsi-cd PATH` / `--scsi-cd-id N:PATH` — SCSI CD-ROM target (default ID 3; `.iso` / `.toast` / raw HFS).
 - `--share-dir DIR` — synthesize an in-memory `"Bloodmac Share"` HFS SCSI volume (and expose the folder over AFP 2.2 when combined with `--eth-nat`), unpacking MacBinary II/III `.bin`, AppleDouble `._`, and macOS native resource forks.
 - `--serial-loopback` / `--serial-pty` / `--serial-tcp PORT` — Z8530 SCC Modem port bridges.
@@ -142,12 +145,12 @@ Pass any of these before the subcommand:
 The resizable window uses `ui.Window`, `ui.Scene`, and a live RGBA surface with
 a 36-point macOS toolbar strip:
 - **Pause / Resume**: `F6` or `Cmd+Shift+P`
-- **Turbo / Real-time**: `F7` or `Cmd+Shift+T` (boot runs accelerated automatically for 4,400–9,000 guest frames depending on RAM, then switches to real-time with live CoreAudio output)
+- **Turbo / Real-time**: `F7` or `Cmd+Shift+T` (boot runs accelerated automatically, then switches to real-time pacing — 60 MIPS on PowerPC — with live 16-bit 44.1 kHz stereo CoreAudio output)
 - **Quick Save / Restore Snapshot**: `F5` / `F9`
 - **Screenshot (`.ppm`/`.pbm`)**: `F8` or `Cmd+Shift+S`
 - **Clipboard ASCII Paste**: `F11` or `Cmd+Shift+V`
 - **Hard Reset**: `Cmd+Shift+R` (preserves PRAM and mounted disks)
-- **Drag-and-Drop Floppy**: drop any raw or Disk Copy 4.2 (`.image`) floppy onto the window to insert it immediately
+- **Live Media Mounting**: click **`Floppy…`** or **`CD…`** in the toolbar, or drag-and-drop any raw / Disk Copy 4.2 (`.image`) floppy or `.iso`/`.toast`/`.cdr` CD-ROM directly onto the window to mount it immediately
 
 Host mouse motion feeds SCC/VIA quadrature on early Macs and ADB / Egret / CUDA /
 PMU / PG&E / IOP ADB on later models, compensating for guest cursor acceleration
@@ -209,7 +212,7 @@ sh tools/ui-test.sh            # Live macOS window mouse/keyboard UI check (BLOO
 ```
 
 ### What Is Tested
-- **128 unit tests** (`blood --frozen test --release`) across `pkg/macplus`, `pkg/mac30`, `pkg/macppc`, and `app/` covering 68000/68020/68030/68040 & PowerPC 601/604 CPUs, PMMU/BAT/HTAB translation, FPUs, VIA/SCC/IWM/SWIM/SWIM3, NCR 5380/53C96/Curio/MESH SCSI, DBDMA, MACE/SONIC/DP8390 Ethernet, NAT/AFP, HFS synthesis, save-state round-trips, and Launcher config parsing.
+- **135 unit tests** (`blood --frozen test --release`) across `pkg/macplus`, `pkg/mac30`, `pkg/macppc`, and `app/` covering 68000/68020/68030/68040 & PowerPC 601/604 ISA/FPU/MMU conformance, PMMU/BAT/HTAB translation, VIA/SCC/IWM/SWIM/SWIM3, NCR 5380/53C96/Curio/MESH SCSI & SCSI Manager 4.3 APM wrapping, DBDMA, MACE/SONIC/DP8390 Ethernet, end-to-end TNT MACE DBDMA + NAT + AFP 2.2, HFS synthesis, save-state round-trips, and Launcher config parsing.
 - **317,500 Motorola 68000 SingleStepTests vectors** (`python3 tools/conformance.py`): downloads SHA-256-pinned [SingleStepTests/m68000](https://github.com/SingleStepTests/m68000/tree/64b253116a3de04aaac4346c43680960dc9b67e5) fixtures (MIT, © 2024 SingleStepTests) into `~/.cache/bloodmac` and checks every register, prefetch word, memory write, clock count, and ordered bus transfer across 127 files.
 - **Compact Mac bus timing** (`pkg/macplus`): 28 blank + 342 active lines × 352 CPU clocks/line with interleaved 4-clock video/CPU RAM arbitration, lazy HBlank sound/VIA PB6 sampling, and 10-clock VPA E-clock alignment (drawing on [Snow](https://github.com/twvd/snow)'s compact bus & floppy models, MIT; see [LICENSE](LICENSE)). 68020/68030/68040/PowerPC instruction timing is approximate.
 

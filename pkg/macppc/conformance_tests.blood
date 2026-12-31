@@ -1,0 +1,308 @@
+namespace macppc
+
+// PowerPC 601/604 ISA, IEEE-754 FPU, and MMU conformance test suite.
+
+priv fn run_one(mut c: Cpu, mut b: Bus, insn: u32) {
+    c.pc = 0x1000
+    phys_write32(mut b, 0x1000, insn)
+    step(mut c, mut b)
+}
+
+test "PowerPC FPU IEEE-754 conformance: FMA -0.0 sign, SNaN/VXSQRT/VXSOFT, fctiw rounding, fsel, FPSCR" {
+    let rom: Vec<u8> = Vec.filled(4096, 0)
+    let b = new_bus(65536, move rom)
+    let c = reset_cpu_604(PVR_604)
+    c.msr = MSR_FP
+
+    // 1. fnmadd / fnmsub exact -0.0 sign preservation: fnmadd(+0.0, +0.0, +0.0) == -0.0
+    c.fpr[1] = 0x0000000000000000 // +0.0
+    c.fpr[2] = 0x0000000000000000 // +0.0
+    c.fpr[3] = 0x0000000000000000 // +0.0
+    run_one(mut c, mut b, enc_a(63, 4, 1, 2, 3, 31, 0)) // fnmadd f4, f1, f3, f2
+    assert c.fpr[4] == 0x8000000000000000
+    run_one(mut c, mut b, enc_a(59, 5, 1, 2, 3, 31, 0)) // fnmadds f5, f1, f3, f2
+    assert c.fpr[5] == 0x8000000000000000
+    run_one(mut c, mut b, enc_a(63, 6, 1, 2, 3, 30, 0)) // fnmsub f6, f1, f3, f2
+    assert c.fpr[6] == 0x8000000000000000
+
+    // 2. fmadd / fmsub / fnmadd / fnmsub numerical results: 3.0 * 4.0 +/- 2.5
+    c.fpr[1] = std.f64.to_bits(3.0)
+    c.fpr[2] = std.f64.to_bits(2.5)
+    c.fpr[3] = std.f64.to_bits(4.0)
+    run_one(mut c, mut b, enc_a(63, 4, 1, 2, 3, 29, 0)) // fmadd = 14.5
+    assert std.f64.from_bits(c.fpr[4]) == 14.5
+    run_one(mut c, mut b, enc_a(63, 5, 1, 2, 3, 28, 0)) // fmsub = 9.5
+    assert std.f64.from_bits(c.fpr[5]) == 9.5
+    run_one(mut c, mut b, enc_a(63, 6, 1, 2, 3, 31, 0)) // fnmadd = -14.5
+    assert std.f64.from_bits(c.fpr[6]) == -14.5
+    run_one(mut c, mut b, enc_a(63, 7, 1, 2, 3, 30, 0)) // fnmsub = -9.5
+    assert std.f64.from_bits(c.fpr[7]) == -9.5
+
+    // 3. fsqrt(-4.0) sets VXSQRT (0x200), VX (0x20000000), FX (0x80000000), returns QNaN
+    c.fpscr = 0
+    c.fpr[2] = std.f64.to_bits(-4.0)
+    run_one(mut c, mut b, enc_a(63, 8, 0, 2, 0, 22, 1)) // fsqrt. f8, f2
+    assert c.fpr[8] == 0x7ff8000000000000
+    assert (c.fpscr & 0xa0000200) == 0xa0000200
+    // CR1 copied from FPSCR[0..3] (FX=1, FEX=0, VX=1, OX=0 -> 0b1010 = 10)
+    assert ((c.cr >> 24) & 15) == 10
+
+    // 4. mtfsb1 VXSOFT (IBM bit 21) propagates into VX and (when VE=1) FEX, then mcrfs clears VXSOFT
+    c.fpscr = 0x80 // VE = 1
+    run_one(mut c, mut b, enc_x(63, 21, 0, 0, 38, 0)) // mtfsb1 21 (VXSOFT = 0x400)
+    assert (c.fpscr & 0x60000400) == 0x60000400 // FEX | VX | VXSOFT
+    run_one(mut c, mut b, enc_x(63, 8, 20, 0, 64, 0)) // mcrfs cr2, crfS=5 (bits 20..23 -> 0x400 = bit 21 -> 0b0100 = 4)
+    assert ((c.cr >> 20) & 15) == 4
+    assert (c.fpscr & 0x60000400) == 0 // VXSOFT cleared -> VX & FEX cleared
+
+    // 5. SNaN operand sets VXSNAN in both single and double ops
+    c.fpscr = 0
+    c.fpr[1] = 0x7ff0000000000001 // SNaN
+    c.fpr[2] = std.f64.to_bits(1.0)
+    run_one(mut c, mut b, enc_a(59, 9, 1, 2, 0, 21, 0)) // fadds f9, f1, f2
+    assert (c.fpscr & 0xa1000000) == 0xa1000000 // FX | VX | VXSNAN
+
+    // 6. fsel: +0.0 and -0.0 choose frC, -1.0 and NaN choose frB
+    c.fpr[2] = 0x1111111111111111
+    c.fpr[3] = 0x2222222222222222
+    c.fpr[1] = 0x8000000000000000 // -0.0 >= 0.0 -> frC
+    run_one(mut c, mut b, enc_a(63, 10, 1, 2, 3, 23, 0))
+    assert c.fpr[10] == 0x2222222222222222
+    c.fpr[1] = 0x7ff8000000000000 // NaN -> frB
+    run_one(mut c, mut b, enc_a(63, 10, 1, 2, 3, 23, 0))
+    assert c.fpr[10] == 0x1111111111111111
+
+    // 7. fctiw across all 4 rounding modes (RN=0 nearest-even, 1 trunc, 2 +inf, 3 -inf) + overflow/NaN clamp
+    c.fpr[2] = std.f64.to_bits(2.5)
+    c.fpscr = 0 // RN=0: ties to even -> 2
+    run_one(mut c, mut b, enc_x(63, 11, 0, 2, 14, 0))
+    assert (c.fpr[11] & 0xffffffff) == 2
+    c.fpr[2] = std.f64.to_bits(3.5)
+    run_one(mut c, mut b, enc_x(63, 11, 0, 2, 14, 0)) // ties to even -> 4
+    assert (c.fpr[11] & 0xffffffff) == 4
+    c.fpr[2] = std.f64.to_bits(-2.1)
+    c.fpscr = 2 // +Inf -> -2
+    run_one(mut c, mut b, enc_x(63, 11, 0, 2, 14, 0))
+    assert (c.fpr[11] & 0xffffffff) == 0xfffffffe
+    c.fpscr = 3 // -Inf -> -3
+    run_one(mut c, mut b, enc_x(63, 11, 0, 2, 14, 0))
+    assert (c.fpr[11] & 0xffffffff) == 0xfffffffd
+    // fctiwz always truncates toward zero regardless of RN=3
+    run_one(mut c, mut b, enc_x(63, 11, 0, 2, 15, 0))
+    assert (c.fpr[11] & 0xffffffff) == 0xfffffffe
+    // Overflow & NaN clamp
+    c.fpr[2] = std.f64.to_bits(1.0e20)
+    run_one(mut c, mut b, enc_x(63, 11, 0, 2, 15, 0))
+    assert (c.fpr[11] & 0xffffffff) == 0x7fffffff && (c.fpscr & 0x00000100) != 0
+    c.fpr[2] = 0x7ff8000000000000
+    run_one(mut c, mut b, enc_x(63, 11, 0, 2, 15, 0))
+    assert (c.fpr[11] & 0xffffffff) == 0x80000000
+
+    // 8. Bit-exact fneg/fabs/fnabs on negative NaN preserves payload without touching FPSCR
+    c.fpscr = 0
+    c.fpr[2] = 0x7ff8000012345678
+    run_one(mut c, mut b, enc_x(63, 12, 0, 2, 40, 0)) // fneg
+    assert c.fpr[12] == 0xfff8000012345678 && c.fpscr == 0
+    run_one(mut c, mut b, enc_x(63, 13, 0, 12, 264, 0)) // fabs
+    assert c.fpr[13] == 0x7ff8000012345678 && c.fpscr == 0
+    run_one(mut c, mut b, enc_x(63, 14, 0, 13, 136, 0)) // fnabs
+    assert c.fpr[14] == 0xfff8000012345678 && c.fpscr == 0
+
+    // 9. fcmpo vs fcmpu on QNaN (sets VXVC on fcmpo, not on fcmpu)
+    c.fpscr = 0
+    c.fpr[1] = 0x7ff8000000000000
+    c.fpr[2] = std.f64.to_bits(1.0)
+    run_one(mut c, mut b, enc_x(63, 12, 1, 2, 0, 0)) // fcmpu cr3, f1, f2
+    assert ((c.cr >> 16) & 15) == 1 && (c.fpscr & 0x00080000) == 0
+    run_one(mut c, mut b, enc_x(63, 12, 1, 2, 32, 0)) // fcmpo cr3, f1, f2
+    assert ((c.cr >> 16) & 15) == 1 && (c.fpscr & 0x00080000) != 0
+}
+
+test "PowerPC integer ISA conformance: XER CA/OV/SO, wrapped rotate masks, sraw/srawi, divw overflow, byte-reverse & string ops" {
+    let rom: Vec<u8> = Vec.filled(4096, 0)
+    let b = new_bus(65536, move rom)
+    let c = reset_cpu_604(PVR_604)
+    c.msr = 0
+
+    // 1. 64-bit multi-word add with carry: (0x00000001_ffffffff + 0x00000002_00000003) == 0x00000004_00000002
+    c.gpr[1] = 0xffffffff; c.gpr[2] = 0x00000003
+    c.gpr[3] = 0x00000001; c.gpr[4] = 0x00000002
+    run_one(mut c, mut b, enc_x(31, 5, 1, 2, 10, 0))  // addc r5, r1, r2 -> CA=1
+    assert c.gpr[5] == 2 && (c.xer & XER_CA) != 0
+    run_one(mut c, mut b, enc_x(31, 6, 3, 4, 138, 0)) // adde r6, r3, r4 -> 1+2+1 = 4, CA=0
+    assert c.gpr[6] == 4 && (c.xer & XER_CA) == 0
+
+    // 2. addo / nego overflow sets OV + sticky SO, and CR0[SO] reflects sticky SO on later Rc=1 op
+    c.xer = 0
+    c.gpr[1] = 0x7fffffff; c.gpr[2] = 1
+    run_one(mut c, mut b, enc_x(31, 7, 1, 2, 778, 1)) // addo. r7, r1, r2 -> 0x80000000, OV=1, SO=1, CR0=LT|SO (9)
+    assert c.gpr[7] == 0x80000000 && (c.xer & (XER_OV | XER_SO)) == (XER_OV | XER_SO)
+    assert ((c.cr >> 28) & 15) == 9
+    c.gpr[1] = 1; c.gpr[2] = 2
+    run_one(mut c, mut b, enc_x(31, 7, 1, 2, 778, 1)) // addo. r7, 1, 2 -> OV=0, SO stays 1, CR0=GT|SO (5)
+    assert c.gpr[7] == 3 && (c.xer & XER_OV) == 0 && (c.xer & XER_SO) != 0
+    assert ((c.cr >> 28) & 15) == 5
+    // nego 0x80000000 sets OV=1
+    c.xer = 0; c.gpr[1] = 0x80000000
+    run_one(mut c, mut b, enc_x(31, 8, 1, 0, 616, 0)) // nego r8, r1
+    assert c.gpr[8] == 0x80000000 && (c.xer & XER_OV) != 0
+
+    // 3. Wrapped rotate masks (MB > ME): rlwinm r2, r1, sh=4, mb=28, me=3 -> mask = 0xf000000f
+    c.gpr[1] = 0x12345678
+    run_one(mut c, mut b, enc_m(21, 1, 2, 4, 28, 3, 0)) // rotl(0x12345678, 4) = 0x23456781 & 0xf000000f = 0x20000001
+    assert c.gpr[2] == 0x20000001
+    // rlwimi with wrapped mask preserves middle bits
+    c.gpr[3] = 0x0aaaaaa0
+    run_one(mut c, mut b, enc_m(20, 1, 3, 4, 28, 3, 0))
+    assert c.gpr[3] == 0x2aaaaaa1
+
+    // 4. srawi / sraw CA rules: CA=1 iff negative AND any 1-bit shifted out
+    c.xer = 0; c.gpr[1] = 0xfffffff0 // -16 (low 4 bits are 0)
+    run_one(mut c, mut b, enc_x(31, 1, 2, 4, 824, 0)) // srawi r2, r1, 4 -> -1, no 1-bits shifted out -> CA=0
+    assert c.gpr[2] == 0xffffffff && (c.xer & XER_CA) == 0
+    c.gpr[1] = 0xfffffff1 // -15 (bit 0 is 1)
+    run_one(mut c, mut b, enc_x(31, 1, 2, 4, 824, 0)) // srawi r2, r1, 4 -> -1, 1-bit shifted out -> CA=1
+    assert c.gpr[2] == 0xffffffff && (c.xer & XER_CA) != 0
+    c.gpr[1] = 0x0000001f // positive
+    run_one(mut c, mut b, enc_x(31, 1, 2, 4, 824, 0)) // positive -> CA=0 always
+    assert c.gpr[2] == 1 && (c.xer & XER_CA) == 0
+    // sraw with shift >= 32 on negative sets result=-1, CA=1
+    c.gpr[1] = 0x80000000; c.gpr[3] = 35
+    run_one(mut c, mut b, enc_x(31, 1, 2, 3, 792, 0)) // sraw r2, r1, r3
+    assert c.gpr[2] == 0xffffffff && (c.xer & XER_CA) != 0
+
+    // 5. divwo overflow on INT_MIN / -1 and div-by-0, plus mulhw/mulhwu
+    c.xer = 0; c.gpr[1] = 0x80000000; c.gpr[2] = 0xffffffff
+    run_one(mut c, mut b, enc_x(31, 4, 1, 2, 1003, 0)) // divwo r4, r1, r2
+    assert (c.xer & XER_OV) != 0
+    c.gpr[1] = 0x80000000; c.gpr[2] = 2
+    run_one(mut c, mut b, enc_x(31, 4, 1, 2, 11, 0)) // mulhwu: 0x80000000 * 2 >> 32 = 1
+    assert c.gpr[4] == 1
+    run_one(mut c, mut b, enc_x(31, 4, 1, 2, 75, 0)) // mulhw: (-2^31) * 2 >> 32 = -1
+    assert c.gpr[4] == 0xffffffff
+
+    // 6. Byte-reversed indexed loads/stores & string load/store (stwbrx/lwbrx/sthbrx/lhbrx/stswi/lswi)
+    c.gpr[1] = 0x2000; c.gpr[2] = 4; c.gpr[3] = 0x11223344
+    run_one(mut c, mut b, enc_x(31, 3, 1, 2, 662, 0)) // stwbrx r3, r1, r2
+    assert phys_read32(mut b, 0x2004) == 0x44332211
+    run_one(mut c, mut b, enc_x(31, 4, 1, 2, 534, 0)) // lwbrx r4, r1, r2
+    assert c.gpr[4] == 0x11223344
+    c.gpr[3] = 0x0000aabb
+    run_one(mut c, mut b, enc_x(31, 3, 1, 2, 918, 0)) // sthbrx r3, r1, r2
+    assert phys_read16(mut b, 0x2004) == 0xbbaa
+    run_one(mut c, mut b, enc_x(31, 5, 1, 2, 790, 0)) // lhbrx r5, r1, r2
+    assert c.gpr[5] == 0x0000aabb
+    // stswi / lswi 6 bytes
+    c.gpr[10] = 0x41424344; c.gpr[11] = 0x45460000; c.gpr[1] = 0x2100
+    run_one(mut c, mut b, enc_x(31, 10, 1, 6, 725, 0)) // stswi r10, r1, 6
+    c.gpr[12] = 0; c.gpr[13] = 0xffffffff
+    run_one(mut c, mut b, enc_x(31, 12, 1, 6, 597, 0)) // lswi r12, r1, 6
+    assert c.gpr[12] == 0x41424344 && c.gpr[13] == 0x45460000
+
+    // 7. extsh / extsb / cntlzw
+    c.gpr[1] = 0x00008001
+    run_one(mut c, mut b, enc_x(31, 1, 2, 0, 922, 0)) // extsh
+    assert c.gpr[2] == 0xffff8001
+    c.gpr[1] = 0x00000080
+    run_one(mut c, mut b, enc_x(31, 1, 2, 0, 954, 0)) // extsb
+    assert c.gpr[2] == 0xffffff80
+    c.gpr[1] = 0x00100000
+    run_one(mut c, mut b, enc_x(31, 1, 2, 0, 26, 0))  // cntlzw -> 11
+    assert c.gpr[2] == 11
+}
+
+test "PowerPC 604 MMU conformance: split IBAT/DBAT protection, secondary HTAB R/C bits, NoExec, and cross-page unaligned access" {
+    let rom: Vec<u8> = Vec.filled(4096, 0)
+    let b = new_bus(262144, move rom) // 256 KiB RAM
+    let c = reset_cpu_604(PVR_604)
+
+    // Place HTAB at 0x10000 (64 KiB, HTABMASK=0)
+    c.sdr1 = 0x00010000
+    // SR[0] = VSID=0x123, Kp=1 (user key=1), Ks=0 (supervisor key=0), N=0
+    c.sr[0] = 0x20000123
+    // SR[1] = VSID=0x456, N=1 (NoExec!)
+    c.sr[1] = 0x10000456
+
+    // Map EA 0x00020000 -> PA 0x00024000 in SECONDARY PTEG (H=1, PP=2 RW)
+    let vsid: u32 = 0x123
+    let pi0: u32 = 0x20 // page index for 0x00020000
+    let h1 = (vsid & 0x7ffff) ^ pi0
+    let h2 = (h1 ^ 0x7ffff) & 0x7ffff
+    let pteg2 = 0x00010000 | ((h2 & 0x3ff) << 6)
+    let w0 = 0x80000000 | (vsid << 7) | 0x40 | ((pi0 >> 10) & 0x3f)
+    let w1 = 0x00024000 | 2 // R=0, C=0, PP=2 (RW)
+    phys_write32(mut b, pteg2 + 24, w0) // slot 3
+    phys_write32(mut b, pteg2 + 28, w1)
+
+    // Map EA 0x00021000 -> PA 0x00025000 in PRIMARY PTEG (H=0, PP=2 RW) for cross-page test
+    let pi1: u32 = 0x21
+    let h1b = (vsid & 0x7ffff) ^ pi1
+    let pteg1b = 0x00010000 | ((h1b & 0x3ff) << 6)
+    phys_write32(mut b, pteg1b, 0x80000000 | (vsid << 7) | ((pi1 >> 10) & 0x3f))
+    phys_write32(mut b, pteg1b + 4, 0x00025000 | 2)
+
+    // Split 604 BAT: IBAT0 maps 0x80000000 -> 0x00020000 (128 KiB aligned, Vs=1, Vp=0, PP=2); DBAT0 is invalid!
+    c.ibat_u[0] = 0x80000002 // BL=0 (128 KiB), Vs=1, Vp=0
+    c.ibat_l[0] = 0x00020002 // PP=2
+    c.msr = MSR_IR | MSR_DR
+    tlb_flush_all(mut c)
+
+    // IBAT0 translates exec in supervisor mode, faults in user mode (Vp=0), and DBAT misses data read
+    let r_exec = translate_exec(mut c, mut b, 0x80000100)
+    assert r_exec is .Hit(0x00020100)
+    c.msr = MSR_IR | MSR_DR | MSR_PR
+    let r_user = translate_exec(mut c, mut b, 0x80000100)
+    assert r_user is .PageMiss
+    c.msr = MSR_IR | MSR_DR
+    let r_data = translate_read(mut c, mut b, 0x80000100)
+    assert r_data is .PageMiss
+
+    // NoExec segment SR[1] triggers NoExecFault on exec
+    let r_nx = translate_exec(mut c, mut b, 0x10001000)
+    assert r_nx is .NoExecFault
+
+    // Secondary PTE hit updates R bit on read and R+C bits on write
+    assert mem_write32(mut c, mut b, 0x00020ffc, 0xdeadbeef)
+    assert (phys_read32(mut b, pteg2 + 28) & 0x180) == 0x180 // R=1, C=1
+
+    // Cross-page unaligned 32-bit write & read spanning 0x00020FFE..0x00021001
+    assert mem_write32(mut c, mut b, 0x00020ffe, 0x12345678)
+    assert phys_read16(mut b, 0x00024ffe) == 0x1234
+    assert phys_read16(mut b, 0x00025000) == 0x5678
+    assert mem_read32(mut c, mut b, 0x00020ffe) is .Some(0x12345678)
+
+    // Cross-page read where page 2 (0x00022000) is unmapped raises DSI with DAR = 0x00022000
+    c.pc = 0x80000000
+    let miss = mem_read32(mut c, mut b, 0x00021ffe)
+    assert miss is .None && c.dar == 0x00022000 && (c.dsisr & DSISR_MISS) != 0
+}
+
+test "TNT Grand Central machine ID exposes MESH (bit 14) and universal SCSI 4.3 APM driver" {
+    let b75 = new_tnt_bus(.PowerMac7500, 1048576, Vec.filled(4096, 0))
+    let b85 = new_tnt_bus(.PowerMac8500, 1048576, Vec.filled(4096, 0))
+    let blank = macplus.build_blank_hfs_volume("Macintosh HD", 4)
+    macplus.mount_scsi_disk(mut b75.tnt.scsi_int, blank.view_of())
+    macplus.mount_scsi_disk(mut b85.tnt.scsi_int, blank.view_of())
+    // Open Firmware reads 0xF301A000 as 32-bit LE (lwbrx) and shifts right by 11:
+    // bit 14 (0x00004000 -> 0x08) enables /bandit/gc/mesh; bit 13 (0x00002000 -> 0x04) selects AAPL,7500 vs AAPL,8500.
+    let id75 = std.u32.swap_bytes(phys_read32(mut b75, 0xf301a000)) >> 11
+    let id85 = std.u32.swap_bytes(phys_read32(mut b85, 0xf301a000)) >> 11
+    assert (id75 & 0x0c) == 0x0c
+    assert (id85 & 0x0c) == 0x08
+
+    // Blank HFS volumes wrap with the universal SCSI Manager 4.3 + Classic 1.0 fallback driver (".BloodSCSI4")
+    let wrapped = macplus.wrap_raw_hfs_scsi_mode(blank.view_of(), false)
+    assert wrapped.len() == blank.len() + 4096
+    // Driver name ".BloodSCSI4" at block 4 (offset 2048) + 0xdc
+    assert wrapped[2048 + 0xdc] == 0x0b && wrapped[2048 + 0xdd] == 0x2e && wrapped[2048 + 0xe7] == 0x34
+    // Readonly mode clears dWriteEnable (0x6d20) and sets DrvQEl hardware-lock (0x8008) + drvSts writeProt (0x8001)
+    let ro = macplus.wrap_raw_hfs_scsi_mode(blank.view_of(), true)
+    assert ro[2048 + 0x80] == 0x6d && ro[2048 + 0x81] == 0x20
+    assert ro[2048 + 0xa0] == 0x80 && ro[2048 + 0xa1] == 0x08
+    assert ro[2048 + 0x16e] == 0x80 && ro[2048 + 0x16f] == 0x01
+    // Bootable ('LK') raw HFS volumes keep the legacy ".BloodSCSI" driver for bit-exact regressions
+    let boot = macplus.build_blank_hfs_volume("Boot HD", 4)
+    boot[0] = 0x4c; boot[1] = 0x4b
+    let bw = macplus.wrap_raw_hfs_scsi_mode(boot.view_of(), false)
+    assert bw[2048 + 0x8e] == 0x0a && bw[2048 + 0x8f] == 0x2e && bw[2048 + 0x99] == 0x00
+}

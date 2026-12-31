@@ -997,3 +997,102 @@ test "AFP 2.2 over DSI/TCP (10.0.2.2:548) end-to-end read/write, resource forks,
     HostIo.close()
     }
 }
+
+priv fn tnt_mace_exchange(mut b: macppc.Bus, mut r: NatRouter, frame: [u8]) -> Vec<u8> needs { HostIo } {
+    // Stage Ethernet TX frame in TNT guest RAM at 0x40000 and fire DBDMA ch 2 (0xF3008200)
+    for i in 0..frame.len() { b.ram[0x40000 + i] = frame[i] }
+    macppc.dbdma_ram_write32_le(mut b.ram, 0x30000, (macppc.DBDMA_CMD_OUTPUT_LAST << 28) | (3 << 20) | frame.len().to_u32())
+    macppc.dbdma_ram_write32_le(mut b.ram, 0x30004, 0x40000)
+    macppc.dbdma_ram_write32_le(mut b.ram, 0x30010, macppc.DBDMA_CMD_STOP << 28)
+    // Reset RUN/ACTIVE then start ch 2
+    macppc.phys_write32(mut b, 0xf3008200, std.u32.swap_bytes(macppc.DBDMA_RUN << 16))
+    macppc.phys_write32(mut b, 0xf300820c, std.u32.swap_bytes(0x30000))
+    macppc.phys_write32(mut b, 0xf3008200, std.u32.swap_bytes((macppc.DBDMA_RUN << 16) | macppc.DBDMA_RUN))
+    let tx_list = macppc.mace_take_tx(mut b.tnt.mace)
+    assert tx_list.len() == 1 && tx_list[0].len() == frame.len()
+    let reps = nat_tx_frame(mut r, tx_list[0].view_of())
+    assert !reps.is_empty()
+    let rep = reps[0].view_of()
+    // Program DBDMA ch 3 (0xF3008300) RX descriptor at 0x31000 -> buffer 0x50000 and deliver reply
+    macppc.dbdma_ram_write32_le(mut b.ram, 0x31000, (macppc.DBDMA_CMD_INPUT_LAST << 28) | (3 << 20) | 1536)
+    macppc.dbdma_ram_write32_le(mut b.ram, 0x31004, 0x50000)
+    macppc.dbdma_ram_write32_le(mut b.ram, 0x31010, macppc.DBDMA_CMD_STOP << 28)
+    macppc.phys_write32(mut b, 0xf3008300, std.u32.swap_bytes(macppc.DBDMA_RUN << 16))
+    macppc.phys_write32(mut b, 0xf300830c, std.u32.swap_bytes(0x31000))
+    macppc.phys_write32(mut b, 0xf3008300, std.u32.swap_bytes((macppc.DBDMA_RUN << 16) | macppc.DBDMA_RUN))
+    assert macppc.mace_push_rx(mut b.tnt.mace, rep)
+    macppc.tnt_deliver_mace_rx(mut b.tnt, mut b.ram)
+    b.irq_pending = macppc.tnt_update_irqs(mut b.tnt)
+    assert (b.tnt.gc_levels & macppc.GC_IRQ_DMA_ENET_RX) != 0
+    // Copy received Ethernet frame back out of TNT guest RAM (0x50000)
+    let out: Vec<u8> = Vec.with_capacity<u8>(rep.len())
+    for i in 0..rep.len() { out.push(b.ram[0x50000 + i]) }
+    out
+}
+
+test "End-to-end Power Macintosh 8500 MACE DBDMA + NatRouter + AFP 2.2 over TCP" {
+    provide { std.sys.Host, HostIo } {
+    let tmp = "/tmp/bloodmac-tnt-afp-test"
+    let _ = try std.sys.Fs.make_dir_all(tmp)
+    let b = macppc.new_tnt_bus(.PowerMac8500, 1048576, Vec.filled(4096, 0))
+    let r = new_nat_router(true)
+    assert nat_enable_afp(mut r, tmp)
+    // Enable MACE TX/RX (MACCC=0x03) and bind guest MAC from MACE PROM
+    macppc.phys_write8(mut b, 0xf30110d0, 0x03)
+    let gmac = b.tnt.mace.mac
+    r.guest_mac = gmac
+    // 1. TCP SYN -> SYN-ACK to 10.0.2.2:548 through TNT MACE DBDMA ch 2/3
+    let empty: Vec<u8> = []
+    let syn = build_tcp_frame(mut r, r.gw_mac, NAT_GUEST_IP, 49600, NAT_GW_IP, 548, 2000, 0, 0x02, true, empty.view_of())
+    for i in 0..6 { syn[6 + i] = gmac[i] }
+    let syn_rep = tnt_mace_exchange(mut b, mut r, syn.view_of())
+    assert (syn_rep[47] & 0x12) == 0x12
+    let gseq: u64 = 2001
+    let gack: u64 = (rd32(syn_rep.view_of(), 38) + 1) & 0xffffffff
+    // 2. DSIGetStatus over TNT MACE DBDMA
+    let dsi_st = make_dsi_req(3, 1, 0, empty.view_of())
+    let p_st = build_tcp_frame(mut r, r.gw_mac, NAT_GUEST_IP, 49600, NAT_GW_IP, 548, gseq, gack, 0x18, false, dsi_st.view_of())
+    for i in 0..6 { p_st[6 + i] = gmac[i] }
+    gseq = (gseq + dsi_st.len()) & 0xffffffff
+    let r_st = tnt_mace_exchange(mut b, mut r, p_st.view_of())
+    let doff1 = (r_st[34 + 12].to_u64() >> 4) * 4
+    let ip_len1 = rd16(r_st.view_of(), 16)
+    let pay1 = r_st.view_of()[34 + doff1..14 + ip_len1]
+    assert pay1.len() > 26 && pay1[0] == 1 && pay1[1] == 3 && afp_rd32(pay1, 4) == 0
+    gack = (gack + pay1.len()) & 0xffffffff
+    // 3. DSIOpenSession + FPLogin + FPOpenVol("Bloodmac Share") over TNT MACE DBDMA
+    let dsi_os = make_dsi_req(4, 2, 0, empty.view_of())
+    let p_os = build_tcp_frame(mut r, r.gw_mac, NAT_GUEST_IP, 49600, NAT_GW_IP, 548, gseq, gack, 0x18, false, dsi_os.view_of())
+    for i in 0..6 { p_os[6 + i] = gmac[i] }
+    gseq = (gseq + dsi_os.len()) & 0xffffffff
+    let r_os = tnt_mace_exchange(mut b, mut r, p_os.view_of())
+    let doff2 = (r_os[34 + 12].to_u64() >> 4) * 4
+    let ip_len2 = rd16(r_os.view_of(), 16)
+    let pay2 = r_os.view_of()[34 + doff2..14 + ip_len2]
+    assert pay2.len() == 22 && afp_rd32(pay2, 18) == AFP_QUANTUM
+    gack = (gack + pay2.len()) & 0xffffffff
+    let login: Vec<u8> = []
+    push_u8(mut login, 16); push_pstr(mut login, "AFP2.2"); push_pstr(mut login, "No User Authent")
+    let dsi_lg = make_dsi_req(2, 3, 0, login.view_of())
+    let p_lg = build_tcp_frame(mut r, r.gw_mac, NAT_GUEST_IP, 49600, NAT_GW_IP, 548, gseq, gack, 0x18, false, dsi_lg.view_of())
+    for i in 0..6 { p_lg[6 + i] = gmac[i] }
+    gseq = (gseq + dsi_lg.len()) & 0xffffffff
+    let r_lg = tnt_mace_exchange(mut b, mut r, p_lg.view_of())
+    let doff3 = (r_lg[34 + 12].to_u64() >> 4) * 4
+    let ip_len3 = rd16(r_lg.view_of(), 16)
+    let pay3 = r_lg.view_of()[34 + doff3..14 + ip_len3]
+    assert pay3.len() == 16 && afp_rd32(pay3, 4) == 0
+    gack = (gack + pay3.len()) & 0xffffffff
+    let ov_cmd: Vec<u8> = []
+    push_u8(mut ov_cmd, 22); push_u8(mut ov_cmd, 0); push_be16(mut ov_cmd, 0x0063); push_pstr(mut ov_cmd, "Bloodmac Share")
+    let dsi_ov = make_dsi_req(2, 4, 0, ov_cmd.view_of())
+    let p_ov = build_tcp_frame(mut r, r.gw_mac, NAT_GUEST_IP, 49600, NAT_GW_IP, 548, gseq, gack, 0x18, false, dsi_ov.view_of())
+    for i in 0..6 { p_ov[6 + i] = gmac[i] }
+    let r_ov = tnt_mace_exchange(mut b, mut r, p_ov.view_of())
+    let doff4 = (r_ov[34 + 12].to_u64() >> 4) * 4
+    let ip_len4 = rd16(r_ov.view_of(), 16)
+    let pay4 = r_ov.view_of()[34 + doff4..14 + ip_len4]
+    assert pay4.len() >= 28 && afp_rd32(pay4, 4) == 0 && afp_rd16(pay4, 22) == 1
+    HostIo.close()
+    }
+}

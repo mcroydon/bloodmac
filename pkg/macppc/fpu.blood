@@ -24,6 +24,8 @@ priv const FPSCR_VXIDI: u32 = 0x00400000
 priv const FPSCR_VXZDZ: u32 = 0x00200000
 priv const FPSCR_VXIMZ: u32 = 0x00100000
 priv const FPSCR_VXVC: u32 = 0x00080000
+priv const FPSCR_VXSOFT: u32 = 0x00000400
+priv const FPSCR_VXSQRT: u32 = 0x00000200
 priv const FPSCR_VXCVI: u32 = 0x00000100
 priv const FPSCR_FPRF_MASK: u32 = 0x0001f000
 
@@ -67,7 +69,7 @@ priv fn classify_fprf(bits: u64) -> u32 {
 }
 
 priv fn fpscr_refresh_summary(mut c: Cpu) {
-    let vx_any = (c.fpscr & (FPSCR_VXSNAN | FPSCR_VXISI | FPSCR_VXIDI | FPSCR_VXZDZ | FPSCR_VXIMZ | FPSCR_VXVC | FPSCR_VXCVI)) != 0
+    let vx_any = (c.fpscr & (FPSCR_VXSNAN | FPSCR_VXISI | FPSCR_VXIDI | FPSCR_VXZDZ | FPSCR_VXIMZ | FPSCR_VXVC | FPSCR_VXSOFT | FPSCR_VXSQRT | FPSCR_VXCVI)) != 0
     if vx_any { c.fpscr |= FPSCR_VX } else { c.fpscr &= FPSCR_VX ^ 0xffffffff }
     // FEX = (VX & VE) | (OX & OE) | (UX & UE) | (ZX & ZE) | (XX & XE)
     let ve = (c.fpscr & 0x80) != 0
@@ -163,6 +165,23 @@ priv fn fp_compare(mut c: Cpu, insn: u32, ordered: bool) {
     c.fpscr = (c.fpscr & (0x0000f000 ^ 0xffffffff)) | (cc << 12)
 }
 
+priv fn negate_bits(bits: u64) -> u64 {
+    if bits_is_nan(bits) { F64_QNAN } else { bits ^ F64_SIGN }
+}
+
+priv fn check_fma_invalid(mut c: Cpu, ba: u64, bb: u64, bc: u64, sub: bool) {
+    if bits_is_snan(ba) || bits_is_snan(bb) || bits_is_snan(bc) {
+        fpscr_set_exc(mut c, FPSCR_VXSNAN)
+    }
+    if (bits_is_inf(ba) && bits_is_zero(bc)) || (bits_is_zero(ba) && bits_is_inf(bc)) {
+        fpscr_set_exc(mut c, FPSCR_VXIMZ)
+    } else if (bits_is_inf(ba) || bits_is_inf(bc)) && bits_is_inf(bb) {
+        let prod_sign = (ba ^ bc) & F64_SIGN
+        let eff_b_sign = if sub { bb ^ F64_SIGN } else { bb } & F64_SIGN
+        if prod_sign != eff_b_sign { fpscr_set_exc(mut c, FPSCR_VXISI) }
+    }
+}
+
 pub fn exec_fp_single(mut c: Cpu, insn: u32) {
     if (c.msr & MSR_FP) == 0 {
         take_exception(mut c, EXC_FP_UNAVAIL, 0)
@@ -183,25 +202,73 @@ pub fn exec_fp_single(mut c: Cpu, insn: u32) {
     let res: u64 = match xo {
         18 => {
             // fdivs
+            if bits_is_snan(ba) || bits_is_snan(bb) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
             if bits_is_zero(bb) && !bits_is_nan(ba) {
                 if bits_is_zero(ba) { fpscr_set_exc(mut c, FPSCR_VXZDZ) }
                 else { fpscr_set_exc(mut c, FPSCR_ZX) }
+            } else if bits_is_inf(ba) && bits_is_inf(bb) {
+                fpscr_set_exc(mut c, FPSCR_VXIDI)
             }
             round_to_single_bits(a / b)
         },
-        20 => round_to_single_bits(a - b), // fsubs
-        21 => round_to_single_bits(a + b), // fadds
-        22 => round_to_single_bits(std.f64.sqrt(b)), // fsqrts
+        20 => {
+            // fsubs
+            if bits_is_snan(ba) || bits_is_snan(bb) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
+            if bits_is_inf(ba) && bits_is_inf(bb) && ((ba ^ bb) & F64_SIGN) == 0 {
+                fpscr_set_exc(mut c, FPSCR_VXISI)
+            }
+            round_to_single_bits(a - b)
+        },
+        21 => {
+            // fadds
+            if bits_is_snan(ba) || bits_is_snan(bb) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
+            if bits_is_inf(ba) && bits_is_inf(bb) && ((ba ^ bb) & F64_SIGN) != 0 {
+                fpscr_set_exc(mut c, FPSCR_VXISI)
+            }
+            round_to_single_bits(a + b)
+        },
+        22 => {
+            // fsqrts
+            if bits_is_snan(bb) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
+            else if !bits_is_nan(bb) && !bits_is_zero(bb) && (bb & F64_SIGN) != 0 {
+                fpscr_set_exc(mut c, FPSCR_VXSQRT)
+            }
+            round_to_single_bits(std.f64.sqrt(b))
+        },
         24 => {
             // fres
+            if bits_is_snan(bb) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
             if bits_is_zero(bb) { fpscr_set_exc(mut c, FPSCR_ZX) }
             round_to_single_bits(1.0 / b)
         },
-        25 => round_to_single_bits(a * cv), // fmuls
-        28 => round_to_single_bits((a * cv) - b), // fmsubs
-        29 => round_to_single_bits((a * cv) + b), // fmadds
-        30 => round_to_single_bits(0.0 - ((a * cv) - b)), // fnmsubs
-        31 => round_to_single_bits(0.0 - ((a * cv) + b)), // fnmadds
+        25 => {
+            // fmuls
+            if bits_is_snan(ba) || bits_is_snan(bc) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
+            if (bits_is_inf(ba) && bits_is_zero(bc)) || (bits_is_zero(ba) && bits_is_inf(bc)) {
+                fpscr_set_exc(mut c, FPSCR_VXIMZ)
+            }
+            round_to_single_bits(a * cv)
+        },
+        28 => {
+            // fmsubs
+            check_fma_invalid(mut c, ba, bb, bc, true)
+            round_to_single_bits((a * cv) - b)
+        },
+        29 => {
+            // fmadds
+            check_fma_invalid(mut c, ba, bb, bc, false)
+            round_to_single_bits((a * cv) + b)
+        },
+        30 => {
+            // fnmsubs: -((a * c) - b) with exact IEEE-754 sign bit flip
+            check_fma_invalid(mut c, ba, bb, bc, true)
+            negate_bits(round_to_single_bits((a * cv) - b))
+        },
+        31 => {
+            // fnmadds: -((a * c) + b) with exact IEEE-754 sign bit flip
+            check_fma_invalid(mut c, ba, bb, bc, false)
+            negate_bits(round_to_single_bits((a * cv) + b))
+        },
         _ => {
             take_exception(mut c, EXC_PROGRAM, SRR1_PROG_ILL)
             return
@@ -236,6 +303,7 @@ pub fn exec_fp_double(mut c: Cpu, insn: u32) {
         let res: u64 = match xo5 {
             18 => {
                 // fdiv
+                if bits_is_snan(ba) || bits_is_snan(bb) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
                 if bits_is_zero(bb) && !bits_is_nan(ba) {
                     if bits_is_zero(ba) { fpscr_set_exc(mut c, FPSCR_VXZDZ) }
                     else { fpscr_set_exc(mut c, FPSCR_ZX) }
@@ -246,6 +314,7 @@ pub fn exec_fp_double(mut c: Cpu, insn: u32) {
             },
             20 => {
                 // fsub
+                if bits_is_snan(ba) || bits_is_snan(bb) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
                 if bits_is_inf(ba) && bits_is_inf(bb) && ((ba ^ bb) & F64_SIGN) == 0 {
                     fpscr_set_exc(mut c, FPSCR_VXISI)
                 }
@@ -253,12 +322,20 @@ pub fn exec_fp_double(mut c: Cpu, insn: u32) {
             },
             21 => {
                 // fadd
+                if bits_is_snan(ba) || bits_is_snan(bb) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
                 if bits_is_inf(ba) && bits_is_inf(bb) && ((ba ^ bb) & F64_SIGN) != 0 {
                     fpscr_set_exc(mut c, FPSCR_VXISI)
                 }
                 std.f64.to_bits(a + b)
             },
-            22 => std.f64.to_bits(std.f64.sqrt(b)), // fsqrt
+            22 => {
+                // fsqrt
+                if bits_is_snan(bb) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
+                else if !bits_is_nan(bb) && !bits_is_zero(bb) && (bb & F64_SIGN) != 0 {
+                    fpscr_set_exc(mut c, FPSCR_VXSQRT)
+                }
+                std.f64.to_bits(std.f64.sqrt(b))
+            },
             23 => {
                 // fsel: frD = (frA >= 0.0) ? frC : frB (NaN chooses frB; no FPSCR update)
                 c.fpr[frd] = if !bits_is_nan(ba) && a >= 0.0 { bc } else { bb }
@@ -267,6 +344,7 @@ pub fn exec_fp_double(mut c: Cpu, insn: u32) {
             },
             25 => {
                 // fmul
+                if bits_is_snan(ba) || bits_is_snan(bc) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
                 if (bits_is_inf(ba) && bits_is_zero(bc)) || (bits_is_zero(ba) && bits_is_inf(bc)) {
                     fpscr_set_exc(mut c, FPSCR_VXIMZ)
                 }
@@ -274,13 +352,31 @@ pub fn exec_fp_double(mut c: Cpu, insn: u32) {
             },
             26 => {
                 // frsqrte
-                if bits_is_zero(bb) { fpscr_set_exc(mut c, FPSCR_ZX) }
+                if bits_is_snan(bb) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
+                else if bits_is_zero(bb) { fpscr_set_exc(mut c, FPSCR_ZX) }
+                else if !bits_is_nan(bb) && (bb & F64_SIGN) != 0 { fpscr_set_exc(mut c, FPSCR_VXSQRT) }
                 std.f64.to_bits(1.0 / std.f64.sqrt(b))
             },
-            28 => std.f64.to_bits((a * cv) - b), // fmsub
-            29 => std.f64.to_bits((a * cv) + b), // fmadd
-            30 => std.f64.to_bits(0.0 - ((a * cv) - b)), // fnmsub
-            31 => std.f64.to_bits(0.0 - ((a * cv) + b)), // fnmadd
+            28 => {
+                // fmsub
+                check_fma_invalid(mut c, ba, bb, bc, true)
+                std.f64.to_bits((a * cv) - b)
+            },
+            29 => {
+                // fmadd
+                check_fma_invalid(mut c, ba, bb, bc, false)
+                std.f64.to_bits((a * cv) + b)
+            },
+            30 => {
+                // fnmsub
+                check_fma_invalid(mut c, ba, bb, bc, true)
+                negate_bits(std.f64.to_bits((a * cv) - b))
+            },
+            31 => {
+                // fnmadd
+                check_fma_invalid(mut c, ba, bb, bc, false)
+                negate_bits(std.f64.to_bits((a * cv) + b))
+            },
             _ => F64_QNAN,
         }
         let final_bits = if bits_is_nan(res) { F64_QNAN } else { res }
@@ -295,7 +391,9 @@ pub fn exec_fp_double(mut c: Cpu, insn: u32) {
         0 => { fp_compare(mut c, insn, false) }, // fcmpu
         12 => {
             // frsp
-            let res = round_to_single_bits(std.f64.from_bits(c.fpr[frb]))
+            let bb = c.fpr[frb]
+            if bits_is_snan(bb) { fpscr_set_exc(mut c, FPSCR_VXSNAN) }
+            let res = round_to_single_bits(std.f64.from_bits(bb))
             let final_bits = if bits_is_nan(res) { F64_QNAN } else { res }
             c.fpr[frd] = final_bits
             update_fprf(mut c, final_bits)

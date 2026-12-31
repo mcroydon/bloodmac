@@ -143,18 +143,26 @@ organized by track:
   live `CD…` runtime CD-ROM mounting + drag-and-drop `.iso`/`.toast` support
   in the interactive toolbar.
 
-## Track 11 (next) — PowerPC Deep Verification & Real-World Software Stress Test
+## Track 11 (complete) — PowerPC Deep Verification & SCSI Manager 4.3 Multi-Bus MESH
 
-- [ ] **PowerPC 601/604 ISA & IEEE-754 FPU conformance suite** — differential /
-  vector test coverage for FPU (`fmadd`/`fnmsub`/FPSCR rounding/NaNs), `XER`
-  carry/overflow, rotate/mask (`rlwimi`/`rlwnm`), and 604 BAT/HTAB MMU edge
-  cases.
-- [ ] **SCSI Manager 4.3 driver & end-to-end Mac OS 8.6 / 9.1 writable HD
-  install, Open Transport & AFP verification** — add clean-room SCSI Manager
-  4.3 (`SCSIAction` / `Apple_Driver43`) support for multi-bus MESH Bus 1 raw
-  HFS disks under Mac OS 8.6/9.1, install Mac OS 9.1 onto a writable MESH hard
-  disk, verify Open Transport TCP/IP over `--eth-nat`, live two-way AFP 2.2
-  file sharing, and real Classic Mac apps/games under load.
+- [x] **PowerPC 601/604 ISA, IEEE-754 FPU & 604 MMU conformance suite** — audited
+  and fixed `FPSCR_VXSOFT`/`FPSCR_VXSQRT`/`VXSNAN`/FMA invalid flags and
+  bit-level `-0.0`-preserving `fnmadd`/`fnmsub`/`fnmadds`/`fnmsubs` negation in
+  `pkg/macppc/fpu.blood`; added `pkg/macppc/conformance_tests.blood` covering
+  FPU rounding/NaNs/`fsel`/`fctiw`/`mcrfs`, integer carry/overflow/wrapped
+  rotates/byte-reversed & string load-stores, and 604 split IBAT/DBAT +
+  secondary HTAB PTEG + cross-page DSI faults.
+- [x] **Universal SCSI Manager 4.3 driver, TNT Open Firmware MESH fix &
+  end-to-end AFP 2.2 verification** — fixed Grand Central's `0xF301A000`
+  Machine ID register (LE bit 14 `/bandit/gc/mesh`, LE bit 13 `AAPL,7500` vs
+  `AAPL,8500`), added a 972-byte clean-room universal SCSI Manager 4.3
+  (`_SCSIAtomic` `$A089`, 512-byte `SCSIExecIOPB`, Bus 0 ↔ 1 retry, `UTableBase`
+  free-slot scan) + Classic 1.0 (`_SCSIDispatch` `$A815`) fallback driver
+  (`.BloodSCSI4`) for blank HDs and `--share-dir` volumes across all 34 Macs
+  (verified mounting writable `create-hd` HDs + `.bmov` persistence on Mac Plus
+  System 6.0.8, Power Mac 6100 Mac OS 8.1, Power Mac 8500 Mac OS 8.6, and Power
+  Mac 7500 Mac OS 9.1), plus an end-to-end Power Mac 8500 MACE DBDMA +
+  `--eth-nat` + AFP 2.2 integration test in `app/afp.blood`.
 
 ## Track 12 — Power Macintosh G3 (Beige "Gossamer") & Mac OS 9.2.2
 

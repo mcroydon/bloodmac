@@ -31,7 +31,7 @@ check "$dir/pm8500-nodisk.ppm" 4f8f5df2e928b294a783b7284261bea9aa4d861b5e9cd28cc
 if [ -f "$s753" ]; then
     ./target/bloodmac --ram 32m --scsi "$s753" --scsi-overlay "$dir/pm7500.ov" --save-state "$dir/pm7500.state" pm7500-probe "$rom" 600000000
     ./target/bloodmac --ram 32m --scsi "$s753" --scsi-overlay "$dir/pm7500.ov" --load-state "$dir/pm7500.state" pm7500-probe "$rom" 300000000 "$dir/pm7500-753-resumed.ppm"
-    check "$dir/pm7500-753-resumed.ppm" 1e8dcb4add4a89f3326e189b0044243379c7dc3ee66fd1195a893fdaa0f92d73
+    check "$dir/pm7500-753-resumed.ppm" a79510cf460d8790719df2413ec4a375249995882f93428588381face3df0346
     ./target/bloodmac --ram 32m --scsi "$s753" pm8500-probe "$rom" 900000000 "$dir/pm8500-753.ppm"
     check "$dir/pm8500-753.ppm" 1e8dcb4add4a89f3326e189b0044243379c7dc3ee66fd1195a893fdaa0f92d73
     echo 'Verified Power Macintosh 7500 & 8500 (TNT) blinking floppy, System 7.5.3 Finder, and save/load state round-trip'

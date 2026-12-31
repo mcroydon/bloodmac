@@ -27,7 +27,7 @@ ALLOWED.update(f"pkg/macplus/{name}.blood" for name in """
     adb bus core_tests cpu device_tests devices diagnostic floppy hfs input mfm model package pmu rtc rtc_tests scsi state swim
 """.split())
 ALLOWED.update(f"pkg/mac30/{name}.blood" for name in "bus bus_tests cpu cpu_tests csc egret ethernet fpu iop nubus package quadra rbv sound state".split())
-ALLOWED.update(f"pkg/macppc/{name}.blood" for name in "bus cpu dbdma fpu mace mesh mmu package pdm ppc_tests state swim3 tnt".split())
+ALLOWED.update(f"pkg/macppc/{name}.blood" for name in "bus conformance_tests cpu dbdma fpu mace mesh mmu package pdm ppc_tests state swim3 tnt".split())
 
 
 def git(*args):
@@ -63,7 +63,7 @@ def checked_files():
 def archive(files):
     if ALLOWED != files.keys():
         raise SystemExit(f"Missing source: {sorted(ALLOWED - files.keys())}")
-    root = "bloodmac-0.4.2"
+    root = "bloodmac-0.4.3"
     path = Path("target") / f"{root}-source.tar.gz"
     path.parent.mkdir(exist_ok=True)
     with path.open("wb") as output:

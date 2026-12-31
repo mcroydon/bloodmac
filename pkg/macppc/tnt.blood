@@ -715,8 +715,16 @@ priv fn tnt_gc_read8(mut t: Tnt, off: u32, cycles: u64) -> u32 {
         return mace_prom_read(t.mace, (off - 0x19000) >> 4)
     }
     if off >= 0x1a000 && off < 0x1b000 {
-        // Grand Central 0xF301A000 machine ID (BE u32: bit 19 = 0x00080000 -> byte[1]=0x08 on 7500, 0x00 on 8500)
-        if (off & 3) == 1 && t.model == .PowerMac7500 { return 0x08 }
+        // Grand Central 0xF301A000 machine ID (32-bit LE read via lwbrx by Open Firmware, shifted >> 11):
+        // bit 14 (LE 0x00004000, byte[1]=0x40 -> 0x08) = MESH internal Fast SCSI-2 present (OF /bandit/gc/mesh)
+        // bit 13 (LE 0x00002000, byte[1]=0x20 -> 0x04) = PowerMac 7500 (AAPL,7500, no Sixty6) vs 8500 (AAPL,8500)
+        // Expose MESH in Open Firmware whenever internal MESH targets are mounted; keep bus-free IDs when empty.
+        if (off & 3) == 1 {
+            if t.scsi_int.has_targets {
+                return if t.model == .PowerMac7500 { 0x60 } else { 0x40 }
+            }
+            return if t.model == .PowerMac7500 { 0x08 } else { 0x00 }
+        }
         return 0
     }
     if off >= 0x1b000 && off < 0x1c000 {
