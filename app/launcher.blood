@@ -41,6 +41,7 @@ priv enum LauncherMsg {
     CycleMonitor,
     CycleDisk,
     CycleCdrom,
+    CycleHdSize,
     CreateBlankHd,
     ToggleWritableHd,
     ToggleNat,
@@ -50,6 +51,22 @@ priv enum LauncherMsg {
     Cancel,
 }
 
+priv const HD_SIZES_MB: [u64; 9] = [20, 40, 80, 128, 256, 512, 1024, 2000, 4000]
+
+priv fn hd_size_label(mb: u64) -> str {
+    if mb >= 4000 { "4 GB" }
+    else if mb >= 2000 { "2 GB" }
+    else if mb >= 1024 { "1 GB" }
+    else { "${mb} MB" }
+}
+
+priv fn hd_size_idx_for(mb: u64) -> u64 {
+    for i in 0..9 {
+        if HD_SIZES_MB[i] == mb { return i }
+    }
+    3
+}
+
 priv struct LauncherCfg {
     media_dir: str = "",
     machine_id: str = "q800",
@@ -57,6 +74,7 @@ priv struct LauncherCfg {
     monitor: u64 = 13,
     eth_nat: bool = true,
     writable_hd: bool = true,
+    new_hd_mb: u64 = 128,
     share_mode: u64 = 0, // 0=Off, 1=Desktop, 2=Downloads
     persist_state: bool = false,
 }
@@ -71,6 +89,7 @@ priv struct LauncherState {
     mon_idx: u64 = 0,
     disk_idx: u64 = 0,
     cd_idx: u64 = 0, // 0 = none, 1+ = index+1 into st.disks where is_cdrom
+    new_hd_idx: u64 = 3, // default 128 MB
     eth_nat: bool = true,
     writable_hd: bool = true,
     share_mode: u64 = 0,
@@ -521,6 +540,7 @@ priv fn parse_launcher_cfg(text: str) -> LauncherCfg {
         else if key == "monitor" { cfg.monitor = std.num.parse_u64(val) ?? cfg.monitor }
         else if key == "eth_nat" { cfg.eth_nat = val == "1" || val == "true" }
         else if key == "writable_hd" { cfg.writable_hd = val == "1" || val == "true" }
+        else if key == "new_hd_mb" { cfg.new_hd_mb = std.num.parse_u64(val) ?? cfg.new_hd_mb }
         else if key == "share" { cfg.share_mode = (std.num.parse_u64(val) ?? 0) % 3 }
         else if key == "persist" { cfg.persist_state = val == "1" || val == "true" }
     }
@@ -531,7 +551,7 @@ priv fn format_launcher_cfg(cfg: LauncherCfg) -> str {
     let nat_s = if cfg.eth_nat { "1" } else { "0" }
     let whd_s = if cfg.writable_hd { "1" } else { "0" }
     let per_s = if cfg.persist_state { "1" } else { "0" }
-    "media_dir=${cfg.media_dir}\nmachine=${cfg.machine_id}\nram_mb=${cfg.ram_mb}\nmonitor=${cfg.monitor}\neth_nat=$nat_s\nwritable_hd=$whd_s\nshare=${cfg.share_mode}\npersist=$per_s\n"
+    "media_dir=${cfg.media_dir}\nmachine=${cfg.machine_id}\nram_mb=${cfg.ram_mb}\nmonitor=${cfg.monitor}\neth_nat=$nat_s\nwritable_hd=$whd_s\nnew_hd_mb=${cfg.new_hd_mb}\nshare=${cfg.share_mode}\npersist=$per_s\n"
 }
 
 priv fn sync_selected_defaults(mut st: LauncherState) {
@@ -546,14 +566,18 @@ priv fn overlay_path_for(disk_path: str) -> str {
     "$disk_path.bmov"
 }
 
-priv fn create_blank_hd_in(media_dir: str) -> Option<str> needs { std.sys.Fs } {
+priv fn create_blank_hd_in(media_dir: str, size_mb: u64) -> Option<str> needs { HostIo, std.sys.Fs } {
+    let size_tag = if size_mb >= 4000 { "4GB" }
+        else if size_mb >= 2000 { "2GB" }
+        else if size_mb >= 1024 { "1GB" }
+        else { "${size_mb}MB" }
     for n in 1..20 {
-        let fname = if n == 1 { "Macintosh HD.img" } else { "Macintosh HD ${n}.img" }
+        let fname = if n == 1 { "Macintosh HD $size_tag.img" } else { "Macintosh HD $size_tag ${n}.img" }
         let full = "$media_dir/$fname"
         if !file_exists(full) {
-            let vol = macplus.build_blank_hfs_volume("Macintosh HD", 128)
-            let w = try std.sys.Fs.write(full, vol)
-            if w is .Ok(_) { return .Some(move full) }
+            if write_sparse_blank_hfs(full, "Macintosh HD", size_mb) is .Some(_) {
+                return .Some(move full)
+            }
             return .None
         }
     }
@@ -607,6 +631,7 @@ priv fn on_launcher_msg(mut st: LauncherState, move msg: LauncherMsg, move cmds:
                 st.cd_idx = found
             }
         },
+        .CycleHdSize => { st.new_hd_idx = (st.new_hd_idx + 1) % 9 },
         .CreateBlankHd => { st.want_create_hd = true },
         .ToggleWritableHd => { st.writable_hd = !st.writable_hd },
         .ToggleNat => { st.eth_nat = !st.eth_nat },
@@ -714,9 +739,6 @@ priv fn draw_launcher(st: LauncherState, mut v: ui.View<LauncherMsg>) {
                 v.row("mc_dir_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     v.text("mc_hdr", "ROM & BOOT MEDIA", hdr_st)
                     v.spacer("mc_dir_sp", .Fill, .Fixed { pt: 1.0 })
-                    if p.has_scsi {
-                        v.button_styled("btn_newhd", "New 128 MB HD", pill_btn, .CreateBlankHd)
-                    }
                     v.button_styled("btn_dir", "Choose Folder…", pill_btn, .PickMediaDir)
                 }
                 v.text("mc_dir_path", "Folder: ${display_dir(st.media_dir, st.home_dir)}", sub_st)
@@ -737,6 +759,11 @@ priv fn draw_launcher(st: LauncherState, mut v: ui.View<LauncherMsg>) {
                     v.row("mc_cd_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                         v.text("mc_cd_lbl", "Extra CD:", label_st)
                         v.button_styled("btn_cd", cd_label, if st.cd_idx != 0 { pill_on } else { pill_btn }, .CycleCdrom)
+                    }
+                    v.row("mc_newhd_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                        v.text("mc_newhd_lbl", "New Blank HD:", label_st)
+                        v.button_styled("btn_hdsize", hd_size_label(HD_SIZES_MB[st.new_hd_idx]), pill_btn, .CycleHdSize)
+                        v.button_styled("btn_newhd", "Create HD", pill_btn, .CreateBlankHd)
                     }
                 }
                 if !st.status_msg.is_empty() {
@@ -868,13 +895,14 @@ pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, Cursor
         }
         st.eth_nat = cfg.eth_nat
         st.writable_hd = cfg.writable_hd
+        st.new_hd_idx = hd_size_idx_for(cfg.new_hd_mb)
         st.share_mode = cfg.share_mode
         st.persist_state = cfg.persist_state
     }
 
-    let sh = ui.Window.open(780.0, 540.0, "Bloodmac $VERSION — Classic Macintosh Launcher", .Dark, .Standard { min_w_pt: 680.0, min_h_pt: 460.0 })
+    let sh = ui.Window.open(780.0, 560.0, "Bloodmac $VERSION — Classic Macintosh Launcher", .Dark, .Standard { min_w_pt: 680.0, min_h_pt: 490.0 })
     if !sh.is_open() { std.sys.Stdio.eprintln("Could not open the Bloodmac launcher window"); return 2 }
-    let scene = ui.Scene.open<LauncherMsg>(256, 780.0, 540.0)
+    let scene = ui.Scene.open<LauncherMsg>(256, 780.0, 560.0)
     let shot_path = std.sys.Env.var("BLOODMAC_LAUNCHER_SHOT") ?? ""
     if !shot_path.is_empty() {
         scene.invalidate()
@@ -939,6 +967,7 @@ pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, Cursor
                             monitor: cur_mon,
                             eth_nat: st.eth_nat,
                             writable_hd: st.writable_hd,
+                            new_hd_mb: HD_SIZES_MB[st.new_hd_idx],
                             share_mode: st.share_mode,
                             persist_state: st.persist_state,
                         }
@@ -949,7 +978,8 @@ pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, Cursor
             }
             if st.want_create_hd {
                 st.want_create_hd = false
-                if create_blank_hd_in(st.media_dir) is .Some(created) {
+                let sz_mb = HD_SIZES_MB[st.new_hd_idx]
+                if create_blank_hd_in(st.media_dir, sz_mb) is .Some(created) {
                     let prev_sel = st.selected
                     let prev_ram = st.ram_idx
                     let prev_mon = st.mon_idx
@@ -965,7 +995,7 @@ pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, Cursor
                     if old_idx < st.disks.len() && st.disks[old_idx].is_cdrom {
                         st.cd_idx = old_idx + 1
                     }
-                    st.status_msg = "Created blank HFS disk: ${display_dir(created, st.home_dir)}"
+                    st.status_msg = "Created ${hd_size_label(sz_mb)} HFS disk: ${display_dir(created, st.home_dir)}"
                 } else {
                     st.status_msg = "Could not create blank HD in selected folder"
                 }
@@ -986,6 +1016,7 @@ pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, Cursor
         monitor: sel_mon,
         eth_nat: st.eth_nat,
         writable_hd: st.writable_hd,
+        new_hd_mb: HD_SIZES_MB[st.new_hd_idx],
         share_mode: st.share_mode,
         persist_state: st.persist_state,
     }
@@ -1061,10 +1092,12 @@ test "launcher config round-trip and preset table sanity" {
     assert presets[4].id == "pm6100" && presets[4].is_ppc
     assert presets[5].id == "q950" && presets[5].has_eth && presets[5].is_mac30
     assert presets[33].id == "128k" && !presets[33].is_mac30
-    let cfg = LauncherCfg { media_dir: "/tmp/mac_roms", machine_id: "q700", ram_mb: 32, monitor: 16, eth_nat: true, writable_hd: false, share_mode: 2, persist_state: true }
+    let cfg = LauncherCfg { media_dir: "/tmp/mac_roms", machine_id: "q700", ram_mb: 32, monitor: 16, eth_nat: true, writable_hd: false, new_hd_mb: 512, share_mode: 2, persist_state: true }
     let parsed = parse_launcher_cfg(format_launcher_cfg(cfg))
     assert parsed.media_dir == "/tmp/mac_roms" && parsed.machine_id == "q700" && parsed.ram_mb == 32 && parsed.monitor == 16
-    assert parsed.eth_nat && !parsed.writable_hd && parsed.share_mode == 2 && parsed.persist_state
+    assert parsed.eth_nat && !parsed.writable_hd && parsed.new_hd_mb == 512 && parsed.share_mode == 2 && parsed.persist_state
+    assert hd_size_idx_for(20) == 0 && hd_size_idx_for(128) == 3 && hd_size_idx_for(1024) == 6 && hd_size_idx_for(2000) == 7 && hd_size_idx_for(4000) == 8 && hd_size_idx_for(999) == 3
+    assert hd_size_label(128) == "128 MB" && hd_size_label(1024) == "1 GB" && hd_size_label(2000) == "2 GB" && hd_size_label(4000) == "4 GB"
     assert overlay_path_for("/tmp/disk.img") == "/tmp/disk.img.bmov"
     assert display_dir("/Users/alice/MacROMs", "/Users/alice") == "~/MacROMs"
     if split_parent_and_name("/Users/alice/MacROMs/Mac OS 9.1.toast") is .Some((d, n)) {

@@ -1,6 +1,6 @@
 Package {
     name: "bloodmac"
-    version: "0.4.4"
+    version: "0.4.5"
     entry: "bloodmac.main"
     ffi: .Some { value: Ffi {
         symbols: [
@@ -57,6 +57,16 @@ Package {
             "bloodmac_install_open_handler",
             "bloodmac_open_file_poll",
             "bloodmac_open_file_byte",
+            "bloodmac_disk_path_reset",
+            "bloodmac_disk_path_byte",
+            "bloodmac_disk_create_sparse",
+            "bloodmac_disk_wbuf_reset",
+            "bloodmac_disk_wbuf_push8",
+            "bloodmac_disk_write_at",
+            "bloodmac_disk_open_read",
+            "bloodmac_disk_read_next_page",
+            "bloodmac_disk_page_u64",
+            "bloodmac_disk_close",
             "bloodmac_hostio_close",
         ]
         macos: Link {

@@ -119,8 +119,9 @@ sh scripts/bundle-macos.sh --zip --dmg
 Or double-click `play.command` on macOS. The **Native Machine Launcher**
 auto-discovers ROMs and boot disks in `~/Library/Caches/bloodmac` (or
 `$BLOODMAC_MEDIA`, or via the in-app **Choose Folder...** picker) across all 34
-models, provides separate Hard Disk + Extra CD slots, a **New 128 MB HD** blank
-HFS creator, and automatic per-disk **Writable HD Overlay** (`.bmov`)
+models, provides separate Hard Disk + Extra CD slots, a sparse blank HFS hard
+disk creator (`20 MB`–`4 GB` size picker, using sparse APFS storage & demand-paged
+64 KiB SCSI memory), and automatic per-disk **Writable HD Overlay** (`.bmov`)
 persistence, and remembers your last-used machine, RAM, monitor, NAT, and
 share-folder settings.
 

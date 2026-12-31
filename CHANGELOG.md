@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.5
+
+- Add **sparse 64 KiB demand-paged SCSI storage** (`pkg/macplus/scsi.blood`,
+  `pkg/macplus/hfs.blood`, `app/hostio.m`, `app/window.blood`, `app/main.blood`):
+  - Added `build_blank_hfs_sparse` scaling HFS allocation block size
+    (`4..64 KiB`) up to **4 GB** (`4000 MiB`, strictly under 4 GiB for Classic
+    Mac OS unsigned 32-bit `ioPosOffset` and `.bmov` compatibility; `2000 MiB`
+    strictly under signed 2 GiB for System 6 compatibility), generating only
+    ~200 KiB of metadata chunks.
+  - Added sparse 64 KiB page tables (`page_dir`/`pages`), zero-copy 4 KiB
+    `apm_prefix`, and lazy per-sector dirty overlay tracking (`ov_dir`/`ov_pages`/
+    `ov_dirty_lo`/`ov_dirty_hi`) to `ScsiTarget` (`caps: []`), eliminating
+    duplicate `scsi_base` RAM copies and full-disk diff scans on overlay export.
+  - Added APFS sparse file creation (`ftruncate` + `pwrite`) and `SEEK_DATA`
+    hole-skipping streaming disk loading in `app/hostio.m` so a 4 GB blank HFS
+    disk creates in ~10 ms using ~220 KB on SSD and mounts using < 1 MB RAM.
+- Add **hard drive size picker (`20 MB` – `4 GB`)** in the Native Launcher
+  (`app/launcher.blood`, `README.md`):
+  - Added a **`New Blank HD:`** row cycling **`20 MB` → `40 MB` → `80 MB` →
+    `128 MB` → `256 MB` → `512 MB` → `1 GB` → `2 GB` → `4 GB`** beside
+    **`Create HD`**, persisting `new_hd_mb` in `launcher.cfg`, and refreshed
+    `docs/launcher.png`.
+- Fix **GitHub Actions CI & Release runner label** (`.github/workflows/ci.yml`,
+  `.github/workflows/release.yml`): switched `runs-on` from `macos-15-arm64`
+  (queued indefinitely) to the standard Apple Silicon runner `macos-15` so CI
+  and tagged `.dmg`/`.zip` GitHub Releases execute immediately.
+
 ## 0.4.4
 
 - Add **standalone `Bloodmac.app` macOS bundle & automated GitHub Releases**

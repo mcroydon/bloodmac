@@ -130,6 +130,14 @@ static uint32_t g_afp_p2_len = 0;
 static uint8_t g_afp_buf[AFP_BUF_MAX];
 static uint32_t g_afp_buf_len = 0;
 
+#define DISK_PAGE_SIZE 65536
+static char g_disk_path[4096];
+static uint32_t g_disk_path_len = 0;
+static int g_disk_fd = -1;
+static uint64_t g_disk_size = 0;
+static uint8_t g_disk_page[DISK_PAGE_SIZE];
+static uint32_t g_disk_wlen = 0;
+
 static void set_nonblock_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
@@ -921,7 +929,119 @@ uint64_t bloodmac_afp_op(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3) {
     return 0;
 }
 
+void bloodmac_disk_path_reset(void) {
+    g_disk_path_len = 0;
+    g_disk_path[0] = '\0';
+}
+
+void bloodmac_disk_path_byte(uint64_t byte) {
+    if (g_disk_path_len + 1 < sizeof(g_disk_path) && byte != 0 && byte < 256) {
+        g_disk_path[g_disk_path_len++] = (char)byte;
+        g_disk_path[g_disk_path_len] = '\0';
+    }
+}
+
+uint64_t bloodmac_disk_create_sparse(uint64_t total_bytes) {
+    close_fd(&g_disk_fd);
+    g_disk_size = 0;
+    g_disk_wlen = 0;
+    if (g_disk_path_len == 0 || total_bytes < 512 || total_bytes > 0xffffffffULL) return 0;
+    int fd = open(g_disk_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return 0;
+    if (ftruncate(fd, (off_t)total_bytes) != 0) {
+        close(fd);
+        return 0;
+    }
+    g_disk_fd = fd;
+    g_disk_size = total_bytes;
+    return 1;
+}
+
+void bloodmac_disk_wbuf_reset(void) { g_disk_wlen = 0; }
+
+void bloodmac_disk_wbuf_push8(uint64_t word, uint64_t count) {
+    uint32_t n = count > 8 ? 8 : (uint32_t)count;
+    for (uint32_t i = 0; i < n && g_disk_wlen < DISK_PAGE_SIZE; i++) {
+        g_disk_page[g_disk_wlen++] = (uint8_t)((word >> (i * 8)) & 0xff);
+    }
+}
+
+uint64_t bloodmac_disk_write_at(uint64_t offset) {
+    if (g_disk_fd < 0 || g_disk_wlen == 0 || offset + g_disk_wlen > g_disk_size) {
+        g_disk_wlen = 0;
+        return 0;
+    }
+    ssize_t n = pwrite(g_disk_fd, g_disk_page, g_disk_wlen, (off_t)offset);
+    uint32_t want = g_disk_wlen;
+    g_disk_wlen = 0;
+    return (n == (ssize_t)want) ? 1 : 0;
+}
+
+uint64_t bloodmac_disk_open_read(void) {
+    close_fd(&g_disk_fd);
+    g_disk_size = 0;
+    g_disk_wlen = 0;
+    if (g_disk_path_len == 0) return 0;
+    int fd = open(g_disk_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 512 || (uint64_t)st.st_size > 0xffffffffULL) {
+        close(fd);
+        return 0;
+    }
+    g_disk_fd = fd;
+    g_disk_size = (uint64_t)st.st_size;
+    return g_disk_size;
+}
+
+uint64_t bloodmac_disk_read_next_page(uint64_t start_page) {
+    if (g_disk_fd < 0 || g_disk_size == 0) return 0xffffffffffffffffULL;
+    uint64_t total_pages = (g_disk_size + DISK_PAGE_SIZE - 1) / DISK_PAGE_SIZE;
+    uint64_t p = start_page;
+    while (p < total_pages) {
+        off_t off = (off_t)(p * DISK_PAGE_SIZE);
+#ifdef SEEK_DATA
+        off_t data_off = lseek(g_disk_fd, off, SEEK_DATA);
+        if (data_off < 0) {
+            if (errno == ENXIO) return 0xffffffffffffffffULL;
+            data_off = off;
+        }
+        if (data_off > off) {
+            p = (uint64_t)data_off / DISK_PAGE_SIZE;
+            if (p >= total_pages) return 0xffffffffffffffffULL;
+            off = (off_t)(p * DISK_PAGE_SIZE);
+        }
+#endif
+        memset(g_disk_page, 0, DISK_PAGE_SIZE);
+        size_t want = (g_disk_size - (uint64_t)off >= DISK_PAGE_SIZE) ? DISK_PAGE_SIZE : (size_t)(g_disk_size - (uint64_t)off);
+        ssize_t got = pread(g_disk_fd, g_disk_page, want, off);
+        if (got <= 0) return 0xffffffffffffffffULL;
+        const uint64_t *words = (const uint64_t *)g_disk_page;
+        uint64_t acc = 0;
+        for (size_t i = 0; i < DISK_PAGE_SIZE / 8; i++) acc |= words[i];
+        if (acc != 0) return p;
+        p++;
+    }
+    return 0xffffffffffffffffULL;
+}
+
+uint64_t bloodmac_disk_page_u64(uint64_t word_idx) {
+    if (word_idx >= DISK_PAGE_SIZE / 8) return 0;
+    const uint8_t *p = g_disk_page + word_idx * 8;
+    return (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+           ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) | ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+}
+
+void bloodmac_disk_close(void) {
+    close_fd(&g_disk_fd);
+    g_disk_size = 0;
+    g_disk_wlen = 0;
+}
+
 void bloodmac_hostio_close(void) {
+    close_fd(&g_disk_fd);
+    g_disk_size = 0;
+    g_disk_wlen = 0;
     close_fd(&g_serial_pty);
     close_fd(&g_serial_client);
     close_fd(&g_serial_listen);

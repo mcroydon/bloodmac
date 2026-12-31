@@ -229,9 +229,148 @@ pub fn build_hfs_volume(vol_name_in: str, files_in: [HfsFile]) -> Vec<u8> {
     build_hfs_volume_sized(vol_name_in, files_in, 0)
 }
 
-// Build a pre-formatted blank writable HFS hard disk image of size_mb MiB (clamped to 4..240 MiB).
+pub struct SparseHfsChunk {
+    offset: u64,
+    data: Vec<u8>,
+}
+
+pub struct SparseHfsDisk {
+    total_bytes: u64,
+    chunks: Vec<SparseHfsChunk>,
+}
+
+// Choose a classic HFS allocation block size (4..64 KiB) so volumes up to 4 GB stay within 65,000 blocks.
+priv fn hfs_alloc_block_size(min_bytes: u64) -> u64 {
+    let blk: u64 = 4096
+    while min_bytes / blk > 65000 && blk < 65536 {
+        blk = blk * 2
+    }
+    blk
+}
+
+// Build a sparse pre-formatted blank writable HFS hard disk image of size_mb MiB (clamped to 4..4000 MiB).
+// Allocates only ~200-350 KiB of metadata chunks (boot/MDB/VBM/B-trees + backup MDB), regardless of disk size.
+pub fn build_blank_hfs_sparse(vol_name_in: str, size_mb: u64) -> SparseHfsDisk {
+    let clamped = if size_mb < 4 { 4 } else if size_mb > 4000 { 4000 } else { size_mb }
+    let min_bytes = clamped * 1048576
+    let raw_vn = Vec.with_capacity<u8>(vol_name_in.len())
+    for i in 0..vol_name_in.len() { raw_vn.push(vol_name_in.byte(i)) }
+    let vol_name = hfs_sanitize_name(raw_vn.view_of(), 27)
+    let al_blk_size = hfs_alloc_block_size(min_bytes)
+    let mac_time: u64 = 0xb0800000
+
+    let ext_alblks: u64 = {
+        let b = 32768 / al_blk_size
+        if b < 1 { 1 } else { b }
+    }
+    let cat_alblks: u64 = {
+        let b = 131072 / al_blk_size
+        if b < 2 { 2 } else { b }
+    }
+    let used_alblks = ext_alblks + cat_alblks
+    let total_alblks = min_bytes / al_blk_size
+    if total_alblks < used_alblks + 128 { total_alblks = used_alblks + 128 }
+    if total_alblks < 256 { total_alblks = 256 }
+    if total_alblks > 65500 { total_alblks = 65500 }
+    let vbm_sectors = (total_alblks + 4095) / 4096
+    let al_blk_start_sec = 3 + vbm_sectors
+    let total_sectors = al_blk_start_sec + total_alblks * (al_blk_size / 512) + 2
+    let al_base = al_blk_start_sec * 512
+    let prefix_bytes = al_base + used_alblks * al_blk_size
+    let prefix: Vec<u8> = Vec.filled(prefix_bytes, 0)
+
+    // 1. Master Directory Block (Block 2 = offset 1024)
+    let mdb: u64 = 1024
+    hfs_put16(mut prefix, mdb + 0x00, 0x4244) // 'BD'
+    hfs_put32(mut prefix, mdb + 0x02, mac_time)
+    hfs_put32(mut prefix, mdb + 0x06, mac_time)
+    hfs_put16(mut prefix, mdb + 0x0a, 0x0100) // cleanly unmounted
+    hfs_put16(mut prefix, mdb + 0x0c, 0)
+    hfs_put16(mut prefix, mdb + 0x0e, 3)      // drVBMSt
+    hfs_put16(mut prefix, mdb + 0x10, 0)
+    hfs_put16(mut prefix, mdb + 0x12, total_alblks)
+    hfs_put32(mut prefix, mdb + 0x14, al_blk_size)
+    hfs_put32(mut prefix, mdb + 0x18, al_blk_size * 4)
+    hfs_put16(mut prefix, mdb + 0x1c, al_blk_start_sec)
+    hfs_put32(mut prefix, mdb + 0x1e, 16)
+    hfs_put16(mut prefix, mdb + 0x22, total_alblks - used_alblks)
+    prefix[mdb + 0x24] = vol_name.len().to_u8()
+    for i in 0..vol_name.len() { prefix[mdb + 0x25 + i] = vol_name.byte(i) }
+    hfs_put32(mut prefix, mdb + 0x46, 1) // drWrCnt
+    hfs_put32(mut prefix, mdb + 0x4a, ext_alblks * al_blk_size)
+    hfs_put32(mut prefix, mdb + 0x4e, cat_alblks * al_blk_size)
+    hfs_put16(mut prefix, mdb + 0x52, 0)
+    hfs_put32(mut prefix, mdb + 0x54, 0)
+    hfs_put32(mut prefix, mdb + 0x58, 0)
+    hfs_put32(mut prefix, mdb + 0x82, ext_alblks * al_blk_size)
+    hfs_put16(mut prefix, mdb + 0x86, 0)
+    hfs_put16(mut prefix, mdb + 0x88, ext_alblks)
+    hfs_put32(mut prefix, mdb + 0x92, cat_alblks * al_blk_size)
+    hfs_put16(mut prefix, mdb + 0x96, ext_alblks)
+    hfs_put16(mut prefix, mdb + 0x98, cat_alblks)
+
+    // 2. Volume Bitmap (Block 3+)
+    let vbm_off: u64 = 3 * 512
+    for b in 0..used_alblks {
+        prefix[vbm_off + (b >> 3)] = (prefix[vbm_off + (b >> 3)].to_u64() | (0x80 >> (b & 7))).to_u8()
+    }
+
+    // 3. Extents Overflow B-Tree (empty header node)
+    let ext_nodes = ext_alblks * (al_blk_size / 512)
+    hfs_write_btree_header(mut prefix, al_base, 0, 0, 0, 0, 0, 7, ext_nodes, 1)
+
+    // 4. Catalog B-Tree (header node 0 + leaf node 1 with Root Dir & Root Thread)
+    let cat_base = al_base + ext_alblks * al_blk_size
+    let cat_total_nodes = cat_alblks * (al_blk_size / 512)
+    let rkey = hfs_make_cat_key(1, vol_name)
+    let rrec: Vec<u8> = Vec.filled(rkey.len() + 70, 0)
+    for i in 0..rkey.len() { rrec[i] = rkey[i] }
+    let rp = rkey.len()
+    rrec[rp] = 1
+    hfs_put32(mut rrec, rp + 6, 2)
+    hfs_put32(mut rrec, rp + 10, mac_time)
+    hfs_put32(mut rrec, rp + 14, mac_time)
+    hfs_put16(mut rrec, rp + 22, 60); hfs_put16(mut rrec, rp + 24, 60)
+    hfs_put16(mut rrec, rp + 26, 320); hfs_put16(mut rrec, rp + 28, 460)
+
+    let tkey = hfs_make_cat_key(2, "")
+    let trec: Vec<u8> = Vec.filled(tkey.len() + 46, 0)
+    for i in 0..tkey.len() { trec[i] = tkey[i] }
+    let tp = tkey.len()
+    trec[tp] = 3
+    hfs_put32(mut trec, tp + 10, 1)
+    trec[tp + 14] = vol_name.len().to_u8()
+    for i in 0..vol_name.len() { trec[tp + 15 + i] = vol_name.byte(i) }
+
+    let nbase = cat_base + 512
+    let pos: u64 = 14
+    hfs_put16(mut prefix, nbase + 510, pos)
+    for j in 0..rrec.len() { prefix[nbase + pos + j] = rrec[j] }
+    pos += rrec.len()
+    hfs_put16(mut prefix, nbase + 508, pos)
+    for j in 0..trec.len() { prefix[nbase + pos + j] = trec[j] }
+    pos += trec.len()
+    hfs_put16(mut prefix, nbase + 506, pos)
+    prefix[nbase + 8] = 0xff // leaf node
+    prefix[nbase + 9] = 1
+    hfs_put16(mut prefix, nbase + 10, 2)
+    hfs_write_btree_header(mut prefix, cat_base, 1, 1, 2, 1, 1, 37, cat_total_nodes, 2)
+
+    // 5. Alternate MDB chunk (second-to-last sector)
+    let alt_mdb: Vec<u8> = Vec.filled(512, 0)
+    for i in 0..512 { alt_mdb[i] = prefix[mdb + i] }
+
+    let total_bytes = total_sectors * 512
+    let chunks: Vec<SparseHfsChunk> = [
+        SparseHfsChunk { offset: 0, data: move prefix },
+        SparseHfsChunk { offset: total_bytes - 1024, data: move alt_mdb },
+    ]
+    SparseHfsDisk { total_bytes, chunks: move chunks }
+}
+
+// Build a dense pre-formatted blank writable HFS hard disk image of size_mb MiB (clamped to 4..256 MiB).
 pub fn build_blank_hfs_volume(vol_name_in: str, size_mb: u64) -> Vec<u8> {
-    let clamped = if size_mb < 4 { 4 } else if size_mb > 240 { 240 } else { size_mb }
+    let clamped = if size_mb < 4 { 4 } else if size_mb > 256 { 256 } else { size_mb }
     let empty: Vec<HfsFile> = []
     build_hfs_volume_sized(vol_name_in, empty.view_of(), clamped * 1048576)
 }
@@ -240,7 +379,7 @@ priv fn build_hfs_volume_sized(vol_name_in: str, files_in: [HfsFile], min_bytes:
     let raw_vn = Vec.with_capacity<u8>(vol_name_in.len())
     for i in 0..vol_name_in.len() { raw_vn.push(vol_name_in.byte(i)) }
     let vol_name = hfs_sanitize_name(raw_vn.view_of(), 27)
-    let al_blk_size: u64 = 4096 // 8 sectors per allocation block
+    let al_blk_size: u64 = hfs_alloc_block_size(min_bytes)
     let mac_time: u64 = 0xb0800000 // ~1997 Mac HFS timestamp
 
     // Deduplicate and sort file indices by case-insensitive HFS RelString order.
@@ -284,12 +423,18 @@ priv fn build_hfs_volume_sized(vol_name_in: str, files_in: [HfsFile], min_bytes:
         names[j] = move kn
     }
 
-    // Reserve allocation blocks for Extents B-Tree and Catalog B-Tree.
-    let ext_alblks: u64 = if min_bytes > 0 { 8 } else { 1 }
+    // Reserve allocation blocks for Extents B-Tree (32 KiB) and Catalog B-Tree (128 KiB on blank HDs).
+    let ext_alblks: u64 = if min_bytes > 0 {
+        let b = 32768 / al_blk_size
+        if b < 1 { 1 } else { b }
+    } else { 1 }
     let max_leaves = (n_files + 2) / 2 + 2
     let cat_nodes_est = 1 + max_leaves + (max_leaves / 8) + 4
     let cat_alblks: u64 = (cat_nodes_est * 512 + al_blk_size - 1) / al_blk_size
-    if min_bytes > 0 && cat_alblks < 32 { cat_alblks = 32 }
+    if min_bytes > 0 {
+        let min_cat = 131072 / al_blk_size
+        if cat_alblks < min_cat { cat_alblks = min_cat }
+    }
     if cat_alblks < 2 { cat_alblks = 2 }
     let next_alblk = ext_alblks + cat_alblks
 
@@ -579,6 +724,67 @@ test "build_blank_hfs_volume creates pre-formatted writable HFS disk and extende
     assert hfs_be16(blank.view_of(), 1024) == 0x4244
     let backup = blank.len() - 1024
     assert hfs_be16(blank.view_of(), backup) == 0x4244
+    // Allocation block scaling keeps 20..4000 MiB volumes within HFS's 65,535-block limit.
+    assert hfs_alloc_block_size(128 * 1048576) == 4096
+    assert hfs_alloc_block_size(256 * 1048576) == 8192
+    assert hfs_alloc_block_size(512 * 1048576) == 16384
+    assert hfs_alloc_block_size(1024 * 1048576) == 32768
+    assert hfs_alloc_block_size(2000 * 1048576) == 32768
+    assert hfs_alloc_block_size(4000 * 1048576) == 65536
+    // Sparse 4 GB (4000 MiB) HFS volume uses only ~200 KiB of metadata chunks and fits inside 32-bit offsets.
+    let sp4g = build_blank_hfs_sparse("Big 4GB", 4000)
+    assert sp4g.total_bytes >= 4000 * 1048576 && sp4g.total_bytes < 4294967295
+    assert sp4g.chunks.len() == 2 && sp4g.chunks[0].data.len() < 400000 && sp4g.chunks[1].data.len() == 512
+    assert sp4g.chunks[1].offset == sp4g.total_bytes - 1024
+    assert hfs_be16(sp4g.chunks[0].data.view_of(), 1024) == 0x4244
+    assert hfs_be32(sp4g.chunks[0].data.view_of(), 1024 + 0x14) == 65536
+    assert hfs_be16(sp4g.chunks[0].data.view_of(), 1024 + 0x12) == 64000
+    assert hfs_be16(sp4g.chunks[1].data.view_of(), 0) == 0x4244
+    // Dense 8 MiB matches sparse 8 MiB prefix & backup MDB byte-for-byte.
+    let sp8 = build_blank_hfs_sparse("Macintosh HD", 8)
+    assert sp8.total_bytes == blank.len()
+    for i in 0..sp8.chunks[0].data.len() { assert sp8.chunks[0].data[i] == blank[i] }
+    for i in 0..512 { assert sp8.chunks[1].data[i] == blank[backup + i] }
+    // Sparse paged 4 GB SCSI target: zero-copy APM prefix + read/write near 4 GB + BMOV round-trip.
+    let scsi = Scsi {}
+    begin_sparse_scsi_disk(mut scsi, 0, sp4g.total_bytes, .RawHfsBlank)
+    assert scsi_target_mounted(scsi, 0)
+    assert scsi.targets[0].total_bytes == 4096 + sp4g.total_bytes
+    assert scsi.targets[0].pages.is_empty()
+    // Load first page (containing MDB at offset 1024) and last page (containing backup MDB).
+    let p0: Vec<u8> = Vec.filled(65536, 0)
+    for i in 0..65536 { if i < sp4g.chunks[0].data.len() { p0[i] = sp4g.chunks[0].data[i] } }
+    load_sparse_scsi_page(mut scsi, 0, 0, move p0)
+    let alt_off = sp4g.chunks[1].offset
+    let alt_page_idx = alt_off >> 16
+    let alt_page_off = alt_off & 65535
+    let plast: Vec<u8> = Vec.filled(65536, 0)
+    for i in 0..512 { plast[alt_page_off + i] = sp4g.chunks[1].data[i] }
+    load_sparse_scsi_page(mut scsi, 0, alt_page_idx, move plast)
+    // Verify APM Block 0 ('ER'), MDB at logical sector 10 (8 + 2), and backup MDB near 4 GB.
+    let sec0: Vec<u8> = []
+    sparse_read_sector(scsi.targets[0], 0, mut sec0)
+    assert sec0[0] == 0x45 && sec0[1] == 0x52
+    let mdb_sec: Vec<u8> = []
+    sparse_read_sector(scsi.targets[0], 10, mut mdb_sec)
+    assert mdb_sec[0] == 0x42 && mdb_sec[1] == 0x44
+    let last_mdb_lba = (4096 + alt_off) / 512
+    let alt_read: Vec<u8> = []
+    sparse_read_sector(scsi.targets[0], last_mdb_lba, mut alt_read)
+    assert alt_read[0] == 0x42 && alt_read[1] == 0x44
+    // Write a sector near 3.9 GB, export sparse BMOV overlay, reload into fresh sparse target, verify!
+    let hi_lba: u64 = 7500000
+    let wsec: Vec<u8> = Vec.filled(512, 0x5a)
+    wsec[0] = 0xde; wsec[511] = 0xad
+    sparse_write_sector(mut scsi.targets[0], hi_lba, wsec.view_of(), 0)
+    let bmov = export_scsi_sparse_overlay_at(scsi, 0)
+    assert bmov.len() == 8 + 516
+    let scsi2 = Scsi {}
+    begin_sparse_scsi_disk(mut scsi2, 0, sp4g.total_bytes, .RawHfsBlank)
+    apply_scsi_overlay_at(mut scsi2, 0, bmov.view_of())
+    let rsec: Vec<u8> = []
+    sparse_read_sector(scsi2.targets[0], hi_lba, mut rsec)
+    assert rsec[0] == 0xde && rsec[100] == 0x5a && rsec[511] == 0xad
     // Extended ADB keys (Forward Delete=117, Home=115, F1=122, Keypad 0=82, Right Shift=60 -> 56)
     let keys: Vec<u8> = []
     let lo: u64 = 0

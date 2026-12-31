@@ -9,7 +9,7 @@ import subprocess
 import tarfile
 
 README_SCREENSHOTS = {
-    "docs/launcher.png": "265f29aaa148b941d9a76e54fed02dc180eceb2fd1c566849eef94d7ba71f402",
+    "docs/launcher.png": "896fd5dc8a74c11c14976c71320a295559646c21c4453e5e2329fd2a8d7b629b",
     "docs/mac128k-system10.png": "43fadc982a2416de276c8b9c680cacb312d52bf77b6fd35bdd77a91026c4d859",
     "docs/pm8500-macos91.png": "1d2ebc62d1dc2fa119d474580333304dd2f0551a31bcbd4cd0fcffc0a6d7698b",
     "docs/se30-finder.png": "96beb687f9e43fc42eaf1d7a43b4134cf1808d2b8d3c0d8688f3aa7a33cb241b",

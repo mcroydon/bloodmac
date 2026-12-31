@@ -8,7 +8,7 @@ permissions:
   contents: write
 jobs:
   macos-arm64:
-    runs-on: macos-15-arm64
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d145ebedb7248e0b92a86780d14c8c211
       - run: python3 scripts/source.py --archive

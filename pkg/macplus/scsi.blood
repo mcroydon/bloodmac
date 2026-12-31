@@ -13,9 +13,25 @@ pub enum ScsiKind {
     CdRom,
 }
 
+@derive(Copy, Eq)
+pub enum SparseScsiMode {
+    Partitioned,
+    RawHfsBootable,
+    RawHfsBlank,
+}
+
 pub struct ScsiTarget {
     kind: ScsiKind = .None,
     data: Vec<u8> = [],
+    sparse: bool = false,
+    total_bytes: u64 = 0,
+    apm_prefix: Vec<u8> = [],
+    page_dir: Vec<u32> = [],
+    pages: Vec<Vec<u8>> = [],
+    ov_dir: Vec<u32> = [],
+    ov_pages: Vec<Vec<u8>> = [],
+    ov_dirty_lo: Vec<u64> = [],
+    ov_dirty_hi: Vec<u64> = [],
     block_size: u64 = 512,
     readonly: bool = false,
     dirty: bool = false,
@@ -63,8 +79,57 @@ priv fn ensure_targets(mut s: Scsi) {
     }
 }
 
+priv fn target_byte_len(t: ScsiTarget) -> u64 {
+    if t.sparse { t.total_bytes } else { t.data.len() }
+}
+
 pub fn scsi_target_mounted(s: Scsi, id: u64) -> bool {
-    id < s.targets.len() && s.targets[id].kind != .None && !s.targets[id].data.is_empty()
+    id < s.targets.len() && s.targets[id].kind != .None && target_byte_len(s.targets[id]) > 0
+}
+
+priv fn sparse_read_sector(t: ScsiTarget, sec: u64, mut out: Vec<u8>) {
+    let p = sec >> 7
+    let sp = sec & 127
+    if p < t.ov_dir.len() && t.ov_dir[p] != 0 {
+        let oi = t.ov_dir[p].to_u64() - 1
+        let dirty = if sp < 64 { (t.ov_dirty_lo[oi] & (1 << sp)) != 0 } else { (t.ov_dirty_hi[oi] & (1 << (sp - 64))) != 0 }
+        if dirty {
+            let base = sp * 512
+            for i in 0..512 { out.push(t.ov_pages[oi][base + i]) }
+            return
+        }
+    }
+    let off = sec * 512
+    if off < t.apm_prefix.len() {
+        for i in 0..512 { out.push(t.apm_prefix[off + i]) }
+        return
+    }
+    let raw_off = off - t.apm_prefix.len()
+    let bp = raw_off >> 16
+    if bp < t.page_dir.len() && t.page_dir[bp] != 0 {
+        let bi = t.page_dir[bp].to_u64() - 1
+        let boff = raw_off & 65535
+        for i in 0..512 { out.push(t.pages[bi][boff + i]) }
+        return
+    }
+    for _ in 0..512 { out.push(0) }
+}
+
+priv fn sparse_write_sector(mut t: ScsiTarget, sec: u64, src: [u8], src_off: u64) {
+    let p = sec >> 7
+    if p >= t.ov_dir.len() { return }
+    if t.ov_dir[p] == 0 {
+        t.ov_pages.push(Vec.filled(65536, 0))
+        t.ov_dirty_lo.push(0)
+        t.ov_dirty_hi.push(0)
+        t.ov_dir[p] = t.ov_pages.len().to_u32()
+    }
+    let oi = t.ov_dir[p].to_u64() - 1
+    let sp = sec & 127
+    let base = sp * 512
+    for i in 0..512 { t.ov_pages[oi][base + i] = src[src_off + i] }
+    if sp < 64 { t.ov_dirty_lo[oi] |= 1 << sp }
+    else { t.ov_dirty_hi[oi] |= 1 << (sp - 64) }
 }
 
 priv fn put_be16(mut buf: Vec<u8>, off: u64, val: u64) {
@@ -96,8 +161,7 @@ pub fn wrap_raw_hfs_scsi(data: [u8]) -> Vec<u8> {
     wrap_raw_hfs_scsi_mode(data, false)
 }
 
-pub fn wrap_raw_hfs_scsi_mode(data: [u8], readonly: bool) -> Vec<u8> {
-    let vol_blocks = data.len() / 512
+priv fn build_raw_hfs_apm_header(vol_blocks: u64, non_bootable: bool, readonly: bool) -> Vec<u8> {
     let total_blocks = 8 + vol_blocks
     let out: Vec<u8> = Vec.filled(4096, 0)
     // Block 0: Driver Descriptor Map ("ER")
@@ -147,7 +211,6 @@ pub fn wrap_raw_hfs_scsi_mode(data: [u8], readonly: bool) -> Vec<u8> {
     //   with runtime _SCSIAtomic ($A089) detection, multi-bus Bus 0 <-> 1 retry, UTableBase free-slot
     //   scanning, and accRun auto-mount so blank HDs and share volumes mount natively across all
     //   34 Macs from System 6.0.8 through Mac OS 9.1 (including Power Mac 7500/8500 MESH).
-    let non_bootable = data.len() >= 2 && (data[0] != 0x4c || data[1] != 0x4b)
     if non_bootable {
         let uwords: [u64; 486] = [
             0x48e7, 0x1f3e, 0x2805, 0x0284, 0x00ff, 0xff00, 0x6600, 0x000a,
@@ -284,20 +347,43 @@ pub fn wrap_raw_hfs_scsi_mode(data: [u8], readonly: bool) -> Vec<u8> {
     }
     if cksum == 0 { cksum = 0xffff }
     put_be32(mut out, 1024 + 0x74, cksum)
+    out
+}
+
+pub fn wrap_raw_hfs_scsi_mode(data: [u8], readonly: bool) -> Vec<u8> {
+    let non_bootable = data.len() >= 2 && (data[0] != 0x4c || data[1] != 0x4b)
+    let out = build_raw_hfs_apm_header(data.len() / 512, non_bootable, readonly)
     out.reserve(data.len())
     for b in data { out.push(b) }
     out
 }
 
-pub fn mount_scsi_disk_owned_at(mut s: Scsi, id: u64, move data: Vec<u8>) {
-    if id >= 7 || data.is_empty() { return }
+// Mount a sparse paged 64 KiB-granularity SCSI hard disk (supports up to 4 GB with O(touched) RAM).
+pub fn begin_sparse_scsi_disk(mut s: Scsi, id: u64, raw_bytes: u64, mode: SparseScsiMode) {
+    if id >= 7 || raw_bytes < 512 || (raw_bytes & 511) != 0 { return }
     ensure_targets(mut s)
-    let copy: Vec<u8> = if is_raw_hfs_volume(data.view_of()) {
-        wrap_raw_hfs_scsi(data.view_of())
-    } else {
-        move data
+    let apm: Vec<u8> = match mode {
+        .Partitioned => [],
+        .RawHfsBootable => build_raw_hfs_apm_header(raw_bytes / 512, false, false),
+        .RawHfsBlank => build_raw_hfs_apm_header(raw_bytes / 512, true, false),
     }
-    s.targets[id] = ScsiTarget { kind: .Disk, data: move copy, block_size: 512 }
+    let total_bytes = apm.len() + raw_bytes
+    let raw_pages = (raw_bytes + 65535) / 65536
+    let total_pages = (total_bytes + 65535) / 65536
+    s.targets[id] = ScsiTarget {
+        kind: .Disk,
+        data: [],
+        sparse: true,
+        total_bytes,
+        apm_prefix: move apm,
+        page_dir: Vec.filled(raw_pages, 0),
+        pages: [],
+        ov_dir: Vec.filled(total_pages, 0),
+        ov_pages: [],
+        ov_dirty_lo: [],
+        ov_dirty_hi: [],
+        block_size: 512,
+    }
     s.has_targets = true
     if id == 0 {
         s.dirty = false
@@ -305,6 +391,71 @@ pub fn mount_scsi_disk_owned_at(mut s: Scsi, id: u64, move data: Vec<u8>) {
         s.writes = 0
     }
     scsi_reset_bus(mut s)
+}
+
+pub fn load_sparse_scsi_page(mut s: Scsi, id: u64, page_idx: u64, move page: Vec<u8>) {
+    if id >= s.targets.len() || !s.targets[id].sparse || page_idx >= s.targets[id].page_dir.len() { return }
+    let padded = move page
+    if padded.len() < 65536 {
+        padded.reserve(65536 - padded.len())
+        while padded.len() < 65536 { padded.push(0) }
+    }
+    s.targets[id].pages.push(move padded)
+    s.targets[id].page_dir[page_idx] = s.targets[id].pages.len().to_u32()
+}
+
+pub fn apply_scsi_overlay_at(mut s: Scsi, id: u64, overlay: [u8]) {
+    if id >= s.targets.len() || overlay.len() < 8 { return }
+    if !s.targets[id].sparse {
+        apply_overlay(mut s.targets[id].data, overlay)
+        return
+    }
+    if overlay[0] != 66 || overlay[1] != 77 || overlay[2] != 79 || overlay[3] != 86 { return }
+    let expected = (overlay[4].to_u64() << 24) | (overlay[5].to_u64() << 16) |
+        (overlay[6].to_u64() << 8) | overlay[7].to_u64()
+    if expected != s.targets[id].total_bytes { return }
+    let total_secs = s.targets[id].total_bytes / 512
+    let pos: u64 = 8
+    while pos + 516 <= overlay.len() {
+        let sec = (overlay[pos].to_u64() << 24) | (overlay[pos + 1].to_u64() << 16) |
+            (overlay[pos + 2].to_u64() << 8) | overlay[pos + 3].to_u64()
+        if sec < total_secs {
+            sparse_write_sector(mut s.targets[id], sec, overlay, pos + 4)
+        }
+        pos += 516
+    }
+}
+
+pub fn export_scsi_sparse_overlay_at(s: Scsi, id: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if id >= s.targets.len() || s.targets[id].kind != .Disk || !s.targets[id].sparse { return out }
+    let t = s.targets[id]
+    let n = t.total_bytes
+    if (n & 511) != 0 { return out }
+    out.push(66); out.push(77); out.push(79); out.push(86) // "BMOV"
+    out.push(((n >> 24) & 255).to_u8())
+    out.push(((n >> 16) & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+    out.push((n & 255).to_u8())
+    for p in 0..t.ov_dir.len() {
+        let entry = t.ov_dir[p]
+        if entry == 0 { continue }
+        let oi = entry.to_u64() - 1
+        let lo = t.ov_dirty_lo[oi]
+        let hi = t.ov_dirty_hi[oi]
+        for sp in 0..128 {
+            let dirty = if sp < 64 { (lo & (1 << sp)) != 0 } else { (hi & (1 << (sp - 64))) != 0 }
+            if !dirty { continue }
+            let sec = (p << 7) | sp
+            out.push(((sec >> 24) & 255).to_u8())
+            out.push(((sec >> 16) & 255).to_u8())
+            out.push(((sec >> 8) & 255).to_u8())
+            out.push((sec & 255).to_u8())
+            let base = sp * 512
+            for i in 0..512 { out.push(t.ov_pages[oi][base + i]) }
+        }
+    }
+    out
 }
 
 pub fn mount_scsi_disk_at(mut s: Scsi, id: u64, data: [u8]) {
@@ -486,7 +637,7 @@ priv fn scsi_execute(mut s: Scsi) {
     let op = s.cdb[0].to_u64()
     let is_cd = s.targets[id].kind == .CdRom
     let bsize = s.targets[id].block_size
-    let blocks = s.targets[id].data.len() / bsize
+    let blocks = target_byte_len(s.targets[id]) / bsize
     s.buf.clear()
     s.buf_pos = 0
     if op != 0x03 {
@@ -540,7 +691,13 @@ priv fn scsi_execute(mut s: Scsi) {
             let off = lba * bsize
             let bytes = count * bsize
             s.buf = Vec.with_capacity<u8>(bytes)
-            for i in 0..bytes { s.buf.push(s.targets[id].data[off + i]) }
+            if s.targets[id].sparse {
+                let first_sec = off / 512
+                let nsecs = bytes / 512
+                for k in 0..nsecs { sparse_read_sector(s.targets[id], first_sec + k, mut s.buf) }
+            } else {
+                for i in 0..bytes { s.buf.push(s.targets[id].data[off + i]) }
+            }
             s.targets[id].reads += count
             s.reads += count
             s.phase = 2
@@ -693,7 +850,7 @@ priv fn scsi_execute(mut s: Scsi) {
             }
             let msf = (s.cdb[1].to_u64() & 2) != 0
             let alloc = (s.cdb[7].to_u64() << 8) | s.cdb[8].to_u64()
-            let cd_sectors = s.targets[id].data.len() / 2048
+            let cd_sectors = target_byte_len(s.targets[id]) / 2048
             let full: Vec<u8> = []
             // 4-byte TOC header (length = 18 bytes following, first track = 1, last track = 1)
             full.push(0); full.push(18); full.push(1); full.push(1)
@@ -734,8 +891,16 @@ priv fn scsi_finish_data_out(mut s: Scsi) {
         } else {
             let bsize = s.targets[id].block_size
             let off = s.write_lba * bsize
-            if off + s.buf.len() <= s.targets[id].data.len() {
-                for i in 0..s.buf.len() { s.targets[id].data[off + i] = s.buf[i] }
+            if off + s.buf.len() <= target_byte_len(s.targets[id]) {
+                if s.targets[id].sparse {
+                    let first_sec = off / 512
+                    let nsecs = s.buf.len() / 512
+                    for k in 0..nsecs {
+                        sparse_write_sector(mut s.targets[id], first_sec + k, s.buf.view_of(), k * 512)
+                    }
+                } else {
+                    for i in 0..s.buf.len() { s.targets[id].data[off + i] = s.buf[i] }
+                }
                 s.targets[id].dirty = true
                 let blocks = s.buf.len() / bsize
                 s.targets[id].writes += blocks

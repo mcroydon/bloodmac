@@ -1,12 +1,11 @@
 namespace bloodmac
 
-priv const VERSION: str = "0.4.4"
+priv const VERSION: str = "0.4.5"
 priv const MAX_ROM_BYTES: u64 = 4194304
 priv const MAX_VIDEO_ROM_BYTES: u64 = 131072
 priv const MAX_FLOPPY_BYTES: u64 = 2097152
 priv const MAX_FIXTURE_BYTES: u64 = 67108864
-priv const MAX_SCSI_BYTES: u64 = 268435456
-priv const MAX_SCSI_OVERLAY_BYTES: u64 = 67108864
+priv const MAX_SCSI_OVERLAY_BYTES: u64 = 536870912
 priv const MAX_STEPS: u64 = 5000000000
 
 @derive(Copy)
@@ -126,16 +125,13 @@ priv fn boot(move image: Vec<u8>, model: macplus.Model, limit: u64, prefix: str,
         if model == .PowerBook100 { macplus.pmu_load_pram(mut b.pmu, pram_in) }
         else { macplus.load_pram(mut b.rtc, pram_in) }
     }
-    let scsi_base: Vec<u8> = []
+    let scsi_mounted = false
     if !opts.scsi_path.is_empty() {
-        let scsi_img = read_bounded(opts.scsi_path, MAX_SCSI_BYTES)?
-        if !opts.scsi_overlay_path.is_empty() {
-            let ov = read_optional(opts.scsi_overlay_path, MAX_SCSI_OVERLAY_BYTES)
-            macplus.mount_scsi_disk_with_overlay(mut b.scsi, scsi_img, ov)
-            scsi_base = move scsi_img
-        } else {
-            macplus.mount_scsi_disk_owned_at(mut b.scsi, 0, move scsi_img)
+        if !mount_scsi_file_at(mut b.scsi, 0, opts.scsi_path, opts.scsi_overlay_path) {
+            std.sys.Stdio.eprintln("failed to read SCSI image ${opts.scsi_path}")
+            return 2
         }
+        scsi_mounted = true
     }
     mount_extra_scsi(mut b.scsi, opts.scsi_mounts.view_of())
     mount_share_dir(mut b.scsi, opts.share_dir)
@@ -185,8 +181,8 @@ priv fn boot(move image: Vec<u8>, model: macplus.Model, limit: u64, prefix: str,
     if !opts.overlay_path.is_empty() && !disk.is_empty() && b.drive.dirty {
         std.sys.Fs.write(opts.overlay_path, macplus.export_overlay(b.drive, disk))?
     }
-    if !opts.scsi_overlay_path.is_empty() && !scsi_base.is_empty() && b.scsi.dirty {
-        std.sys.Fs.write(opts.scsi_overlay_path, macplus.export_scsi_overlay(b.scsi, scsi_base))?
+    if !opts.scsi_overlay_path.is_empty() && scsi_mounted && b.scsi.dirty {
+        std.sys.Fs.write(opts.scsi_overlay_path, macplus.export_scsi_sparse_overlay_at(b.scsi, 0))?
     }
     std.sys.Stdio.write_out("instructions=$executed cycles=${b.cycles} PC=${hex(c.pc,8)} IR=${hex(c.ir,4)} SR=${hex(c.sr,4)} RTC=${b.rtc.transactions} IWM=${hex(b.iwm.mode,2)} track=${b.drive.track} reads=${b.drive.reads} motor=${b.drive.motor} inserted=${!b.drive.media.is_empty()} video_wait=${b.video_wait}\n")?
     0
@@ -250,16 +246,13 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
             if model == .ClassicII || model == .IIsi || model == .LCII || model == .ColorClassic || model == .LCIII || model == .ColorClassicII || model == .Quadra900 || model == .Quadra950 { mac30.egret_load_pram(mut b.egret, pram_in) }
             else { macplus.load_pram(mut b.rtc, pram_in) }
         }
-        let scsi_base: Vec<u8> = []
+        let scsi_mounted = false
         if !opts.scsi_path.is_empty() {
-            let scsi_img = read_bounded(opts.scsi_path, MAX_SCSI_BYTES)?
-            if !opts.scsi_overlay_path.is_empty() {
-                let ov = read_optional(opts.scsi_overlay_path, MAX_SCSI_OVERLAY_BYTES)
-                macplus.mount_scsi_disk_with_overlay(mut b.scsi, scsi_img, ov)
-                scsi_base = move scsi_img
-            } else {
-                macplus.mount_scsi_disk(mut b.scsi, scsi_img)
+            if !mount_scsi_file_at(mut b.scsi, 0, opts.scsi_path, opts.scsi_overlay_path) {
+                std.sys.Stdio.eprintln("failed to read SCSI image ${opts.scsi_path}")
+                return 2
             }
+            scsi_mounted = true
         }
         mount_extra_scsi(mut b.scsi, opts.scsi_mounts.view_of())
         mount_share_dir(mut b.scsi, opts.share_dir)
@@ -326,8 +319,8 @@ priv fn probe_mac30(model: mac30.Model, rom: str, video: str, limit: u64, captur
         if !opts.overlay_path.is_empty() && !disk_data.is_empty() && b.drive.dirty {
             std.sys.Fs.write(opts.overlay_path, macplus.export_overlay(b.drive, disk_data))?
         }
-        if !opts.scsi_overlay_path.is_empty() && !scsi_base.is_empty() && b.scsi.dirty {
-            std.sys.Fs.write(opts.scsi_overlay_path, macplus.export_scsi_overlay(b.scsi, scsi_base))?
+        if !opts.scsi_overlay_path.is_empty() && scsi_mounted && b.scsi.dirty {
+            std.sys.Fs.write(opts.scsi_overlay_path, macplus.export_scsi_sparse_overlay_at(b.scsi, 0))?
         }
         std.sys.Stdio.write_out("instructions=$limit PC=${hex(c.pc,8)} VBR=${hex(c.vbr,8)} overlay=${b.overlay}\n")?
         0
@@ -381,24 +374,18 @@ priv fn probe_macppc(model: macppc.Model, rom: str, limit: u64, capture: str, di
             else { mac30.egret_load_pram(mut b.pdm.cuda, pram_in) }
         }
     }
-    let scsi_base: Vec<u8> = []
+    let scsi_mounted = false
     if !opts.scsi_path.is_empty() {
-        let scsi_img = read_bounded(opts.scsi_path, MAX_SCSI_BYTES)?
-        if is_tnt {
-            if !opts.scsi_overlay_path.is_empty() {
-                let ov = read_optional(opts.scsi_overlay_path, MAX_SCSI_OVERLAY_BYTES)
-                macplus.mount_scsi_disk_with_overlay(mut b.tnt.scsi_int, scsi_img, ov)
-                scsi_base = move scsi_img
-            } else {
-                macplus.mount_scsi_disk_owned_at(mut b.tnt.scsi_int, 0, move scsi_img)
-            }
-        } else if !opts.scsi_overlay_path.is_empty() {
-            let ov = read_optional(opts.scsi_overlay_path, MAX_SCSI_OVERLAY_BYTES)
-            macplus.mount_scsi_disk_with_overlay(mut b.pdm.scsi, scsi_img, ov)
-            scsi_base = move scsi_img
+        let ok = if is_tnt {
+            mount_scsi_file_at(mut b.tnt.scsi_int, 0, opts.scsi_path, opts.scsi_overlay_path)
         } else {
-            macplus.mount_scsi_disk_owned_at(mut b.pdm.scsi, 0, move scsi_img)
+            mount_scsi_file_at(mut b.pdm.scsi, 0, opts.scsi_path, opts.scsi_overlay_path)
         }
+        if !ok {
+            std.sys.Stdio.eprintln("failed to read SCSI image ${opts.scsi_path}")
+            return 2
+        }
+        scsi_mounted = true
     }
     if is_tnt {
         mount_extra_scsi_tnt(mut b.tnt.scsi_int, mut b.tnt.scsi_ext, opts.scsi_mounts.view_of())
@@ -441,11 +428,11 @@ priv fn probe_macppc(model: macppc.Model, rom: str, limit: u64, capture: str, di
         if is_tnt { std.sys.Fs.write(opts.pram_path, mac30.egret_save_pram(b.tnt.cuda))? }
         else { std.sys.Fs.write(opts.pram_path, mac30.egret_save_pram(b.pdm.cuda))? }
     }
-    if !opts.scsi_overlay_path.is_empty() && !scsi_base.is_empty() {
+    if !opts.scsi_overlay_path.is_empty() && scsi_mounted {
         if is_tnt && b.tnt.scsi_int.dirty {
-            std.sys.Fs.write(opts.scsi_overlay_path, macplus.export_scsi_overlay(b.tnt.scsi_int, scsi_base))?
+            std.sys.Fs.write(opts.scsi_overlay_path, macplus.export_scsi_sparse_overlay_at(b.tnt.scsi_int, 0))?
         } else if !is_tnt && b.pdm.scsi.dirty {
-            std.sys.Fs.write(opts.scsi_overlay_path, macplus.export_scsi_overlay(b.pdm.scsi, scsi_base))?
+            std.sys.Fs.write(opts.scsi_overlay_path, macplus.export_scsi_sparse_overlay_at(b.pdm.scsi, 0))?
         }
     }
     if is_tnt {
@@ -790,9 +777,12 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     }
                     mb
                 } else { 128 }
-                let vol = macplus.build_blank_hfs_volume("Macintosh HD", size_mb)
-                std.sys.Fs.write(args[1], vol)?
-                std.sys.Stdio.write_out("created blank HFS volume ${args[1]} (${vol.len()} bytes)\n")?
+                if write_sparse_blank_hfs(args[1], "Macintosh HD", size_mb) is .Some(total) {
+                    std.sys.Stdio.write_out("created blank HFS volume ${args[1]} (${total} bytes)\n")?
+                } else {
+                    std.sys.Stdio.eprintln("failed to create blank HFS volume ${args[1]}")
+                    return 2
+                }
             } else {
                 std.sys.Stdio.eprintln("usage: bloodmac [--model plus|512ke|128k|512k|se|se-fdhd|classic|pb100] [play ROM IMAGE | bench | rom PATH | boot PATH [STEPS] | capture PATH STEPS PREFIX | disk ROM IMAGE STEPS PREFIX | vectors PATH]")
                 return 2
