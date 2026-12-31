@@ -1,0 +1,1249 @@
+namespace macppc
+
+// Clean-room TNT (Power Macintosh 7500 / 8500) PCI motherboard hardware:
+// - Hammerhead memory & bus controller (0xF8000000)
+// - Bandit PCI host bridge (0xF2000000: CONFIG_ADDR 0xF2800000, CONFIG_DATA 0xF2C00000)
+// - Chaos VCI video bridge (0xF0000000: CONFIG_ADDR 0xF0800000, CONFIG_DATA 0xF0C00000)
+// - Control built-in display (4 MiB linear VRAM + CRTC regs + RaDACal RAMDAC at 0xF301B000)
+// - Grand Central I/O ASIC (0xF3000000): 32-bit IRQ controller, 16-ch DBDMA, MESH internal
+//   Fast SCSI-2, Curio 53C94 external SCSI, MACE Ethernet, SCC, AWACS, SWIM3, VIA-CUDA,
+//   and 8 KiB NVRAM (0xF301D000 / 0xF301F000).
+
+// Grand Central IRQ bit assignments (32-bit LE registers at 0xF3000020..2F)
+pub const GC_IRQ_DMA_53C94: u32 = 1 << 0
+pub const GC_IRQ_DMA_FLOPPY: u32 = 1 << 1
+pub const GC_IRQ_DMA_ENET_TX: u32 = 1 << 2
+pub const GC_IRQ_DMA_ENET_RX: u32 = 1 << 3
+pub const GC_IRQ_DMA_AUDIO_OUT: u32 = 1 << 8
+pub const GC_IRQ_DMA_AUDIO_IN: u32 = 1 << 9
+pub const GC_IRQ_DMA_MESH: u32 = 1 << 10
+pub const GC_IRQ_53C94: u32 = 1 << 12
+pub const GC_IRQ_MESH: u32 = 1 << 13
+pub const GC_IRQ_MACE: u32 = 1 << 14
+pub const GC_IRQ_SCC_A: u32 = 1 << 15
+pub const GC_IRQ_CUDA: u32 = 1 << 18
+pub const GC_IRQ_SWIM3: u32 = 1 << 19
+pub const GC_IRQ_CONTROL_VBL: u32 = 1 << 28
+
+pub struct Tnt {
+    model: Model = .PowerMac7500,
+    // Hammerhead memory controller (0xF8000000..0xF80007FF, stride 0x10)
+    hh_regs: [u32; 128] = [0; 128],
+    // Bandit PCI host bridge (0xF2000000)
+    bandit_cfg_addr: u32 = 0,
+    bandit_pci: [u32; 64] = [0; 64],
+    gc_pci: [u32; 64] = [0; 64],
+    gc_bar0: u32 = 0xf3000000,
+    // Chaos VCI video bridge (0xF0000000)
+    chaos_cfg_addr: u32 = 0,
+    chaos_pci: [u32; 64] = [0; 64],
+    ctrl_pci: [u32; 64] = [0; 64],
+    ctrl_reg_base: u32 = 0xf0000000,
+    ctrl_fb_base: u32 = 0xf4000000,
+    // Control + RaDACal built-in video (4 MiB linear VRAM)
+    vram: Vec<u8> = [],
+    ctrl_regs: [u32; 64] = [0; 64],
+    rad_addr: u64 = 0,
+    rad_comp: u64 = 0,
+    rad_regs: [u8; 64] = [0; 64],
+    clut: [u8; 768] = [0; 768],
+    monitor_inches: u64 = 13,
+    vbl_last: u64 = 0,
+    vbl_irq: bool = false,
+    // Grand Central interrupt controller (0xF3000020..2F)
+    gc_events: u32 = 0,
+    gc_mask: u32 = 0,
+    gc_levels: u32 = 0,
+    gc_prev_masked: u32 = 0,
+    gc_cpu_irq: bool = false,
+    // Grand Central board ID / Sixty6 (0xF301C000) & 8 KiB NVRAM (0xF301D000 / 0xF301F000)
+    board_id: u32 = 0x30,
+    sixty6_widx: u64 = 0,
+    sixty6_ridx: u64 = 0,
+    sixty6_regs: [u8; 256] = [0; 256],
+    nvram: [u8; 8192] = [0; 8192],
+    nvram_addr: u64 = 0,
+    // DBDMA (16 channels at 0xF3008000..0xF3008FFF)
+    dbdma: Dbdma = Dbdma {},
+    // VIA-CUDA (0xF3016000, stride 0x200)
+    via1_out_b: u64 = 0x38,
+    via1_out_a: u64 = 0,
+    via1_dir_b: u64 = 0,
+    via1_dir_a: u64 = 0,
+    via1_t1c: u64 = 0xffff,
+    via1_t1l: u64 = 0xffff,
+    via1_t2c: u64 = 0xffff,
+    via1_t2l: u64 = 0xffff,
+    via1_sr: u64 = 0,
+    via1_acr: u64 = 0,
+    via1_pcr: u64 = 0,
+    via1_ifr: u64 = 0,
+    via1_ier: u64 = 0,
+    via1_t1_running: bool = false,
+    via1_t2_running: bool = false,
+    via1_last_cycle: u64 = 0,
+    cuda: mac30.Egret = mac30.new_cuda(),
+    adb: macplus.Adb = macplus.Adb {},
+    keys: Vec<u8> = [],
+    key_index: u64 = 0,
+    // Reused & new I/O peripherals
+    mesh: Mesh = Mesh {},
+    scsi_int: macplus.Scsi = macplus.Scsi {},
+    esp: mac30.Esp = mac30.Esp {},
+    scsi_ext: macplus.Scsi = macplus.Scsi {},
+    mace: Mace = new_mace(),
+    scc: macplus.Scc = macplus.new_scc(),
+    swim3: Swim3 = Swim3 {},
+    drive: macplus.Drive = macplus.Drive { media: [], superdrive: true, fast_step: true },
+    // AWACS (0xF3014000)
+    awacs_ctrl: u32 = 0,
+    awacs_codec_ctrl: u32 = 0,
+    awacs_codec_stat: u32 = 0x00402100,
+    awacs_clip: u32 = 0,
+    awacs_bswap: u32 = 0,
+    capture_audio: bool = false,
+    audio: Vec<u8> = [],
+    snd_next_cycle: u64 = 0,
+    // Diagnostics
+    last_io_addr: u32 = 0,
+    io_hits: u64 = 0,
+}
+
+pub fn new_tnt(model: Model, ram_bytes: u64) -> Tnt {
+    let t = Tnt {
+        model,
+        vram: Vec.filled(4194304, 0),
+        cuda: mac30.new_cuda(),
+        scc: macplus.new_scc(),
+    }
+    t.esp.byte_dma = true
+    // Hammerhead registers (stride 0x10, 32-bit BE at 0xF8000000..0xF80007F0):
+    // 0x00 = CPU_ID: byte 0 = 0x39 identifies Hammerhead (TNT 7500/8500/9500)
+    // 0x20 = reg[2]: bit 31 (0x80000000)=Chaos VCI present, bit 30 (0x40000000)=Bandit2 (9500), bit 29=Bandit1
+    t.hh_regs[0x00] = 0x39000000
+    t.hh_regs[0x01] = 0x01000000
+    t.hh_regs[0x02] = 0xa0000000
+    t.hh_regs[0x09] = 0x01000000
+    t.hh_regs[0x0a] = 0x00000000
+    t.hh_regs[0x0b] = 0x00000000
+    // Board ID at 0xF301C000 & 0xF301A000 (bit 19 = 0x00080000 set on 7500, clear on 8500)
+    t.board_id = if model == .PowerMac8500 { 0x21 } else { 0x22 }
+    t.sixty6_regs[0x97] = 0x80
+    // Bandit PCI config space (dev 11: Vendor 0x106B, Device 0x0001, Host Bridge 0x060000)
+    t.bandit_pci[0] = 0x0001106b
+    t.bandit_pci[1] = 0x02800006
+    t.bandit_pci[2] = 0x06000003
+    t.bandit_pci[3] = 0x00002008
+    t.bandit_pci[20] = 0x00000000 // reg 0x50 MAGIC
+    // Grand Central PCI config space (dev 16: Vendor 0x106B, Device 0x0002, Class 0xFF0000)
+    t.gc_pci[0] = 0x0002106b
+    t.gc_pci[1] = 0x02800006
+    t.gc_pci[2] = 0xff000002
+    t.gc_pci[3] = 0x00002008
+    t.gc_pci[4] = 0xf3000000 // BAR0
+    // Chaos VCI PCI config space (dev 11: Vendor 0x106B, Device 0x0003)
+    t.chaos_pci[0] = 0x0003106b
+    t.chaos_pci[1] = 0x02800006
+    t.chaos_pci[2] = 0x06000001
+    t.chaos_pci[3] = 0x00002008
+    // Control display PCI config space (dev 11/13 on Chaos: Vendor 0x106B, Device 0x0003)
+    t.ctrl_pci[0] = 0x0003106b
+    t.ctrl_pci[1] = 0x02800006
+    t.ctrl_pci[2] = 0x03000001
+    t.ctrl_pci[5] = 0xf0000000 // BAR1 (4 KiB Control regs)
+    t.ctrl_pci[6] = 0xf4000000 // BAR2 (64 MiB VRAM aperture)
+    // Default white/black CLUT entries until OF/Mac OS programs RaDACal
+    t.clut[0] = 255; t.clut[1] = 255; t.clut[2] = 255
+    t.clut[0xff * 3] = 0; t.clut[0xff * 3 + 1] = 0; t.clut[0xff * 3 + 2] = 0
+    t.ctrl_regs[20] = 640 // default pitch
+    t.ctrl_regs[21] = 0x000001b8 // mon_sense (0x150): 13" Apple RGB = 6 << 6 = 0x180
+    t.ctrl_regs[22] = 0x00000040 // vram_attr (0x160)
+    t.ctrl_regs[23] = 0x00000001 // mode (0x170)
+    t
+}
+
+pub fn tnt_set_monitor(mut t: Tnt, inches: u64) {
+    t.monitor_inches = if inches == 16 { 16 } else { 13 }
+}
+
+priv fn pci_decode_dev(cfg_addr: u32) -> (u32, u32, u32, u32) {
+    // Returns (bus, dev, func, reg_word_idx)
+    if (cfg_addr & 1) == 0 {
+        // Type 0: one-hot device select in bits 11..31
+        let mask = cfg_addr >> 11
+        let dev: u32 = for i in 0..21 {
+            if ((mask >> i.to_u32()) & 1) != 0 { break 11 + i.to_u32() }
+        } else { 31 }
+        let func = (cfg_addr >> 8) & 7
+        let reg = (cfg_addr >> 2) & 63
+        return (0, dev, func, reg)
+    }
+    let bus = (cfg_addr >> 16) & 0xff
+    let dev = (cfg_addr >> 11) & 31
+    let func = (cfg_addr >> 8) & 7
+    let reg = (cfg_addr >> 2) & 63
+    (bus, dev, func, reg)
+}
+
+priv fn bandit_cfg_read32(t: Tnt) -> u32 {
+    let (bus, dev, func, reg) = pci_decode_dev(t.bandit_cfg_addr)
+    if bus != 0 || func != 0 { return 0xffffffff }
+    if dev == 11 { return t.bandit_pci[reg.to_u64()] }
+    if dev == 16 { return t.gc_pci[reg.to_u64()] }
+    0xffffffff
+}
+
+priv fn bandit_cfg_write32(mut t: Tnt, v: u32) {
+    let (bus, dev, func, reg) = pci_decode_dev(t.bandit_cfg_addr)
+    if bus != 0 || func != 0 { return }
+    let idx = reg.to_u64()
+    if dev == 11 {
+        if idx >= 1 { t.bandit_pci[idx] = v }
+    } else if dev == 16 {
+        if idx == 4 {
+            // BAR0 sizing: 128 KiB (0x20000) memory space
+            if v == 0xffffffff {
+                t.gc_pci[4] = 0xfffe0000
+            } else {
+                t.gc_bar0 = v & 0xfffe0000
+                if t.gc_bar0 == 0 { t.gc_bar0 = 0xf3000000 }
+                t.gc_pci[4] = t.gc_bar0
+            }
+        } else if idx >= 1 {
+            t.gc_pci[idx] = v
+        }
+    }
+}
+
+priv fn chaos_cfg_read32(t: Tnt) -> u32 {
+    let (bus, dev, func, reg) = pci_decode_dev(t.chaos_cfg_addr)
+    if bus != 0 || func != 0 { return 0xffffffff }
+    if dev == 11 { return t.chaos_pci[reg.to_u64()] }
+    if dev == 13 { return t.ctrl_pci[reg.to_u64()] }
+    0xffffffff
+}
+
+priv fn chaos_cfg_write32(mut t: Tnt, v: u32) {
+    let (bus, dev, func, reg) = pci_decode_dev(t.chaos_cfg_addr)
+    if bus != 0 || func != 0 { return }
+    let idx = reg.to_u64()
+    if dev == 11 {
+        if idx >= 1 { t.chaos_pci[idx] = v }
+    } else if dev == 13 {
+        if idx == 5 {
+            if v == 0xffffffff { t.ctrl_pci[5] = 0xfffff000 }
+            else { t.ctrl_reg_base = v & 0xfffff000; t.ctrl_pci[5] = t.ctrl_reg_base }
+        } else if idx == 6 {
+            if v == 0xffffffff { t.ctrl_pci[6] = 0xfc000000 }
+            else { t.ctrl_fb_base = v & 0xfc000000; t.ctrl_pci[6] = t.ctrl_fb_base }
+        } else if idx >= 1 {
+            t.ctrl_pci[idx] = v
+        }
+    }
+}
+
+priv fn tnt_via1_sync(mut t: Tnt, cycles: u64) {
+    let elapsed = (cycles - t.via1_last_cycle) / 32
+    if elapsed == 0 { return }
+    t.via1_last_cycle += elapsed * 32
+    if t.via1_t1_running {
+        if elapsed > t.via1_t1c {
+            t.via1_ifr |= 0x40
+            if (t.via1_acr & 0x40) != 0 {
+                let period = t.via1_t1l + 2
+                let rem = (elapsed - t.via1_t1c - 1) % period
+                t.via1_t1c = t.via1_t1l - rem
+            } else {
+                t.via1_t1c = 0xffff
+                t.via1_t1_running = false
+            }
+        } else {
+            t.via1_t1c -= elapsed
+        }
+    }
+    if t.via1_t2_running {
+        if elapsed > t.via1_t2c {
+            t.via1_ifr |= 0x20
+            t.via1_t2c = 0xffff
+            t.via1_t2_running = false
+        } else {
+            t.via1_t2c -= elapsed
+        }
+    }
+}
+
+priv fn tnt_via1_read(mut t: Tnt, reg: u64, cycles: u64) -> u32 {
+    tnt_via1_sync(mut t, cycles)
+    mac30.egret_sync(mut t.cuda, mut t.via1_sr, mut t.via1_ifr, mut t.adb, mut t.keys, mut t.key_index, cycles)
+    macplus.scc_sync(mut t.scc, cycles)
+    let val: u64 = match reg & 15 {
+        0 => {
+            let inputs = mac30.egret_port_b_inputs(t.cuda)
+            (t.via1_out_b & t.via1_dir_b) | (inputs & (t.via1_dir_b ^ 0xff))
+        },
+        1 | 15 => (t.via1_out_a & t.via1_dir_a) | (0xff & (t.via1_dir_a ^ 0xff)),
+        2 => t.via1_dir_b,
+        3 => t.via1_dir_a,
+        4 => { t.via1_ifr &= 0xbf; t.via1_t1c & 0xff },
+        5 => (t.via1_t1c >> 8) & 0xff,
+        6 => t.via1_t1l & 0xff,
+        7 => (t.via1_t1l >> 8) & 0xff,
+        8 => { t.via1_ifr &= 0xdf; t.via1_t2c & 0xff },
+        9 => (t.via1_t2c >> 8) & 0xff,
+        10 => { t.via1_ifr &= 0xfb; t.via1_sr & 0xff },
+        11 => t.via1_acr,
+        12 => t.via1_pcr,
+        13 => {
+            let active = t.via1_ifr & 0x7f
+            if (active & t.via1_ier) != 0 { active | 0x80 } else { active }
+        },
+        14 => t.via1_ier | 0x80,
+        _ => 0,
+    }
+    (val & 0xff).to_u32()
+}
+
+priv fn tnt_via1_write(mut t: Tnt, reg: u64, v: u32, cycles: u64) {
+    tnt_via1_sync(mut t, cycles)
+    mac30.egret_sync(mut t.cuda, mut t.via1_sr, mut t.via1_ifr, mut t.adb, mut t.keys, mut t.key_index, cycles)
+    macplus.scc_sync(mut t.scc, cycles)
+    let val = (v & 0xff).to_u64()
+    match reg & 15 {
+        0 => {
+            t.via1_out_b = val
+            let pins = (t.via1_out_b & t.via1_dir_b) | (mac30.egret_port_b_inputs(t.cuda) & (255 ^ t.via1_dir_b))
+            mac30.egret_port_b_write(mut t.cuda, pins, t.via1_acr, t.via1_sr, mut t.adb, mut t.keys, mut t.key_index, cycles)
+        },
+        1 | 15 => {
+            if (reg & 15) == 1 { t.via1_ifr &= 255 ^ 3 }
+            t.via1_out_a = val
+        },
+        2 => {
+            t.via1_dir_b = val
+            let pins = (t.via1_out_b & t.via1_dir_b) | (mac30.egret_port_b_inputs(t.cuda) & (255 ^ t.via1_dir_b))
+            mac30.egret_port_b_write(mut t.cuda, pins, t.via1_acr, t.via1_sr, mut t.adb, mut t.keys, mut t.key_index, cycles)
+        },
+        3 => { t.via1_dir_a = val },
+        4 | 6 => { t.via1_t1l = (t.via1_t1l & 0xff00) | val },
+        5 => {
+            t.via1_t1l = (t.via1_t1l & 0xff) | (val << 8)
+            t.via1_t1c = t.via1_t1l
+            t.via1_t1_running = true
+            t.via1_ifr &= 0xbf
+        },
+        7 => {
+            t.via1_t1l = (t.via1_t1l & 0xff) | (val << 8)
+            t.via1_ifr &= 0xbf
+        },
+        8 => { t.via1_t2l = val },
+        9 => {
+            t.via1_t2c = t.via1_t2l | (val << 8)
+            t.via1_t2_running = true
+            t.via1_ifr &= 0xdf
+        },
+        10 => {
+            t.via1_sr = val
+            t.via1_ifr &= 0xfb
+            let pins = (t.via1_out_b & t.via1_dir_b) | (mac30.egret_port_b_inputs(t.cuda) & (255 ^ t.via1_dir_b))
+            mac30.egret_port_b_write(mut t.cuda, pins, t.via1_acr, t.via1_sr, mut t.adb, mut t.keys, mut t.key_index, cycles)
+        },
+        11 => { t.via1_acr = val },
+        12 => { t.via1_pcr = val },
+        13 => { t.via1_ifr &= (val & 0x7f) ^ 0xff },
+        14 => {
+            if (val & 0x80) != 0 { t.via1_ier |= val & 0x7f }
+            else { t.via1_ier &= (val & 0x7f) ^ 0xff }
+        },
+        _ => {},
+    }
+}
+
+priv fn tnt_pump_curio_dma(mut t: Tnt, mut ram: Vec<u8>) {
+    let ch: u64 = 0
+    if (t.dbdma.ch[ch].status & (DBDMA_RUN | DBDMA_ACTIVE)) != (DBDMA_RUN | DBDMA_ACTIVE) {
+        return
+    }
+    loop {
+        let desc = dbdma_fetch(mut t.dbdma, ch, mut ram)
+        if !desc.ready || !t.esp.drq || t.esp.dma_dir == 0 { break }
+        let rem = desc.req_count
+        let moved: u32 = 0
+        if t.esp.dma_dir == 2 && (desc.cmd == DBDMA_CMD_INPUT_MORE || desc.cmd == DBDMA_CMD_INPUT_LAST) {
+            for i in 0..rem.to_u64() {
+                if !t.esp.drq { break }
+                let b = mac30.esp_dma_read(mut t.esp, mut t.scsi_ext, 1)
+                let dst = desc.phy_addr.to_u64() + i
+                if dst < ram.len() { ram[dst] = (b & 255).to_u8() }
+                moved += 1
+            }
+        } else if t.esp.dma_dir == 1 && (desc.cmd == DBDMA_CMD_OUTPUT_MORE || desc.cmd == DBDMA_CMD_OUTPUT_LAST) {
+            for i in 0..rem.to_u64() {
+                if !t.esp.drq { break }
+                let src = desc.phy_addr.to_u64() + i
+                let b: u64 = if src < ram.len() { ram[src].to_u64() } else { 0 }
+                mac30.esp_dma_write(mut t.esp, mut t.scsi_ext, 1, b)
+                moved += 1
+            }
+        } else {
+            break
+        }
+        dbdma_finish(mut t.dbdma, ch, mut ram, desc, rem - moved)
+        if moved == 0 { break }
+    }
+}
+
+pub fn tnt_update_irqs(mut t: Tnt) -> bool {
+    let lvl: u32 = 0
+    if t.dbdma.ch[0].irq { lvl |= GC_IRQ_DMA_53C94 }
+    if t.dbdma.ch[1].irq { lvl |= GC_IRQ_DMA_FLOPPY }
+    if t.dbdma.ch[2].irq { lvl |= GC_IRQ_DMA_ENET_TX }
+    if t.dbdma.ch[3].irq { lvl |= GC_IRQ_DMA_ENET_RX }
+    if t.dbdma.ch[8].irq { lvl |= GC_IRQ_DMA_AUDIO_OUT }
+    if t.dbdma.ch[9].irq { lvl |= GC_IRQ_DMA_AUDIO_IN }
+    if t.dbdma.ch[10].irq { lvl |= GC_IRQ_DMA_MESH }
+    if t.esp.irq { lvl |= GC_IRQ_53C94 }
+    if mesh_irq(t.mesh) { lvl |= GC_IRQ_MESH }
+    if (t.mace.regs[8] & (t.mace.regs[9] ^ 0xff)) != 0 { lvl |= GC_IRQ_MACE }
+    if macplus.scc_irq_active(t.scc) { lvl |= GC_IRQ_SCC_A }
+    if (t.via1_ifr & t.via1_ier & 0x7f) != 0 { lvl |= GC_IRQ_CUDA }
+    if swim3_irq(t.swim3) { lvl |= GC_IRQ_SWIM3 }
+    if t.vbl_irq && (t.ctrl_regs[25] & 0x04) != 0 { lvl |= GC_IRQ_CONTROL_VBL }
+    // Rising edge latches into gc_events; active levels also visible in gc_levels.
+    let rising = lvl & (t.gc_levels ^ 0xffffffff)
+    t.gc_events |= rising
+    t.gc_levels = lvl
+    if (t.gc_mask & 0x80000000) != 0 {
+        // Grand Central Mode 1 (Mac OS Nanokernel): CPU IRQ triggers on any change in masked levels,
+        // and is acknowledged/deasserted by writing bit 31 (0x80000000) to CLEAR (0x28).
+        let masked = t.gc_levels & t.gc_mask & 0x7fffffff
+        if masked != t.gc_prev_masked {
+            t.gc_prev_masked = masked
+            t.gc_cpu_irq = true
+        }
+        return t.gc_cpu_irq
+    }
+    ((t.gc_events | t.gc_levels) & t.gc_mask & 0x7fffffff) != 0
+}
+
+priv fn tnt_sound_tick(mut t: Tnt, mut ram: Vec<u8>, cycles: u64) {
+    // Drain DBDMA channel 8 (AWACS Audio Out) and channel 9 (AWACS Audio In) descriptors
+    // so startup chime, system audio, and Sound Manager input probes complete cleanly.
+    let out_active = (t.dbdma.ch[8].status & (DBDMA_RUN | DBDMA_ACTIVE)) == (DBDMA_RUN | DBDMA_ACTIVE)
+    let in_active = (t.dbdma.ch[9].status & (DBDMA_RUN | DBDMA_ACTIVE)) == (DBDMA_RUN | DBDMA_ACTIVE)
+    if !out_active && !in_active {
+        return
+    }
+    if cycles < t.snd_next_cycle { return }
+    t.snd_next_cycle = cycles + 262144
+    if out_active {
+        let desc = dbdma_fetch(mut t.dbdma, 8, mut ram)
+        if desc.ready {
+            if desc.cmd == DBDMA_CMD_OUTPUT_MORE || desc.cmd == DBDMA_CMD_OUTPUT_LAST {
+                if t.capture_audio && desc.req_count >= 4 {
+                    let frames = desc.req_count.to_u64() / 4
+                    let step: u64 = 2 // 44.1 kHz -> 22.05 kHz
+                    let f: u64 = 0
+                    while f < frames && t.audio.len() < 32768 {
+                        let off = desc.phy_addr.to_u64() + f * 4
+                        if off + 3 < ram.len() {
+                            let s_l = ((ram[off].to_u32() << 8) | ram[off + 1].to_u32())
+                            let s_r = ((ram[off + 2].to_u32() << 8) | ram[off + 3].to_u32())
+                            let il: i64 = if (s_l & 0x8000) != 0 { s_l.to_i64() - 65536 } else { s_l.to_i64() }
+                            let ir: i64 = if (s_r & 0x8000) != 0 { s_r.to_i64() - 65536 } else { s_r.to_i64() }
+                            let mono = ((il + ir) / 512) + 128
+                            let clamped = if mono < 0 { 0 } else if mono > 255 { 255 } else { mono }
+                            t.audio.push(clamped.to_u8())
+                        }
+                        f += step
+                    }
+                }
+                dbdma_finish(mut t.dbdma, 8, mut ram, desc, 0)
+                // Advance immediately through any trailing STOP/NOP descriptor so ACTIVE clears cleanly.
+                let _ = dbdma_fetch(mut t.dbdma, 8, mut ram)
+            } else {
+                dbdma_finish(mut t.dbdma, 8, mut ram, desc, 0)
+            }
+        }
+    }
+    if in_active {
+        let desc = dbdma_fetch(mut t.dbdma, 9, mut ram)
+        if desc.ready {
+            if desc.cmd == DBDMA_CMD_INPUT_MORE || desc.cmd == DBDMA_CMD_INPUT_LAST {
+                let base = desc.phy_addr.to_u64()
+                let n = desc.req_count.to_u64()
+                if base + n <= ram.len() {
+                    for i in 0..n { ram[base + i] = 0 }
+                }
+                dbdma_finish(mut t.dbdma, 9, mut ram, desc, 0)
+                let _ = dbdma_fetch(mut t.dbdma, 9, mut ram)
+            } else {
+                dbdma_finish(mut t.dbdma, 9, mut ram, desc, 0)
+            }
+        }
+    }
+}
+
+priv fn tnt_pump_mace_tx(mut t: Tnt, mut ram: Vec<u8>) {
+    if (t.dbdma.ch[2].status & (DBDMA_RUN | DBDMA_ACTIVE)) != (DBDMA_RUN | DBDMA_ACTIVE) {
+        return
+    }
+    let pkt: Vec<u8> = []
+    for _ in 0..32 {
+        let desc = dbdma_fetch(mut t.dbdma, 2, mut ram)
+        if !desc.ready { break }
+        if desc.cmd == DBDMA_CMD_OUTPUT_MORE || desc.cmd == DBDMA_CMD_OUTPUT_LAST {
+            let n = desc.req_count.to_u64()
+            for i in 0..n {
+                let src = desc.phy_addr.to_u64() + i
+                if pkt.len() < 1518 {
+                    pkt.push(if src < ram.len() { ram[src] } else { 0 })
+                }
+            }
+            dbdma_finish(mut t.dbdma, 2, mut ram, desc, 0)
+            if desc.cmd == DBDMA_CMD_OUTPUT_LAST {
+                if pkt.len() >= 14 && pkt.len() <= 1518 && t.mace.tx_queue.len() < 64 {
+                    t.mace.tx_queue.push(move pkt)
+                    t.mace.tx_packets += 1
+                    pkt = []
+                } else {
+                    pkt.clear()
+                }
+                t.mace.regs[8] |= 0x01 // XMTINT
+                let _ = dbdma_fetch(mut t.dbdma, 2, mut ram)
+                break
+            }
+        } else {
+            dbdma_finish(mut t.dbdma, 2, mut ram, desc, 0)
+            break
+        }
+    }
+}
+
+pub fn tnt_deliver_mace_rx(mut t: Tnt, mut ram: Vec<u8>) {
+    if t.mace.rx_pending.is_empty() { return }
+    if (t.mace.regs[13] & 0x02) == 0 { return } // MACCC ENRCV
+    if (t.dbdma.ch[3].status & (DBDMA_RUN | DBDMA_ACTIVE)) != (DBDMA_RUN | DBDMA_ACTIVE) {
+        return
+    }
+    let delivered: u64 = 0
+    while delivered < t.mace.rx_pending.len() {
+        let frame = t.mace.rx_pending[delivered].view_of()
+        if !mace_accept_frame(t.mace, frame) {
+            delivered += 1
+            continue
+        }
+        let desc = dbdma_fetch(mut t.dbdma, 3, mut ram)
+        if !desc.ready || (desc.cmd != DBDMA_CMD_INPUT_MORE && desc.cmd != DBDMA_CMD_INPUT_LAST) {
+            break
+        }
+        let raw_len: u64 = if frame.len() < 60 { 60 } else if frame.len() > 1514 { 1514 } else { frame.len() }
+        let frame_fcs_len = raw_len + 4
+        let total = frame_fcs_len + 4 // frame + 4-byte FCS + 4-byte MACE RFS status
+        let cap = desc.req_count.to_u64()
+        let write_n = if total < cap { total } else { cap }
+        let fcs = mace_crc32(frame, raw_len)
+        for i in 0..write_n {
+            let b: u8 = if i < frame.len() && i < raw_len {
+                frame[i]
+            } else if i < raw_len {
+                0
+            } else if i < frame_fcs_len {
+                let fi = (i - raw_len).to_u32()
+                ((fcs >> (fi * 8)) & 0xff).to_u8()
+            } else if i == frame_fcs_len {
+                (frame_fcs_len & 0xff).to_u8() // RFS0: receive byte count lo
+            } else if i == frame_fcs_len + 1 {
+                ((frame_fcs_len >> 8) & 0x0f).to_u8() // RFS1: count hi, no error
+            } else {
+                0 // RFS2 / RFS3
+            }
+            let dst = desc.phy_addr.to_u64() + i
+            if dst < ram.len() { ram[dst] = b }
+        }
+        dbdma_finish(mut t.dbdma, 3, mut ram, desc, desc.req_count - write_n.to_u32())
+        t.mace.regs[8] |= 0x02 // RCVINT
+        t.mace.rx_packets += 1
+        delivered += 1
+    }
+    if delivered > 0 {
+        let rest: Vec<Vec<u8>> = []
+        for i in delivered..t.mace.rx_pending.len() {
+            let copy: Vec<u8> = Vec.with_capacity(t.mace.rx_pending[i].len())
+            for j in 0..t.mace.rx_pending[i].len() { copy.push(t.mace.rx_pending[i][j]) }
+            rest.push(move copy)
+        }
+        t.mace.rx_pending = move rest
+    }
+}
+
+pub fn tnt_sync(mut t: Tnt, mut ram: Vec<u8>, cycles: u64) -> bool {
+    tnt_via1_sync(mut t, cycles)
+    mac30.egret_sync(mut t.cuda, mut t.via1_sr, mut t.via1_ifr, mut t.adb, mut t.keys, mut t.key_index, cycles)
+    macplus.scc_sync(mut t.scc, cycles)
+    tnt_sound_tick(mut t, mut ram, cycles)
+    swim3_tick_dbdma(mut t.swim3, mut t.drive, mut t.dbdma, mut ram, cycles)
+    tnt_pump_mace_tx(mut t, mut ram)
+    tnt_deliver_mace_rx(mut t, mut ram)
+    if cycles >= t.vbl_last + 250000 {
+        t.vbl_last = cycles
+        t.vbl_irq = true
+    } else if !t.vbl_irq && (cycles & 0x3ff) == 0 {
+        t.sixty6_regs[0x97] |= 0x80
+    }
+    tnt_pump_curio_dma(mut t, mut ram)
+    tnt_update_irqs(mut t)
+}
+
+priv fn tnt_control_read32(t: Tnt, off: u32, cycles: u64) -> u32 {
+    let idx = ((off >> 4) & 63).to_u64()
+    if idx == 0 {
+        // Vertical line counter (0..vperiod in half-lines)
+        let vp = if t.ctrl_regs[7] > 16 { t.ctrl_regs[7].to_u64() } else { 1050 }
+        return ((cycles / 256) % vp).to_u32()
+    }
+    if idx == 21 {
+        // Control mon_sense (0x150): bits 0..2 = output drive values, bits 3..5 = output disable (1=float),
+        // bits 6..8 = sensed monitor pins (13" 640x480 = 6, 16" 832x624 = extended sense 0x2D).
+        let w = t.ctrl_regs[21]
+        let driven_low = ((w >> 3) ^ 7) & (w ^ 7) & 7
+        let sensed: u32 = if t.monitor_inches == 16 {
+            let r: u32 = 7
+            if (driven_low & 4) != 0 { r &= 2 }
+            if (driven_low & 2) != 0 { r &= 5 }
+            if (driven_low & 1) != 0 { r &= 2 }
+            r
+        } else {
+            6 & (driven_low ^ 7)
+        }
+        return (w & 0xfffffe3f) | (sensed << 6)
+    }
+    if idx == 25 {
+        // int_enable (0x190): bit 2 (0x04) = VBL interrupt enable
+        return t.ctrl_regs[25] & 0x0f
+    }
+    if idx == 26 {
+        // int_status (0x1A0): bit 2 (0x04) = VBL pending
+        let vbl: u32 = if t.vbl_irq { 0x04 } else { 0 }
+        return vbl
+    }
+    t.ctrl_regs[idx]
+}
+
+priv fn tnt_control_write32(mut t: Tnt, off: u32, v: u32) {
+    let idx = ((off >> 4) & 63).to_u64()
+    if idx == 25 {
+        t.ctrl_regs[25] = v & 0x07
+        if (v & 0x08) != 0 || (v & 0x02) != 0 {
+            t.vbl_irq = false
+        }
+        return
+    }
+    t.ctrl_regs[idx] = v
+}
+
+priv fn tnt_radacal_read8(mut t: Tnt, off: u32) -> u32 {
+    match off & 0x30 {
+        0x00 => (t.rad_addr & 0xff).to_u32(),
+        0x10 => {
+            let i = (t.rad_addr & 0xff) * 3 + t.rad_comp
+            let v = if i < 768 { t.clut[i].to_u32() } else { 0 }
+            t.rad_comp += 1
+            if t.rad_comp >= 3 { t.rad_comp = 0; t.rad_addr = (t.rad_addr + 1) & 0xff }
+            v
+        },
+        0x20 => {
+            let idx = t.rad_addr & 63
+            t.rad_regs[idx].to_u32()
+        },
+        _ => 0,
+    }
+}
+
+priv fn tnt_radacal_write8(mut t: Tnt, off: u32, v: u32) {
+    let b = (v & 0xff).to_u8()
+    match off & 0x30 {
+        0x00 => { t.rad_addr = (v & 0xff).to_u64(); t.rad_comp = 0 },
+        0x10 => {
+            let i = (t.rad_addr & 0xff) * 3 + t.rad_comp
+            if i < 768 { t.clut[i] = b }
+            t.rad_comp += 1
+            if t.rad_comp >= 3 { t.rad_comp = 0; t.rad_addr = (t.rad_addr + 1) & 0xff }
+        },
+        0x20 => {
+            let idx = t.rad_addr & 63
+            t.rad_regs[idx] = b
+        },
+        _ => {},
+    }
+}
+
+priv fn tnt_gc_read8(mut t: Tnt, off: u32, cycles: u64) -> u32 {
+    if (off >= 0x20 && off < 0x30) || (off >= 0x8000 && off < 0x9000) || (off >= 0x14000 && off < 0x15000) || (off >= 0x1d000 && off < 0x1e000) {
+        let w = tnt_gc_read32_le(t, off & 0xfffffffc)
+        return (w >> ((off & 3) * 8)) & 0xff
+    }
+    if off >= 0x10000 && off < 0x11000 {
+        // 0xF3010000: Curio 53C94 external SCSI controller
+        return (mac30.esp_read(mut t.esp, ((off - 0x10000) >> 4).to_u64(), t.scsi_ext) & 0xff).to_u32()
+    }
+    if off >= 0x11000 && off < 0x12000 {
+        return mace_reg_read(mut t.mace, ((off - 0x11000) >> 4).to_u64())
+    }
+    if off >= 0x12000 && off < 0x13000 {
+        return (macplus.scc_access(mut t.scc, (off & 7).to_u64(), false, 0) & 0xff).to_u32()
+    }
+    if off >= 0x13000 && off < 0x14000 {
+        // Grand Central ESCC (mac-io compatible register layout: ch B=0x00/0x10, ch A=0x20/0x30)
+        let scc_off: u64 = match off & 0x3f {
+            0x00 => 0, // B ctrl
+            0x10 => 4, // B data
+            0x20 => 2, // A ctrl
+            0x30 => 6, // A data
+            _ => (off & 7).to_u64(),
+        }
+        return (macplus.scc_access(mut t.scc, scc_off, false, 0) & 0xff).to_u32()
+    }
+    if off >= 0x15000 && off < 0x16000 {
+        return swim3_reg_read(mut t.swim3, t.drive, ((off - 0x15000) >> 4).to_u64(), cycles)
+    }
+    if off >= 0x16000 && off < 0x18000 {
+        return tnt_via1_read(mut t, ((off - 0x16000) >> 9).to_u64(), cycles)
+    }
+    if off >= 0x18000 && off < 0x19000 {
+        // 0xF3018000: Apple MESH internal Fast SCSI-2 controller
+        return mesh_read8(mut t.mesh, mut t.scsi_int, off - 0x18000)
+    }
+    if off >= 0x19000 && off < 0x1a000 {
+        return mace_prom_read(t.mace, (off - 0x19000) >> 4)
+    }
+    if off >= 0x1a000 && off < 0x1b000 {
+        // Grand Central 0xF301A000 machine ID (BE u32: bit 19 = 0x00080000 -> byte[1]=0x08 on 7500, 0x00 on 8500)
+        if (off & 3) == 1 && t.model == .PowerMac7500 { return 0x08 }
+        return 0
+    }
+    if off >= 0x1b000 && off < 0x1c000 {
+        return tnt_radacal_read8(mut t, off - 0x1b000)
+    }
+    if off >= 0x1c000 && off < 0x1d000 {
+        let sub = off & 0xff
+        if sub == 0x20 {
+            return t.sixty6_regs[t.sixty6_widx & 255].to_u32()
+        } else if sub == 0x60 {
+            let idx = t.sixty6_ridx & 255
+            let v = t.sixty6_regs[idx].to_u32()
+            return if idx == 0x97 { v | 0x80 } else { v }
+        }
+        return t.board_id
+    }
+    if off >= 0x1f000 && off < 0x20000 {
+        return t.nvram[t.nvram_addr & 8191].to_u32()
+    }
+    0
+}
+
+priv fn tnt_gc_write8(mut t: Tnt, mut ram: Vec<u8>, off: u32, v: u32, cycles: u64) {
+    if off >= 0x10000 && off < 0x11000 {
+        // 0xF3010000: Curio 53C94 external SCSI controller
+        let reg = ((off - 0x10000) >> 4).to_u64()
+        mac30.esp_write(mut t.esp, reg, (v & 0xff).to_u64(), mut t.scsi_ext)
+        tnt_pump_curio_dma(mut t, mut ram)
+        return
+    }
+    if off >= 0x11000 && off < 0x12000 {
+        mace_reg_write(mut t.mace, ((off - 0x11000) >> 4).to_u64(), v)
+        return
+    }
+    if off >= 0x12000 && off < 0x13000 {
+        let _ = macplus.scc_access(mut t.scc, (off & 7).to_u64(), true, (v & 0xff).to_u64())
+        macplus.scc_sync(mut t.scc, cycles)
+        return
+    }
+    if off >= 0x13000 && off < 0x14000 {
+        let reg = off & 0x3f
+        let scc_off: u64 = match reg {
+            0x00 => 0,
+            0x10 => 4,
+            0x20 => 2,
+            0x30 => 6,
+            _ => (off & 7).to_u64(),
+        }
+        let _ = macplus.scc_access(mut t.scc, scc_off, true, (v & 0xff).to_u64())
+        macplus.scc_sync(mut t.scc, cycles)
+        return
+    }
+    if off >= 0x15000 && off < 0x16000 {
+        swim3_reg_write(mut t.swim3, mut t.drive, ((off - 0x15000) >> 4).to_u64(), v, cycles)
+        return
+    }
+    if off >= 0x16000 && off < 0x18000 {
+        tnt_via1_write(mut t, ((off - 0x16000) >> 9).to_u64(), v, cycles)
+        return
+    }
+    if off >= 0x18000 && off < 0x19000 {
+        // 0xF3018000: Apple MESH internal Fast SCSI-2 controller
+        mesh_write8(mut t.mesh, mut t.scsi_int, mut t.dbdma, mut ram, off - 0x18000, v)
+        return
+    }
+    if off >= 0x1b000 && off < 0x1c000 {
+        tnt_radacal_write8(mut t, off - 0x1b000, v)
+        return
+    }
+    if off >= 0x1c000 && off < 0x1d000 {
+        let sub = off & 0xff
+        if sub == 0x30 { t.sixty6_widx = (v & 0xff).to_u64() }
+        else if sub == 0x20 { t.sixty6_regs[t.sixty6_widx & 255] = (v & 0xff).to_u8() }
+        else if sub == 0x70 { t.sixty6_ridx = (v & 0xff).to_u64() }
+        return
+    }
+    if off >= 0x1d000 && off < 0x1e000 {
+        // NVRAM address page register (32-bit LE at 0x1D000; 8 KiB = 256 32-byte pages in byte 0).
+        // Ignore high-byte lanes (off & 3 != 0) so 16-bit LE writes (sthbrx) don't clobber page with 0.
+        if (off & 3) == 0 {
+            t.nvram_addr = ((v & 0xff).to_u64() << 5) | (t.nvram_addr & 31)
+        }
+        return
+    }
+    if off >= 0x1f000 && off < 0x20000 {
+        let sub = ((off - 0x1f000) >> 4) & 31
+        let idx = (t.nvram_addr & 0x1fe0) | sub.to_u64()
+        t.nvram[idx & 8191] = (v & 0xff).to_u8()
+        return
+    }
+}
+
+priv fn tnt_gc_read32_le(t: Tnt, off: u32) -> u32 {
+    if off >= 0x20 && off < 0x30 {
+        return match off & 0x0c {
+            0x00 => t.gc_events | t.gc_levels,
+            0x04 => t.gc_mask,
+            0x08 => 0,
+            0x0c => t.gc_levels,
+            _ => 0,
+        }
+    }
+    if off >= 0x8000 && off < 0x9000 {
+        let v = dbdma_read32(t.dbdma, off - 0x8000)
+        // Grand Central DBDMA ch 0 (Curio 53C94) wires S5 (bit 5, 0x20) to Curio DREQ.
+        if off == 0x8004 {
+            return if t.esp.drq { v | 0x20 } else { v & 0xffffffdf }
+        }
+        return v
+    }
+    if off >= 0x14000 && off < 0x15000 {
+        return match off & 0xff {
+            0x00 => t.awacs_ctrl,
+            0x10 => t.awacs_codec_ctrl,
+            0x20 => t.awacs_codec_stat,
+            0x30 => t.awacs_clip,
+            0x40 => t.awacs_bswap,
+            _ => 0,
+        }
+    }
+    if off >= 0x1d000 && off < 0x1e000 {
+        return ((t.nvram_addr >> 5) & 0x3ff).to_u32()
+    }
+    0
+}
+
+priv fn tnt_gc_write32_le(mut t: Tnt, mut ram: Vec<u8>, off: u32, v: u32) {
+    if off >= 0x20 && off < 0x30 {
+        match off & 0x0c {
+            0x04 => {
+                t.gc_mask = v
+                if (v & 0x80000000) != 0 {
+                    let masked = t.gc_levels & v & 0x7fffffff
+                    if masked != t.gc_prev_masked {
+                        t.gc_prev_masked = masked
+                        t.gc_cpu_irq = true
+                    }
+                }
+            },
+            0x08 => {
+                if (v & 0x80000000) != 0 {
+                    t.gc_cpu_irq = false
+                }
+                t.gc_events &= (v & 0x7fffffff) ^ 0xffffffff
+                // DBDMA channel interrupts are acknowledged via Grand Central CLEAR (bits 0..10).
+                for ch_i in 0..11 {
+                    if ((v >> ch_i.to_u32()) & 1) != 0 {
+                        t.dbdma.ch[ch_i].irq = false
+                    }
+                }
+            },
+            _ => {},
+        }
+        return
+    }
+    if off >= 0x8000 && off < 0x9000 {
+        let ch = (off - 0x8000) >> 8
+        dbdma_write32(mut t.dbdma, off - 0x8000, v)
+        if ch == 0 {
+            tnt_pump_curio_dma(mut t, mut ram)
+        } else if ch == 2 {
+            tnt_pump_mace_tx(mut t, mut ram)
+        } else if ch == 3 {
+            tnt_deliver_mace_rx(mut t, mut ram)
+        } else if ch == 10 {
+            mesh_pump_dma(mut t.mesh, mut t.scsi_int, mut t.dbdma, mut ram)
+        } else {
+            let _ = dbdma_fetch(mut t.dbdma, (ch & 15).to_u64(), mut ram)
+        }
+        return
+    }
+    if off >= 0x14000 && off < 0x15000 {
+        match off & 0xff {
+            0x00 => { t.awacs_ctrl = v },
+            0x10 => { t.awacs_codec_ctrl = v & 0xfeffffff }, // busy bit self-clears
+            0x20 => {}, // CODEC_STAT is read-only (VALID | Rev 2 | ManfID 1)
+            0x30 => { t.awacs_clip = v },
+            0x40 => { t.awacs_bswap = v },
+            _ => {},
+        }
+        return
+    }
+    if off >= 0x1d000 && off < 0x1e000 {
+        t.nvram_addr = ((v & 0x3ff).to_u64()) << 5
+        return
+    }
+}
+
+pub fn tnt_read8(mut t: Tnt, pa: u32, cycles: u64) -> u32 {
+    t.io_hits += 1
+    t.last_io_addr = pa
+    // Control VRAM aperture (4 MiB linear VRAM mirrored across 64 MiB BAR2, including +0x800000)
+    if pa >= t.ctrl_fb_base && pa < t.ctrl_fb_base + 0x04000000 {
+        let voff = ((pa - t.ctrl_fb_base) & 0x003fffff).to_u64()
+        if voff < t.vram.len() { return t.vram[voff].to_u32() }
+        return 0
+    }
+    // Hammerhead (0xF8000000..0xF80007FF, stride 0x10)
+    if pa >= 0xf8000000 && pa < 0xf8001000 {
+        let w = t.hh_regs[((pa >> 4) & 127).to_u64()]
+        let sh = (3 - (pa & 3)) * 8
+        return (w >> sh) & 0xff
+    }
+    // Bandit CONFIG_DATA (0xF2C00000)
+    if pa >= 0xf2c00000 && pa < 0xf2c00008 {
+        let w = bandit_cfg_read32(t)
+        let sh = (pa & 3) * 8
+        return (w >> sh) & 0xff
+    }
+    // Chaos CONFIG_DATA (0xF0C00000)
+    if pa >= 0xf0c00000 && pa < 0xf0c00008 {
+        let w = chaos_cfg_read32(t)
+        let sh = (pa & 3) * 8
+        return (w >> sh) & 0xff
+    }
+    // Grand Central I/O ASIC (default 0xF3000000, 128 KiB)
+    if pa >= t.gc_bar0 && pa < t.gc_bar0 + 0x20000 {
+        let off = pa - t.gc_bar0
+        if off >= 0x1f000 {
+            let sub = ((off - 0x1f000) >> 4) & 31
+            let idx = (t.nvram_addr & 0x1fe0) | sub.to_u64()
+            return t.nvram[idx & 8191].to_u32()
+        }
+        return tnt_gc_read8(mut t, off, cycles)
+    }
+    // Control display registers (default 0xF0000000, 4 KiB)
+    if pa >= t.ctrl_reg_base && pa < t.ctrl_reg_base + 0x1000 {
+        let w = tnt_control_read32(t, pa - t.ctrl_reg_base, cycles)
+        let sh = (3 - (pa & 3)) * 8
+        return (w >> sh) & 0xff
+    }
+    0
+}
+
+pub fn tnt_read16(mut t: Tnt, pa: u32, cycles: u64) -> u32 {
+    t.io_hits += 1
+    t.last_io_addr = pa
+    if pa >= t.ctrl_fb_base && pa < t.ctrl_fb_base + 0x04000000 {
+        let voff = ((pa - t.ctrl_fb_base) & 0x003fffff).to_u64()
+        if voff + 1 < t.vram.len() {
+            return (t.vram[voff].to_u32() << 8) | t.vram[voff + 1].to_u32()
+        }
+        return 0
+    }
+    if pa >= 0xf2c00000 && pa < 0xf2c00008 {
+        let w = bandit_cfg_read32(t)
+        let sh = (pa & 2) * 8
+        let le = (w >> sh) & 0xffff
+        return ((le & 0xff) << 8) | ((le >> 8) & 0xff)
+    }
+    if pa >= 0xf0c00000 && pa < 0xf0c00008 {
+        let w = chaos_cfg_read32(t)
+        let sh = (pa & 2) * 8
+        let le = (w >> sh) & 0xffff
+        return ((le & 0xff) << 8) | ((le >> 8) & 0xff)
+    }
+    (tnt_read8(mut t, pa, cycles) << 8) | tnt_read8(mut t, pa + 1, cycles)
+}
+
+pub fn tnt_read32(mut t: Tnt, pa: u32, cycles: u64) -> u32 {
+    t.io_hits += 1
+    t.last_io_addr = pa
+    if pa >= t.ctrl_fb_base && pa < t.ctrl_fb_base + 0x04000000 {
+        let voff = ((pa - t.ctrl_fb_base) & 0x003fffff).to_u64()
+        if voff + 3 < t.vram.len() {
+            return (t.vram[voff].to_u32() << 24)
+                | (t.vram[voff + 1].to_u32() << 16)
+                | (t.vram[voff + 2].to_u32() << 8)
+                | t.vram[voff + 3].to_u32()
+        }
+        return 0
+    }
+    if pa >= 0xf8000000 && pa < 0xf8001000 {
+        return t.hh_regs[((pa >> 4) & 127).to_u64()]
+    }
+    if pa == 0xf2800000 {
+        return std.u32.swap_bytes(t.bandit_cfg_addr)
+    }
+    if pa >= 0xf2c00000 && pa < 0xf2c00008 {
+        return std.u32.swap_bytes(bandit_cfg_read32(t))
+    }
+    if pa == 0xf0800000 {
+        return std.u32.swap_bytes(t.chaos_cfg_addr)
+    }
+    if pa >= 0xf0c00000 && pa < 0xf0c00008 {
+        return std.u32.swap_bytes(chaos_cfg_read32(t))
+    }
+    if pa >= t.gc_bar0 && pa < t.gc_bar0 + 0x20000 {
+        let off = pa - t.gc_bar0
+        if (off >= 0x20 && off < 0x30) || (off >= 0x8000 && off < 0x9000) || (off >= 0x14000 && off < 0x15000) || (off >= 0x1d000 && off < 0x1e000) {
+            return std.u32.swap_bytes(tnt_gc_read32_le(t, off))
+        }
+    }
+    if pa >= t.ctrl_reg_base && pa < t.ctrl_reg_base + 0x1000 {
+        let v = tnt_control_read32(t, pa - t.ctrl_reg_base, cycles)
+        return std.u32.swap_bytes(v)
+    }
+    let b0 = tnt_read8(mut t, pa, cycles)
+    let b1 = tnt_read8(mut t, pa + 1, cycles)
+    let b2 = tnt_read8(mut t, pa + 2, cycles)
+    let b3 = tnt_read8(mut t, pa + 3, cycles)
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+pub fn tnt_write8(mut t: Tnt, mut ram: Vec<u8>, pa: u32, v: u32, cycles: u64) {
+    t.io_hits += 1
+    t.last_io_addr = pa
+    if pa >= t.ctrl_fb_base && pa < t.ctrl_fb_base + 0x04000000 {
+        let voff = ((pa - t.ctrl_fb_base) & 0x003fffff).to_u64()
+        if voff < t.vram.len() { t.vram[voff] = (v & 0xff).to_u8() }
+        return
+    }
+    if pa >= 0xf8000000 && pa < 0xf8001000 {
+        let idx = ((pa >> 4) & 127).to_u64()
+        if idx != 0 {
+            let sh = (3 - (pa & 3)) * 8
+            let mask = (0xff << sh) ^ 0xffffffff
+            t.hh_regs[idx] = (t.hh_regs[idx] & mask) | ((v & 0xff) << sh)
+        }
+        return
+    }
+    if pa >= 0xf2c00000 && pa < 0xf2c00008 {
+        let sh = (pa & 3) * 8
+        let mask = (0xff << sh) ^ 0xffffffff
+        let cur = bandit_cfg_read32(t)
+        bandit_cfg_write32(mut t, (cur & mask) | ((v & 0xff) << sh))
+        return
+    }
+    if pa >= 0xf0c00000 && pa < 0xf0c00008 {
+        let sh = (pa & 3) * 8
+        let mask = (0xff << sh) ^ 0xffffffff
+        let cur = chaos_cfg_read32(t)
+        chaos_cfg_write32(mut t, (cur & mask) | ((v & 0xff) << sh))
+        return
+    }
+    if pa >= t.gc_bar0 && pa < t.gc_bar0 + 0x20000 {
+        tnt_gc_write8(mut t, mut ram, pa - t.gc_bar0, v, cycles)
+        return
+    }
+}
+
+pub fn tnt_write16(mut t: Tnt, mut ram: Vec<u8>, pa: u32, v: u32, cycles: u64) {
+    t.io_hits += 1
+    t.last_io_addr = pa
+    if pa >= t.ctrl_fb_base && pa < t.ctrl_fb_base + 0x04000000 {
+        let voff = ((pa - t.ctrl_fb_base) & 0x003fffff).to_u64()
+        if voff + 1 < t.vram.len() {
+            t.vram[voff] = ((v >> 8) & 0xff).to_u8()
+            t.vram[voff + 1] = (v & 0xff).to_u8()
+        }
+        return
+    }
+    if pa >= 0xf2c00000 && pa < 0xf2c00008 {
+        let le = ((v & 0xff) << 8) | ((v >> 8) & 0xff)
+        let sh = (pa & 2) * 8
+        let mask = (0xffff << sh) ^ 0xffffffff
+        let cur = bandit_cfg_read32(t)
+        bandit_cfg_write32(mut t, (cur & mask) | (le << sh))
+        return
+    }
+    if pa >= 0xf0c00000 && pa < 0xf0c00008 {
+        let le = ((v & 0xff) << 8) | ((v >> 8) & 0xff)
+        let sh = (pa & 2) * 8
+        let mask = (0xffff << sh) ^ 0xffffffff
+        let cur = chaos_cfg_read32(t)
+        chaos_cfg_write32(mut t, (cur & mask) | (le << sh))
+        return
+    }
+    tnt_write8(mut t, mut ram, pa, (v >> 8) & 0xff, cycles)
+    tnt_write8(mut t, mut ram, pa + 1, v & 0xff, cycles)
+}
+
+pub fn tnt_write32(mut t: Tnt, mut ram: Vec<u8>, pa: u32, v: u32, cycles: u64) {
+    t.io_hits += 1
+    t.last_io_addr = pa
+    if pa >= t.ctrl_fb_base && pa < t.ctrl_fb_base + 0x04000000 {
+        let voff = ((pa - t.ctrl_fb_base) & 0x003fffff).to_u64()
+        if voff + 3 < t.vram.len() {
+            t.vram[voff] = ((v >> 24) & 0xff).to_u8()
+            t.vram[voff + 1] = ((v >> 16) & 0xff).to_u8()
+            t.vram[voff + 2] = ((v >> 8) & 0xff).to_u8()
+            t.vram[voff + 3] = (v & 0xff).to_u8()
+        }
+        return
+    }
+    if pa >= 0xf8000000 && pa < 0xf8001000 {
+        let idx = ((pa >> 4) & 127).to_u64()
+        if idx != 0 { t.hh_regs[idx] = v }
+        return
+    }
+    if pa == 0xf2800000 {
+        t.bandit_cfg_addr = std.u32.swap_bytes(v)
+        return
+    }
+    if pa >= 0xf2c00000 && pa < 0xf2c00008 {
+        bandit_cfg_write32(mut t, std.u32.swap_bytes(v))
+        return
+    }
+    if pa == 0xf0800000 {
+        t.chaos_cfg_addr = std.u32.swap_bytes(v)
+        return
+    }
+    if pa >= 0xf0c00000 && pa < 0xf0c00008 {
+        chaos_cfg_write32(mut t, std.u32.swap_bytes(v))
+        return
+    }
+    if pa >= t.gc_bar0 && pa < t.gc_bar0 + 0x20000 {
+        let off = pa - t.gc_bar0
+        if (off >= 0x20 && off < 0x30) || (off >= 0x8000 && off < 0x9000) || (off >= 0x14000 && off < 0x15000) || (off >= 0x1d000 && off < 0x1e000) {
+            tnt_gc_write32_le(mut t, mut ram, off, std.u32.swap_bytes(v))
+            return
+        }
+    }
+    if pa >= t.ctrl_reg_base && pa < t.ctrl_reg_base + 0x1000 {
+        let le = std.u32.swap_bytes(v)
+        tnt_control_write32(mut t, pa - t.ctrl_reg_base, le)
+        return
+    }
+    tnt_write8(mut t, mut ram, pa, (v >> 24) & 0xff, cycles)
+    tnt_write8(mut t, mut ram, pa + 1, (v >> 16) & 0xff, cycles)
+    tnt_write8(mut t, mut ram, pa + 2, (v >> 8) & 0xff, cycles)
+    tnt_write8(mut t, mut ram, pa + 3, v & 0xff, cycles)
+}
+
+pub fn tnt_screen_size(t: Tnt) -> (u64, u64) {
+    let cw = if t.ctrl_regs[10] > t.ctrl_regs[11] { ((t.ctrl_regs[10] - t.ctrl_regs[11]) * 2).to_u64() } else { 0 }
+    let ch = if t.ctrl_regs[2] > t.ctrl_regs[3] { ((t.ctrl_regs[2] - t.ctrl_regs[3]) / 2).to_u64() } else { 0 }
+    if cw >= 512 && cw <= 1280 && ch >= 384 && ch <= 1024 {
+        return (cw, ch)
+    }
+    if t.monitor_inches == 16 { (832, 624) } else { (640, 480) }
+}
+
+pub fn tnt_screen_rgba(t: Tnt, mut dst: Vec<u8>) {
+    let (w, h) = tnt_screen_size(t)
+    let need = w * h * 4
+    if dst.len() != need { dst = Vec.filled(need, 255) }
+    // Control VRAM banks: bank 0 = 0x000000, bank 1 = 0x200000.
+    // vram_attr (reg 22): bit 3 (0x08) enables bank 1; when bank 0 (bit 5 = 0x20) is not enabled, base is +0x200000.
+    let bank_off: u64 = if (t.ctrl_regs[22] & 0x08) != 0 && (t.ctrl_regs[22] & 0x20) == 0 { 0x200000 } else { 0 }
+    let base = bank_off + (t.ctrl_regs[19] & 0x001fffff).to_u64() + 16
+    let pitch = t.ctrl_regs[20].to_u64()
+    // RaDACal reg 0x20 bits 1..0 select depth (0=8bpp, 1=16bpp, 2=32bpp); verify against pitch.
+    let rad_d = (t.rad_regs[0x20] & 3).to_u32()
+    let depth: u32 = if rad_d == 2 && pitch >= w * 4 { 2 }
+        else if rad_d == 1 && pitch >= w * 2 { 1 }
+        else if pitch >= w * 4 { 2 }
+        else if pitch >= w * 2 { 1 }
+        else { 0 }
+    let stride = if pitch >= w { pitch } else if depth == 2 { w * 4 } else if depth == 1 { w * 2 } else { w }
+    let di: u64 = 0
+    for y in 0..h {
+        let row = base + y * stride
+        for x in 0..w {
+            if depth == 2 {
+                let p = row + x * 4
+                if p + 3 < t.vram.len() {
+                    dst[di] = t.vram[p + 1]
+                    dst[di + 1] = t.vram[p + 2]
+                    dst[di + 2] = t.vram[p + 3]
+                }
+            } else if depth == 1 {
+                let p = row + x * 2
+                let pix = if p + 1 < t.vram.len() { (t.vram[p].to_u32() << 8) | t.vram[p + 1].to_u32() } else { 0 }
+                let r5 = (pix >> 10) & 31
+                let g5 = (pix >> 5) & 31
+                let b5 = pix & 31
+                dst[di] = ((r5 << 3) | (r5 >> 2)).to_u8()
+                dst[di + 1] = ((g5 << 3) | (g5 >> 2)).to_u8()
+                dst[di + 2] = ((b5 << 3) | (b5 >> 2)).to_u8()
+            } else {
+                let p = row + x
+                let ci = if p < t.vram.len() { t.vram[p].to_u64() * 3 } else { 0 }
+                if ci + 2 < 768 {
+                    dst[di] = t.clut[ci]
+                    dst[di + 1] = t.clut[ci + 1]
+                    dst[di + 2] = t.clut[ci + 2]
+                }
+            }
+            dst[di + 3] = 255
+            di += 4
+        }
+    }
+}
+
+pub fn tnt_screen_ppm(t: Tnt) -> Vec<u8> {
+    let (w, h) = tnt_screen_size(t)
+    let rgba: Vec<u8> = Vec.filled(w * h * 4, 255)
+    tnt_screen_rgba(t, mut rgba)
+    let hdr = "P6\n$w $h\n255\n"
+    let out: Vec<u8> = []
+    out.reserve(hdr.len() + w * h * 3)
+    for i in 0..hdr.len() { out.push(hdr.byte(i)) }
+    let i: u64 = 0
+    while i < rgba.len() {
+        out.push(rgba[i])
+        out.push(rgba[i + 1])
+        out.push(rgba[i + 2])
+        i += 4
+    }
+    move out
+}
+
+pub fn tnt_hard_reset(mut c: Cpu, mut b: Bus) {
+    let model = b.tnt.model
+    let mon = b.tnt.monitor_inches
+    let cap_audio = b.tnt.capture_audio
+    let pram = mac30.egret_save_pram(b.tnt.cuda)
+    let nvram_copy = b.tnt.nvram
+    let scsi_int = move b.tnt.scsi_int
+    let scsi_ext = move b.tnt.scsi_ext
+    let drive = move b.tnt.drive
+    macplus.scsi_reset_bus(mut scsi_int)
+    macplus.scsi_reset_bus(mut scsi_ext)
+    let fresh = new_tnt(model, b.ram_size)
+    fresh.monitor_inches = mon
+    fresh.capture_audio = cap_audio
+    mac30.egret_load_pram(mut fresh.cuda, pram)
+    fresh.nvram = nvram_copy
+    fresh.scsi_int = move scsi_int
+    fresh.scsi_ext = move scsi_ext
+    fresh.drive = move drive
+    b.tnt = move fresh
+    for i in 0..b.ram.len() { b.ram[i] = 0 }
+    b.cycles = 0
+    b.irq_pending = false
+    c = reset_cpu_604(c.pvr)
+}

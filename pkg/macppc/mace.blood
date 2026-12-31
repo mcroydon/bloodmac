@@ -218,7 +218,7 @@ pub fn mace_pump_tx(mut m: Mace, ram: [u8], dma_base: u32, model: Model) {
     m.tx_ctrl = (m.tx_ctrl & 0xfd) | 0x80
 }
 
-priv fn mace_accept_frame(m: Mace, frame: [u8]) -> bool {
+pub fn mace_accept_frame(m: Mace, frame: [u8]) -> bool {
     if frame.len() < 14 { return false }
     if (m.regs[13] & 0x80) != 0 { return true } // Promiscuous mode
     // Broadcast or multicast (LSB of destination byte 0 set)
@@ -230,7 +230,7 @@ priv fn mace_accept_frame(m: Mace, frame: [u8]) -> bool {
     true
 }
 
-priv fn mace_crc32(data: [u8], padded_len: u64) -> u32 {
+pub fn mace_crc32(data: [u8], padded_len: u64) -> u32 {
     let crc: u32 = 0xffffffff
     for i in 0..padded_len {
         let b: u32 = if i < data.len() { data[i].to_u32() } else { 0 }

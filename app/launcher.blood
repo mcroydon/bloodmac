@@ -30,7 +30,7 @@ priv struct DiskChoice {
     path: str,
     is_scsi: bool,
     is_cdrom: bool = false,
-    os_tier: u64, // 0=none, 1=Sys1(400K), 2=Sys6(800K), 3=Sys6(1.44M), 4=Sys7.0(SCSI), 5=Sys7.5.3(SCSI), 6=MacOS8.1(68k HD), 7=MacOS8.1(Universal CD)
+    os_tier: u64, // 0=none, 1=Sys1(400K), 2=Sys6(800K), 3=Sys6(1.44M), 4=Sys7.0(SCSI), 5=Sys7.5.3(SCSI), 6=MacOS8.1(68k HD), 7=MacOS8.1(Universal CD), 8=MacOS8.6/9.1(PCI PPC CD)
 }
 
 @derive(Copy, Eq)
@@ -76,6 +76,16 @@ priv struct LauncherState {
 
 priv fn make_presets() -> Vec<Preset> {
     let out: Vec<Preset> = []
+    out.push(Preset {
+        id: "pm8500", name: "Power Macintosh 8500", era: "1995 • PowerPC 604 • PCI • Control 32-bit • MESH • DBDMA",
+        rom_file: "Power Macintosh 7500.rom", vrom_file: "", is_mac30: false, is_ppc: true, has_eth: true, has_scsi: true,
+        min_os: 5, max_os: 8, ram_mb: [16, 32, 64, 128], default_ram_idx: 1, monitors: [13, 16], default_mon_idx: 0,
+    })
+    out.push(Preset {
+        id: "pm7500", name: "Power Macintosh 7500", era: "1995 • PowerPC 604 • PCI • Control 32-bit • MESH • DBDMA",
+        rom_file: "Power Macintosh 7500.rom", vrom_file: "", is_mac30: false, is_ppc: true, has_eth: true, has_scsi: true,
+        min_os: 5, max_os: 8, ram_mb: [16, 32, 64, 128], default_ram_idx: 1, monitors: [13, 16], default_mon_idx: 0,
+    })
     out.push(Preset {
         id: "pm8100", name: "Power Macintosh 8100", era: "1994 • PowerPC 601 • AMIC 16-bit • Dual SCSI • MACE • AWACS",
         rom_file: "Power Macintosh 6100.rom", vrom_file: "", is_mac30: false, is_ppc: true, has_eth: true, has_scsi: true,
@@ -252,7 +262,9 @@ priv fn has_disk_ext(name: str) -> bool {
 priv fn discover_disks(media_dir: str) -> Vec<DiskChoice> needs { std.sys.Fs } {
     let out: Vec<DiskChoice> = []
     let seen: Vec<str> = []
-    let candidates: [(str, str, bool, bool, u64); 8] = [
+    let candidates: [(str, str, bool, bool, u64); 10] = [
+        ("Mac OS 9.1 (CD-ROM)", "Mac OS 9.1.toast", true, true, 8),
+        ("Mac OS 8.6 (CD-ROM)", "Mac OS 8.6.toast", true, true, 8),
         ("Mac OS 8.1 Universal (CD-ROM)", "Mac OS 8.1.iso", true, true, 7),
         ("Mac OS 8.1 (SCSI HD)", "MacOS 8.1.dsk", true, false, 6),
         ("Mac OS 7.5.3 (SCSI HD)", "System 7.5.3 HD.img", true, false, 5),
@@ -283,6 +295,7 @@ priv fn discover_disks(media_dir: str) -> Vec<DiskChoice> needs { std.sys.Fs } {
             let tier: u64 = if low.contains("400k") { 1 }
                 else if low.contains("800k") { 2 }
                 else if is_floppy { 3 }
+                else if is_cd && (low.contains("8.5") || low.contains("8.6") || low.contains("9.")) { 8 }
                 else if is_cd { 7 }
                 else if low.contains("ppc") || low.contains("power") || low.contains("7.5") || low.contains("7.6") || low.contains("8.") { 5 }
                 else { 4 }
@@ -318,6 +331,7 @@ priv fn rom_checksum_matches(id: str, size: u64, hdr: u64) -> bool {
     else if id == "q650" || id == "q800" { size == 1048576 && hdr == 0xf1acad13 }
     else if id == "pb520c" || id == "pb540c" { size == 2097152 && hdr == 0xb6909089 }
     else if id == "pm6100" || id == "pm7100" || id == "pm8100" { size == 4194304 && hdr == 0x9feb69b3 }
+    else if id == "pm7500" || id == "pm8500" { size == 4194304 && (hdr == 0x9630c68b || hdr == 0x96cd923d) }
     else { false }
 }
 
@@ -674,6 +688,8 @@ priv fn mac30_model_for_id(id: str) -> mac30.Model {
 priv fn macppc_model_for_id(id: str) -> macppc.Model {
     if id == "pm7100" { .PowerMac7100 }
     else if id == "pm8100" { .PowerMac8100 }
+    else if id == "pm7500" { .PowerMac7500 }
+    else if id == "pm8500" { .PowerMac8500 }
     else { .PowerMac6100 }
 }
 
@@ -863,16 +879,20 @@ pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, Cursor
 
 test "launcher config round-trip and preset table sanity" {
     let presets = make_presets()
-    assert presets.len() == 32
-    assert presets[0].id == "pm8100" && presets[0].is_ppc
-    assert presets[2].id == "pm6100" && presets[2].is_ppc
-    assert presets[3].id == "q950" && presets[3].has_eth && presets[3].is_mac30
-    assert presets[31].id == "128k" && !presets[31].is_mac30
+    assert presets.len() == 34
+    assert presets[0].id == "pm8500" && presets[0].is_ppc
+    assert presets[1].id == "pm7500" && presets[1].is_ppc
+    assert presets[2].id == "pm8100" && presets[2].is_ppc
+    assert presets[4].id == "pm6100" && presets[4].is_ppc
+    assert presets[5].id == "q950" && presets[5].has_eth && presets[5].is_mac30
+    assert presets[33].id == "128k" && !presets[33].is_mac30
     let cfg = LauncherCfg { media_dir: "/tmp/mac_roms", machine_id: "q700", ram_mb: 32, monitor: 16, eth_nat: true, share_mode: 2, persist_state: true }
     let parsed = parse_launcher_cfg(format_launcher_cfg(cfg))
     assert parsed.media_dir == "/tmp/mac_roms" && parsed.machine_id == "q700" && parsed.ram_mb == 32 && parsed.monitor == 16
     assert parsed.eth_nat && parsed.share_mode == 2 && parsed.persist_state
     assert display_dir("/Users/alice/MacROMs", "/Users/alice") == "~/MacROMs"
+    assert rom_checksum_matches("pm7500", 4194304, 0x9630c68b)
+    assert rom_checksum_matches("pm8500", 4194304, 0x9630c68b)
     assert rom_checksum_matches("pm6100", 4194304, 0x9feb69b3)
     assert rom_checksum_matches("pm8100", 4194304, 0x9feb69b3)
     assert rom_checksum_matches("q800", 1048576, 0xf1acad13)

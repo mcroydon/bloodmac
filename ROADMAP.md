@@ -330,8 +330,34 @@ See [BACKLOG.md](BACKLOG.md) for upcoming machines and engineering work.
   auto-discovery, and pinned deterministic **Mac OS 8.1** Platinum Finder +
   live 1.44MB/800K SWIM3 floppy mount regressions (`tools/pm6100-test.sh`).
 
+## 0.4.0 — PCI Power Macintosh & Mac OS 8.6–9.1
+
+- [x] **PowerPC 604 CPU / MMU Upgrades** (`pkg/macppc/cpu.blood`,
+  `pkg/macppc/mmu.blood`): split 4×IBAT + 4×DBAT (`0x210..0x21F`) with separate
+  instruction/data BAT translation, `mftb`/`mftbu`/`mtspr TBL/TBU`, `tlbia`,
+  `tlbsync`, `PVR = 0x00040103`, unconditional `LR` updates on untaken
+  `bcl`/`bclrl`/`bcctrl`, and Book II `lwarx`/`stwcx.` reservation semantics.
+- [x] **TNT PCI Motherboard & Peripherals** (`pkg/macppc/tnt.blood`,
+  `pkg/macppc/dbdma.blood`, `pkg/macppc/mesh.blood`): Hammerhead memory
+  controller (up to 128 MiB RAM), Bandit PCI host bridge, Chaos VCI bus,
+  Control/RaDACal display controller (4 MiB VRAM, live CRTC `640×480` &
+  `832×624`, 8/16/**32-bit Millions of Colors**), Grand Central I/O ASIC with
+  16-channel DBDMA (`ACTIVE` state transitions, GC `CLEAR` channel IRQ ack,
+  ch 0 `S5` DREQ wiring), Apple MESH internal Fast SCSI-2 (`0xF3018000`,
+  DBDMA ch 10), Curio 53C94 external/CD-ROM SCSI (`0xF3010000`, DBDMA ch 0,
+  byte-granularity DMA), CUDA, SWIM3 DBDMA ch 1 (800K GCR & 1.44MB MFM
+  floppies), MACE DBDMA ch 2/3 Ethernet (`--eth-nat` & AFP 2.2), AWACS DBDMA
+  ch 8/9 stereo audio (`CODEC_STAT` rev 2), 8 KiB NVRAM, and `"BMST"` kind=4
+  save/load state.
+- [x] **Power Macintosh 7500 & 8500 — Mac OS 7.5.3, 8.1, 8.6 & 9.1**: boots the
+  unmodified 4 MiB Apple TNT ROM (`960FC647`) to blinking `?` floppy,
+  **Mac OS 7.5.3** (save/load round-trip), **Mac OS 8.1** (13"/16", 128 MiB RAM,
+  live SWIM3 1.44MB/800K floppy mounts, dual MESH + Curio SCSI), **Mac OS 8.6**,
+  and **Mac OS 9.1** 32-bit Platinum Finder (`tools/pm7500-test.sh`), wired into
+  `pm7500-play`/`pm8500-play` and the Native Launcher (34 classic Macs).
+
 ## Future milestones
 
-- [ ] **0.4.0 PCI Power Macintosh & Mac OS 8.6–9.1**: PowerPC 604 / 750 (G3)
-  CPU/MMU upgrades, Bandit PCI bridge, Grand Central / Heathrow I/O, MESH SCSI,
-  DBDMA, and Power Macintosh 7500 / 8500 / 9500 / G3 boot to Mac OS 8.6–9.1.
+- [ ] **Power Macintosh 9500 (Tsunami) & Power Macintosh G3 (Gossamer / Beige G3)**:
+  dual Bandit PCI bridges, ATI Mach64 / Rage II+ PCI video, PowerPC 750 (G3)
+  L2CR & Heathrow I/O ASIC, IDE/ATA storage, and Mac OS 9.2.2.

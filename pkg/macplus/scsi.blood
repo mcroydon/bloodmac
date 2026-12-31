@@ -17,6 +17,7 @@ pub struct ScsiTarget {
     kind: ScsiKind = .None,
     data: Vec<u8> = [],
     block_size: u64 = 512,
+    readonly: bool = false,
     dirty: bool = false,
     reads: u64 = 0,
     writes: u64 = 0,
@@ -92,6 +93,10 @@ pub fn is_raw_hfs_volume(data: [u8]) -> bool {
 // in an 8-sector (4 KiB) synthetic APM with a clean-room MIT 68000 SCSI boot driver
 // using documented Mac OS traps (_NewHandleSysClear, _NewPtrSysClear, _AddDrive, _SCSIDispatch).
 pub fn wrap_raw_hfs_scsi(data: [u8]) -> Vec<u8> {
+    wrap_raw_hfs_scsi_mode(data, false)
+}
+
+pub fn wrap_raw_hfs_scsi_mode(data: [u8], readonly: bool) -> Vec<u8> {
     let vol_blocks = data.len() / 512
     let total_blocks = 8 + vol_blocks
     let out: Vec<u8> = Vec.filled(4096, 0)
@@ -133,7 +138,7 @@ pub fn wrap_raw_hfs_scsi(data: [u8]) -> Vec<u8> {
     put_ascii(mut out, 1552, "MacOS")
     put_ascii(mut out, 1584, "Apple_HFS")
     put_be32(mut out, 1620, vol_blocks)
-    put_be32(mut out, 1624, 0x4000007f)
+    put_be32(mut out, 1624, if readonly { 0x4000005f } else { 0x4000007f })
     // Blocks 4..5 (offset 2048): Clean-room 68000 SCSI boot driver with 32 KiB chunking + accRun diskEvt auto-mount (628 bytes, vol_blocks at +0x26e).
     let words: [u64; 314] = [
         0x48e7, 0x1f3e, 0x0245, 0x0007, 0x41fa, 0x0268, 0x3085, 0x3c05,
@@ -178,6 +183,15 @@ pub fn wrap_raw_hfs_scsi(data: [u8]) -> Vec<u8> {
         0x0000, 0x0000,
     ]
     for i in 0..314 { put_be16(mut out, 2048 + i * 2, words[i]) }
+    if readonly {
+        put_be16(mut out, 2048 + 0x26, 0x4d20)  // Clear dWriteEnable in dCtlFlags
+        put_be16(mut out, 2048 + 0x50, 0x8008)  // Set hardware-locked bit (0x80) in DrvQEl prefix
+        put_be16(mut out, 2048 + 0x7c, 0x4d00)  // Clear dWriteEnable in driver header
+        put_be16(mut out, 2048 + 0x120, 0x317c) // move.w #$8001, 0x1e(a0): writeProt=0x80, diskInPlace=1
+        put_be16(mut out, 2048 + 0x122, 0x8001)
+        put_be16(mut out, 2048 + 0x124, 0x001e)
+        put_be16(mut out, 2048 + 0x208, 0x0005) // Use _SCSIRead (5) instead of _SCSIRBlind (8) for Curio 53C94 compatibility
+    }
     put_be32(mut out, 2048 + 0x26e, vol_blocks)
     // Compute Apple SCSI driver checksum over 1024 bytes and store in pmBootCksum (Block 2 + 0x74).
     let cksum: u64 = 0
@@ -228,9 +242,14 @@ pub fn mount_scsi_disk_with_overlay(mut s: Scsi, data: [u8], overlay: [u8]) {
 pub fn mount_scsi_cdrom_at(mut s: Scsi, id: u64, data: [u8]) {
     if id >= 7 || data.is_empty() { return }
     ensure_targets(mut s)
-    let copy: Vec<u8> = Vec.with_capacity<u8>(data.len())
-    for b in data { copy.push(b) }
-    s.targets[id] = ScsiTarget { kind: .CdRom, data: move copy, block_size: 2048 }
+    if is_raw_hfs_volume(data) {
+        let wrapped = wrap_raw_hfs_scsi_mode(data, true)
+        s.targets[id] = ScsiTarget { kind: .Disk, data: move wrapped, block_size: 512, readonly: true }
+    } else {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(data.len())
+        for b in data { copy.push(b) }
+        s.targets[id] = ScsiTarget { kind: .CdRom, data: move copy, block_size: 2048 }
+    }
     s.has_targets = true
     scsi_reset_bus(mut s)
 }
@@ -415,7 +434,7 @@ priv fn scsi_execute(mut s: Scsi) {
         },
         0x0a | 0x2a => {
             // WRITE(6) / WRITE(10)
-            if is_cd {
+            if is_cd || s.targets[id].readonly {
                 s.targets[id].sense_key = 7 // DATA PROTECT
                 s.targets[id].sense_asc = 0x27 // WRITE PROTECTED
                 scsi_enter_status(mut s, 2)
@@ -500,7 +519,7 @@ priv fn scsi_execute(mut s: Scsi) {
                 s.cdb[4].to_u64()
             }
             let full: Vec<u8> = []
-            let wp: u8 = if is_cd { 0x80 } else { 0 }
+            let wp: u8 = if is_cd || s.targets[id].readonly { 0x80 } else { 0 }
             if is10 {
                 full.push(0); full.push(0); full.push(0); full.push(wp)
                 full.push(0); full.push(0); full.push(0); full.push(8)

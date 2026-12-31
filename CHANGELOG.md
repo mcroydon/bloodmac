@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.4.0
+
+- Add **PowerPC 604 CPU & MMU** (`pkg/macppc/cpu.blood`, `pkg/macppc/mmu.blood`):
+  split 4×IBAT + 4×DBAT (`0x210..0x21F`) with separate instruction/data BAT
+  translation, `mftb`/`mftbu`/`mtspr TBL/TBU`, `tlbia`/`tlbsync`,
+  `PVR = 0x00040103`, unconditional `LR = CIA + 4` updates on untaken
+  `bcl`/`bclrl`/`bcctrl`, and Book II `lwarx`/`stwcx.` reservation semantics.
+- Add **TNT PCI Motherboard & Peripherals** (`pkg/macppc/tnt.blood`,
+  `pkg/macppc/dbdma.blood`, `pkg/macppc/mesh.blood`, `pkg/mac30/quadra.blood`,
+  `pkg/macplus/scsi.blood`):
+  - **Hammerhead** memory controller (up to **128 MiB** RAM), **Bandit** PCI
+    host bridge, **Chaos** VCI bus, and **Control / RaDACal** live CRTC video
+    (4 MiB VRAM, 13" `640×480` & 16" `832×624`, 8/16/**32-bit Millions of
+    Colors**).
+  - **Grand Central** I/O ASIC with 16-channel **DBDMA** (`ACTIVE` state
+    transitions, Grand Central `CLEAR` channel IRQ ack, byte-read support on
+    32-bit registers, and ch 0 `S5` wired to Curio 53C94 `DREQ`), 8 KiB NVRAM,
+    **CUDA**, **SWIM3** DBDMA ch 1 (800K GCR & 1.44MB MFM floppies), **MACE**
+    DBDMA ch 2/3 Ethernet (`--eth-nat` & AFP 2.2), and **AWACS** DBDMA ch 8/9
+    stereo audio (`CODEC_STAT` rev 2).
+  - **Dual SCSI**: **Apple MESH** internal Fast SCSI-2 (`0xF3018000`, DBDMA ch
+    10) for hard disks and **Curio 53C94** external/CD-ROM SCSI (`0xF3010000`,
+    DBDMA ch 0, byte-granularity DMA), plus read-only raw-HFS `_SCSIRead`
+    CD-ROM wrapping.
+- Add **Power Macintosh 7500 & 8500 — Mac OS 7.5.3, 8.1, 8.6 & 9.1**
+  (`pkg/macppc/state.blood`, `app/main.blood`, `app/window.blood`,
+  `app/launcher.blood`, `tools/pm7500-test.sh`):
+  - Boots the unmodified 4 MiB Apple TNT ROM (`960FC647`) to blinking `?`
+    floppy, **Mac OS 7.5.3** (with bit-exact `"BMST"` kind=4 save/load &
+    `--scsi-overlay` round-trip), **Mac OS 8.1** (13"/16", 128 MiB RAM, live
+    SWIM3 1.44MB/800K floppy mounts, and dual MESH + Curio SCSI),
+    **Mac OS 8.6**, and **Mac OS 9.1** 32-bit Platinum Finder.
+  - Added `pm7500-play`/`pm8500-play` interactive windows and Native Launcher
+    presets with `960FC647` ROM auto-matching across **34 classic Macs**.
+
 ## 0.3.1
 
 - Add **PDM AWACS Audio DMA & Live Sound** (`pkg/macppc/pdm.blood`,

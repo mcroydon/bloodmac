@@ -690,3 +690,256 @@ test "PDM SWIM3 SuperDrive sense, seek, Read ID, and AMIC Floppy DMA sector read
     assert (phys_read8(mut b, 0x50f17000) & 0x08) != 0
     assert b.pdm.drive.dirty && b.pdm.drive.raw[off] == 0x55 && b.pdm.drive.raw[off + 511] == 0x77
 }
+
+test "PowerPC 604/750 split IBAT/DBAT translation, mftb/mtspr Time Base, and tlbia" {
+    let b = new_bus(262144, [])
+    let c = reset_cpu_604(PVR_604)
+    c.pc = 0x80000000
+    c.msr = MSR_IR | MSR_DR
+    // Map IBAT0: EA 0x80000000..0x8001FFFF (128 KiB, BL=0, Vs=1, Vp=0) -> PA 0x00000000 (PP=RO=1)
+    c.ibat_u[0] = 0x80000002
+    c.ibat_l[0] = 0x00000001
+    // Map DBAT0: same EA 0x80000000..0x8001FFFF -> DIFFERENT PA 0x00020000 (PP=RW=2)
+    c.dbat_u[0] = 0x80000002
+    c.dbat_l[0] = 0x00020002
+    // Place instructions at PA 0x00000000 and data at PA 0x00020000:
+    // 0: mtspr 284, r3  (TBL = r3)    -> spr=284 (hi=8, lo=28 -> 0x7c7c43a6)
+    // 4: mtspr 285, r4  (TBU = r4)    -> spr=285 (hi=8, lo=29 -> 0x7c9d43a6)
+    // 8: mftb  r5, 268  (TBL -> r5)   -> tbr=268 (hi=8, lo=12 -> 0x7cac42e6)
+    // C: mftb  r6, 269  (TBU -> r6)   -> tbr=269 (hi=8, lo=13 -> 0x7ccd42e6)
+    // 10: lwz  r7, 0(r8)              -> reads via DBAT0 from PA 0x20000!
+    // 14: tlbia                       -> 0x7c0002e4
+    // 18: tlbsync                     -> 0x7c00046c
+    // 1C: mfspr r9, 287 (PVR)         -> 0x7d3f42a6
+    phys_write32(mut b, 0x00000, 0x7c7c43a6)
+    phys_write32(mut b, 0x00004, 0x7c9d43a6)
+    phys_write32(mut b, 0x00008, 0x7cac42e6)
+    phys_write32(mut b, 0x0000c, 0x7ccd42e6)
+    phys_write32(mut b, 0x00010, 0x80e80000)
+    phys_write32(mut b, 0x00014, 0x7c0002e4)
+    phys_write32(mut b, 0x00018, 0x7c00046c)
+    phys_write32(mut b, 0x0001c, 0x7d3f42a6)
+    phys_write32(mut b, 0x20000, 0xdeadbeef)
+    c.gpr[3] = 0x12345678
+    c.gpr[4] = 0x00000007
+    c.gpr[8] = 0x80000000
+    run(mut c, mut b, 8)
+    assert c.gpr[5] == 0x1234567a // TBL advanced by 2 across mtspr 284 and mtspr 285
+    assert c.gpr[6] == 0x00000007
+    assert c.gpr[7] == 0xdeadbeef // DBAT0 mapped 0x80000000 -> 0x20000 while IBAT0 mapped -> 0x00000!
+    assert c.gpr[9] == PVR_604
+    // Verify 604 rejects 601-only SPR 4 (RTCU) with Program Exception (0x700)
+    phys_write32(mut b, 0x00020, 0x7d4402a6) // mfspr r10, 4
+    step(mut c, mut b)
+    assert c.pc == 0x00000700 && (c.srr1 & SRR1_PROG_ILL) != 0
+}
+
+test "TNT Hammerhead, Bandit/Chaos PCI, Grand Central NVRAM/IRQs, Control 32bpp, and DBDMA" {
+    let b = new_tnt_bus(.PowerMac7500, 1048576, Vec.filled(4096, 0))
+    // 1. Hammerhead CPU_ID = 0x39 and Chaos+Bandit1 present
+    assert phys_read8(mut b, 0xf8000000) == 0x39
+    assert (phys_read32(mut b, 0xf8000020) & 0xa0000000) == 0xa0000000
+    // 2. Bandit PCI config: dev 11 (Bandit 106B:0001), dev 16 (Grand Central 106B:0002, BAR0 0xF3000000)
+    phys_write32(mut b, 0xf2800000, std.u32.swap_bytes(0x00000800)) // dev 11, reg 0
+    assert std.u32.swap_bytes(phys_read32(mut b, 0xf2c00000)) == 0x0001106b
+    phys_write32(mut b, 0xf2800000, std.u32.swap_bytes(0x00010000)) // dev 16, reg 0
+    assert std.u32.swap_bytes(phys_read32(mut b, 0xf2c00000)) == 0x0002106b
+    phys_write32(mut b, 0xf2800000, std.u32.swap_bytes(0x00010010)) // dev 16, BAR0
+    assert std.u32.swap_bytes(phys_read32(mut b, 0xf2c00000)) == 0xf3000000
+    // 3. Chaos PCI config: dev 11 (Control 106B:0003)
+    phys_write32(mut b, 0xf0800000, std.u32.swap_bytes(0x00000800))
+    assert std.u32.swap_bytes(phys_read32(mut b, 0xf0c00000)) == 0x0003106b
+    // 4. Grand Central 8 KiB NVRAM: 16-bit LE sthbrx page latch at 0xF301D000 must not be clobbered by byte 1!
+    phys_write16(mut b, 0xf301d000, 0x9b00) // page 0x9b (offset 0x1360)
+    phys_write8(mut b, 0xf301f170, 0x01)    // byte 0x17 -> nvram[0x1377] = 0x01
+    assert b.tnt.nvram[0x1377] == 0x01
+    assert phys_read8(mut b, 0xf301f170) == 0x01
+    // 5. Control 32bpp VRAM Bank 1 + 16-byte prefetch offset
+    b.tnt.ctrl_regs[22] = 0x19 // Bank 1 enabled, Bank 0 off -> +0x200000
+    b.tnt.ctrl_regs[19] = 0    // base offset 0
+    b.tnt.ctrl_regs[20] = 2592 // pitch for 640x480x32bpp
+    phys_write32(mut b, 0xf4200010, 0x00112233) // first visible pixel at +0x200000 + 16
+    let rgba: Vec<u8> = []
+    tnt_screen_rgba(b.tnt, mut rgba)
+    assert rgba.len() == 640 * 480 * 4
+    assert rgba[0] == 0x11 && rgba[1] == 0x22 && rgba[2] == 0x33 && rgba[3] == 0xff
+    // 6. DBDMA STORE_QUAD + STOP on channel 4
+    let desc_addr: u32 = 0x00010000
+    let target_addr: u32 = 0x00020000
+    // Descriptor 0: STORE_QUAD (cmd=4, count=4, i=3 always), addr=target_addr, cmdDep=0x12345678
+    dbdma_ram_write32_le(mut b.ram, desc_addr, (DBDMA_CMD_STORE_QUAD << 28) | (3 << 20) | 4)
+    dbdma_ram_write32_le(mut b.ram, desc_addr + 4, target_addr)
+    dbdma_ram_write32_le(mut b.ram, desc_addr + 8, 0x12345678)
+    dbdma_ram_write32_le(mut b.ram, desc_addr + 12, 0)
+    // Descriptor 1: STOP (cmd=7)
+    dbdma_ram_write32_le(mut b.ram, desc_addr + 16, DBDMA_CMD_STOP << 28)
+    dbdma_ram_write32_le(mut b.ram, desc_addr + 20, 0)
+    dbdma_ram_write32_le(mut b.ram, desc_addr + 24, 0)
+    dbdma_ram_write32_le(mut b.ram, desc_addr + 28, 0)
+    dbdma_write32(mut b.tnt.dbdma, 0x40c, desc_addr)
+    dbdma_write32(mut b.tnt.dbdma, 0x400, (DBDMA_RUN << 16) | DBDMA_RUN)
+    let _ = dbdma_fetch(mut b.tnt.dbdma, 4, mut b.ram)
+    assert dbdma_ram_read32_le(b.ram.view_of(), target_addr) == 0x12345678
+    assert b.tnt.dbdma.ch[4].irq
+}
+
+test "TNT MESH SCSI, MACE DBDMA, SWIM3 DBDMA, and TNT save/load state round-trip" {
+    let b = new_tnt_bus(.PowerMac7500, 1048576, Vec.filled(4096, 0))
+    let c = reset_cpu_604(PVR_604)
+    // 1. Mount a 1 MiB SCSI disk on internal MESH ID 0 with magic bytes in sector 0
+    let disk: Vec<u8> = Vec.filled(1048576, 0)
+    disk[0] = 0x45; disk[1] = 0x52; disk[2] = 0x02; disk[3] = 0x00 // "ER" block 0
+    disk[511] = 0x99
+    macplus.mount_scsi_disk(mut b.tnt.scsi_int, disk.view_of())
+    // MESH: enable interrupts, select ID 0, send READ(6) sector 0 (1 block) via PIO, read 512 bytes via DBDMA ch 10
+    phys_write8(mut b, 0xf3018090, 0x07) // intr_mask = all
+    phys_write8(mut b, 0xf30180c0, 0x00) // dest_id = 0
+    phys_write8(mut b, 0xf3018030, 0x01) // SEQ_ARBITRATE
+    assert (phys_read8(mut b, 0xf30180a0) & MESH_INTR_CMD_DONE) != 0
+    phys_write8(mut b, 0xf30180a0, 0x07) // clear intr
+    phys_write8(mut b, 0xf3018030, 0x02) // SEQ_SELECT (no ATN -> Command phase)
+    assert (phys_read8(mut b, 0xf30180a0) & MESH_INTR_CMD_DONE) != 0
+    assert (phys_read8(mut b, 0xf3018040) & (MESH_BS0_CD | MESH_BS0_REQ)) == (MESH_BS0_CD | MESH_BS0_REQ)
+    phys_write8(mut b, 0xf30180a0, 0x07)
+    // SEQ_BUSFREE while still connected must NOT disconnect; must raise PHASE_MM!
+    phys_write8(mut b, 0xf3018030, 0x09)
+    assert (phys_read8(mut b, 0xf3018070) & MESH_EXC_PHASE_MM) != 0
+    assert b.tnt.mesh.selected
+    phys_write8(mut b, 0xf30180a0, 0x07)
+    // Send READ(6) CDB: 08 00 00 00 01 00
+    phys_write8(mut b, 0xf3018000, 6) // count_lo = 6
+    phys_write8(mut b, 0xf3018010, 0)
+    phys_write8(mut b, 0xf3018030, 0x03) // SEQ_COMMAND (PIO)
+    phys_write8(mut b, 0xf3018020, 0x08)
+    phys_write8(mut b, 0xf3018020, 0x00)
+    phys_write8(mut b, 0xf3018020, 0x00)
+    phys_write8(mut b, 0xf3018020, 0x00)
+    phys_write8(mut b, 0xf3018020, 0x01)
+    phys_write8(mut b, 0xf3018020, 0x00)
+    assert (phys_read8(mut b, 0xf3018040) & MESH_BS0_IO) != 0 // DataIn phase!
+    // Program DBDMA ch 10 (0xF3008A00) INPUT_LAST 512 bytes -> PA 0x00040000
+    let mdesc: u32 = 0x00030000
+    dbdma_ram_write32_le(mut b.ram, mdesc, (DBDMA_CMD_INPUT_LAST << 28) | 512)
+    dbdma_ram_write32_le(mut b.ram, mdesc + 4, 0x00040000)
+    dbdma_ram_write32_le(mut b.ram, mdesc + 16, DBDMA_CMD_STOP << 28)
+    dbdma_write32(mut b.tnt.dbdma, 0xa0c, mdesc)
+    dbdma_write32(mut b.tnt.dbdma, 0xa00, (DBDMA_RUN << 16) | DBDMA_RUN)
+    phys_write8(mut b, 0xf30180a0, 0x07)
+    phys_write8(mut b, 0xf3018000, 0x00) // count = 512
+    phys_write8(mut b, 0xf3018010, 0x02)
+    phys_write8(mut b, 0xf3018030, 0x86) // SEQ_DMA | SEQ_DATA_IN
+    let _ = tnt_sync(mut b.tnt, mut b.ram, 5000)
+    assert b.ram[0x40000] == 0x45 && b.ram[0x40001] == 0x52 && b.ram[0x401ff] == 0x99
+
+    // 2. MACE DBDMA ch 2 TX + ch 3 RX delivery
+    let tx_buf: u32 = 0x00050000
+    let rx_buf: u32 = 0x00051000
+    let tx_desc: u32 = 0x00052000
+    let rx_desc: u32 = 0x00052100
+    for i in 0..6 { b.ram[tx_buf.to_u64() + i] = 0xff } // broadcast dst
+    for i in 0..6 { b.ram[tx_buf.to_u64() + 6 + i] = b.tnt.mace.mac[i] }
+    b.ram[tx_buf.to_u64() + 12] = 0x08; b.ram[tx_buf.to_u64() + 13] = 0x06 // ARP
+    dbdma_ram_write32_le(mut b.ram, tx_desc, (DBDMA_CMD_OUTPUT_LAST << 28) | (3 << 20) | 60)
+    dbdma_ram_write32_le(mut b.ram, tx_desc + 4, tx_buf)
+    dbdma_ram_write32_le(mut b.ram, tx_desc + 16, DBDMA_CMD_STOP << 28)
+    dbdma_write32(mut b.tnt.dbdma, 0x20c, tx_desc)
+    dbdma_write32(mut b.tnt.dbdma, 0x200, (DBDMA_RUN << 16) | DBDMA_RUN)
+    let _ = tnt_sync(mut b.tnt, mut b.ram, 6000)
+    let tx_frames = mace_take_tx(mut b.tnt.mace)
+    assert tx_frames.len() == 1 && tx_frames[0].len() == 60
+    // Receive the same broadcast frame via DBDMA ch 3
+    b.tnt.mace.regs[13] = 0x02 // ENRCV
+    dbdma_ram_write32_le(mut b.ram, rx_desc, (DBDMA_CMD_INPUT_LAST << 28) | (3 << 20) | 1536)
+    dbdma_ram_write32_le(mut b.ram, rx_desc + 4, rx_buf)
+    dbdma_ram_write32_le(mut b.ram, rx_desc + 16, DBDMA_CMD_STOP << 28)
+    dbdma_write32(mut b.tnt.dbdma, 0x30c, rx_desc)
+    dbdma_write32(mut b.tnt.dbdma, 0x300, (DBDMA_RUN << 16) | DBDMA_RUN)
+    assert mace_push_rx(mut b.tnt.mace, tx_frames[0].view_of())
+    tnt_deliver_mace_rx(mut b.tnt, mut b.ram)
+    assert b.ram[rx_buf.to_u64() + 12] == 0x08 && b.ram[rx_buf.to_u64() + 13] == 0x06
+    assert b.ram[rx_buf.to_u64() + 64] == 64 // RFS length low byte = 60 + 4 FCS
+
+    // 3. TNT save/load state round-trip + model mismatch rejection + hard reset
+    c.gpr[3] = 0x7500cafe
+    c.dbat_u[1] = 0x90000002
+    c.tb = 0x123456789a
+    b.tnt.nvram[0x130c] = 0x4e
+    b.tnt.vram[0x200010] = 0xab
+    let snap = save_state(c, b)
+    let b2 = new_tnt_bus(.PowerMac7500, 1048576, Vec.filled(4096, 0))
+    let c2 = reset_cpu_604(PVR_604)
+    assert load_state(mut c2, mut b2, snap.view_of())
+    assert c2.gpr[3] == 0x7500cafe && c2.dbat_u[1] == 0x90000002 && c2.tb == 0x123456789a
+    assert b2.tnt.nvram[0x130c] == 0x4e && b2.tnt.vram[0x200010] == 0xab
+    let b85 = new_tnt_bus(.PowerMac8500, 1048576, Vec.filled(4096, 0))
+    assert !load_state(mut c2, mut b85, snap.view_of())
+    tnt_hard_reset(mut c2, mut b2)
+    assert c2.pc == 0xfff00100 && b2.cycles == 0 && b2.tnt.nvram[0x130c] == 0x4e
+}
+
+test "PowerPC untaken bcl/bclrl/bcctrl LR update, Book II stwcx., DBDMA ACTIVE, AWACS CODEC_STAT, and Curio S5 DREQ" {
+    let b = new_tnt_bus(.PowerMac7500, 1048576, Vec.filled(4096, 0))
+    let c = reset_cpu_604(PVR_604)
+    c.pc = 0x00001000
+    c.cr = 0 // CR0.EQ = 0 so BO=12 BI=2 (beq) is UNTAKEN!
+    c.lr = 0xdeadbeef
+    c.ctr = 0x00002000
+    // 0x1000: bcl 12, 2, +16  (op=16, BO=12, BI=2, BD=4, AA=0, LK=1 -> 0x41820011)
+    phys_write32(mut b, 0x1000, 0x41820011)
+    step(mut c, mut b)
+    assert c.pc == 0x00001004 && c.lr == 0x00001004
+    // 0x1004: bclrl 12, 2     (op=19, BO=12, BI=2, xo=16, LK=1 -> 0x4d820021)
+    c.lr = 0x12345678
+    phys_write32(mut b, 0x1004, 0x4d820021)
+    step(mut c, mut b)
+    assert c.pc == 0x00001008 && c.lr == 0x00001008
+    // 0x1008: bcctrl 12, 2    (op=19, BO=12, BI=2, xo=528, LK=1 -> 0x4d820421)
+    c.lr = 0x87654321
+    phys_write32(mut b, 0x1008, 0x4d820421)
+    step(mut c, mut b)
+    assert c.pc == 0x0000100c && c.lr == 0x0000100c
+
+    // Book II lwarx(addr A) + stwcx.(addr B) succeeds while reservation is held, then fails once consumed.
+    c.gpr[3] = 0x00004000
+    c.gpr[4] = 0x00004008
+    c.gpr[5] = 0xcafebabe
+    phys_write32(mut b, 0x4000, 0x11223344)
+    // 0x100C: lwarx r6, 0, r3    (op=31, rt=6, ra=0, rb=3, xo=20 -> 0x7cc01828)
+    // 0x1010: stwcx. r5, 0, r4   (op=31, rs=5, ra=0, rb=4, xo=150, Rc=1 -> 0x7ca0212d)
+    // 0x1014: stwcx. r5, 0, r4   (second store without reservation must fail, CR0.EQ=0)
+    phys_write32(mut b, 0x100c, 0x7cc01828)
+    phys_write32(mut b, 0x1010, 0x7ca0212d)
+    phys_write32(mut b, 0x1014, 0x7ca0212d)
+    step(mut c, mut b)
+    assert c.gpr[6] == 0x11223344 && c.reserve_valid
+    step(mut c, mut b)
+    assert !c.reserve_valid && (c.cr & 0x20000000) != 0 && phys_read32(mut b, 0x4008) == 0xcafebabe
+    phys_write32(mut b, 0x4008, 0x00000000)
+    step(mut c, mut b)
+    assert (c.cr & 0x20000000) == 0 && phys_read32(mut b, 0x4008) == 0x00000000
+
+    // AWACS CODEC_STAT (0xF3014020) is read-only 0x00402100 (LE on bus).
+    let codec_stat = std.u32.swap_bytes(phys_read32(mut b, 0xf3014020))
+    assert codec_stat == 0x00402100
+    phys_write32(mut b, 0xf3014020, 0)
+    assert std.u32.swap_bytes(phys_read32(mut b, 0xf3014020)) == 0x00402100
+
+    // DBDMA ACTIVE transitions + Grand Central CLEAR clears DBDMA channel IRQs.
+    dbdma_write32(mut b.tnt.dbdma, 0x900, (DBDMA_RUN << 16) | DBDMA_RUN)
+    assert (b.tnt.dbdma.ch[9].status & DBDMA_ACTIVE) != 0
+    dbdma_write32(mut b.tnt.dbdma, 0x900, (DBDMA_PAUSE << 16) | DBDMA_PAUSE)
+    assert (b.tnt.dbdma.ch[9].status & DBDMA_ACTIVE) == 0
+    b.tnt.dbdma.ch[9].status = DBDMA_RUN // Stopped after STOP descriptor (ACTIVE=0)
+    dbdma_write32(mut b.tnt.dbdma, 0x900, (0x0001 << 16) | 0x0001) // Setting S0 must NOT re-activate!
+    assert (b.tnt.dbdma.ch[9].status & DBDMA_ACTIVE) == 0
+    b.tnt.dbdma.ch[9].irq = true
+    phys_write32(mut b, 0xf3000028, std.u32.swap_bytes(1 << 9)) // GC CLEAR bit 9
+    assert !b.tnt.dbdma.ch[9].irq
+
+    // Grand Central byte read on 0xF3008004 reflects Curio 53C94 DREQ in S5 (bit 5, 0x20).
+    assert (phys_read8(mut b, 0xf3008004) & 0x20) == 0
+    b.tnt.esp.drq = true
+    assert (phys_read8(mut b, 0xf3008004) & 0x20) == 0x20
+    b.tnt.esp.drq = false
+    assert (phys_read8(mut b, 0xf3008004) & 0x20) == 0
+}

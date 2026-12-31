@@ -427,6 +427,7 @@ pub struct Esp {
     dma_dir: u64 = 0, // 0=none, 1=out (host->target), 2=in (target->host)
     dma_phase: u64 = 0,
     selected: bool = false,
+    byte_dma: bool = false,
 }
 
 priv fn esp_fifo_push(mut e: Esp, b: u8) {
@@ -474,8 +475,15 @@ pub fn esp_reset(mut e: Esp, mut scsi: macplus.Scsi) {
     e.drq = false
     e.dma_dir = 0
     e.dma_phase = 0
-    e.selected = false
-    macplus.scsi_esp_disconnect(mut scsi)
+    if e.byte_dma {
+        // On Curio 53C94 (TNT), CMD 0x02 (Reset Chip) resets only the controller state machine
+        // without disconnecting an already-selected target on the SCSI bus (only CMD 0x03 resets
+        // the SCSI bus). Apple's TNT ROM relies on this right after 0xC1 old-style _SCSISelect.
+        e.selected = scsi.phase != 0
+    } else {
+        e.selected = false
+        macplus.scsi_esp_disconnect(mut scsi)
+    }
 }
 
 pub fn esp_read(mut e: Esp, reg: u64, scsi: macplus.Scsi) -> u64 {
@@ -726,7 +734,8 @@ priv fn esp_fill_rx_fifo(mut e: Esp, mut scsi: macplus.Scsi) {
         e.tcounter -= 1
         if e.tcounter == 0 { e.status |= 0x10 }
     }
-    if e.fifo_pos >= 2 || (e.fifo_pos > 0 && e.tcounter > 0 && scsi.phase == e.dma_phase) {
+    let min_fifo: u64 = if e.byte_dma { 1 } else { 2 }
+    if e.fifo_pos >= min_fifo || (e.fifo_pos > 0 && e.tcounter > 0 && scsi.phase == e.dma_phase) {
         e.drq = true
     } else {
         e.dma_dir = 0

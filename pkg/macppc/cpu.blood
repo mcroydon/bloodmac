@@ -37,8 +37,12 @@ pub const SRR1_PROG_PRIV: u32 = 0x00040000
 pub const SRR1_PROG_TRAP: u32 = 0x00020000
 
 pub const PVR_601: u32 = 0x00010001
+pub const PVR_604: u32 = 0x00040103 // 604e = 0x00090204, 750 = 0x00080202
+
+priv const MSR_MASK_604: u32 = 0x0005ff73
 
 pub struct Cpu {
+    is_601: bool = true,
     gpr: [u32; 32] = [0; 32],
     fpr: [u64; 32] = [0; 32],
     pc: u32 = 0xfff00100,
@@ -64,7 +68,20 @@ pub struct Cpu {
     pvr: u32 = PVR_601,
     ibat_u: [u32; 4] = [0; 4],
     ibat_l: [u32; 4] = [0; 4],
+    dbat_u: [u32; 4] = [0; 4],
+    dbat_l: [u32; 4] = [0; 4],
     sr: [u32; 16] = [0; 16],
+    tb: u64 = 0,
+    mmcr0: u32 = 0,
+    pmc1: u32 = 0,
+    pmc2: u32 = 0,
+    sia: u32 = 0,
+    sda: u32 = 0,
+    l2cr: u32 = 0,
+    ictc: u32 = 0,
+    thrm1: u32 = 0,
+    thrm2: u32 = 0,
+    thrm3: u32 = 0,
     hid0: u32 = 0,
     hid1: u32 = 0,
     hid2: u32 = 0,
@@ -86,6 +103,15 @@ pub struct Cpu {
 
 pub fn reset_cpu() -> Cpu {
     Cpu {}
+}
+
+pub fn reset_cpu_604(pvr: u32) -> Cpu {
+    // PowerPC 604 / 604e / 750: split IBAT/DBAT, 64-bit Time Base, PLL ratio in HID1.
+    Cpu {
+        is_601: false,
+        pvr,
+        hid1: 0x30000000,
+    }
 }
 
 pub fn set_cr_field(mut c: Cpu, field: u64, val4: u32) {
@@ -238,6 +264,10 @@ priv fn read_spr(mut c: Cpu, spr: u32) -> Option<u32> {
     if (spr & 0x10) != 0 && !check_supervisor(mut c) {
         return .None
     }
+    if !c.is_601 && (spr == 4 || spr == 5 || spr == 6) {
+        take_exception(mut c, EXC_PROGRAM, SRR1_PROG_ILL)
+        return .None
+    }
     let val: u32 = match spr {
         0 => c.mq,
         1 => c.xer,
@@ -251,6 +281,8 @@ priv fn read_spr(mut c: Cpu, spr: u32) -> Option<u32> {
         25 => c.sdr1,
         26 => c.srr0,
         27 => c.srr1,
+        268 => (c.tb & 0xffffffff).to_u32(),
+        269 => ((c.tb >> 32) & 0xffffffff).to_u32(),
         272 => c.sprg[0],
         273 => c.sprg[1],
         274 => c.sprg[2],
@@ -265,10 +297,28 @@ priv fn read_spr(mut c: Cpu, spr: u32) -> Option<u32> {
         533 => c.ibat_l[2],
         534 => c.ibat_u[3],
         535 => c.ibat_l[3],
+        536 => c.dbat_u[0],
+        537 => c.dbat_l[0],
+        538 => c.dbat_u[1],
+        539 => c.dbat_l[1],
+        540 => c.dbat_u[2],
+        541 => c.dbat_l[2],
+        542 => c.dbat_u[3],
+        543 => c.dbat_l[3],
+        936 | 952 => c.mmcr0,
+        937 | 953 => c.pmc1,
+        938 | 954 => c.pmc2,
+        939 | 955 => c.sia,
+        959 => c.sda,
         1008 => c.hid0,
         1009 => c.hid1,
         1010 => c.hid2,
         1013 => c.hid5,
+        1017 => c.l2cr,
+        1019 => c.ictc,
+        1020 => c.thrm1,
+        1021 => c.thrm2,
+        1022 => c.thrm3,
         1023 => c.hid15,
         _ => 0,
     }
@@ -300,6 +350,8 @@ priv fn write_spr(mut c: Cpu, spr: u32, v: u32) {
         274 => { c.sprg[2] = v },
         275 => { c.sprg[3] = v },
         282 => { c.ear = v },
+        284 => { c.tb = (c.tb & 0xffffffff00000000) | v.to_u64() },
+        285 => { c.tb = (c.tb & 0x00000000ffffffff) | (v.to_u64() << 32) },
         528 => { c.ibat_u[0] = v; tlb_flush_all(mut c) },
         529 => { c.ibat_l[0] = v; tlb_flush_all(mut c) },
         530 => { c.ibat_u[1] = v; tlb_flush_all(mut c) },
@@ -308,10 +360,28 @@ priv fn write_spr(mut c: Cpu, spr: u32, v: u32) {
         533 => { c.ibat_l[2] = v; tlb_flush_all(mut c) },
         534 => { c.ibat_u[3] = v; tlb_flush_all(mut c) },
         535 => { c.ibat_l[3] = v; tlb_flush_all(mut c) },
+        536 => { c.dbat_u[0] = v; tlb_flush_all(mut c) },
+        537 => { c.dbat_l[0] = v; tlb_flush_all(mut c) },
+        538 => { c.dbat_u[1] = v; tlb_flush_all(mut c) },
+        539 => { c.dbat_l[1] = v; tlb_flush_all(mut c) },
+        540 => { c.dbat_u[2] = v; tlb_flush_all(mut c) },
+        541 => { c.dbat_l[2] = v; tlb_flush_all(mut c) },
+        542 => { c.dbat_u[3] = v; tlb_flush_all(mut c) },
+        543 => { c.dbat_l[3] = v; tlb_flush_all(mut c) },
+        952 => { c.mmcr0 = v },
+        953 => { c.pmc1 = v },
+        954 => { c.pmc2 = v },
+        955 => { c.sia = v },
+        959 => { c.sda = v },
         1008 => { c.hid0 = v },
-        1009 => { c.hid1 = v },
+        1009 => { if c.is_601 { c.hid1 = v } },
         1010 => { c.hid2 = v },
         1013 => { c.hid5 = v },
+        1017 => { c.l2cr = v & 0xfffffffe }, // L2I self-clears immediately
+        1019 => { c.ictc = v },
+        1020 => { c.thrm1 = v },
+        1021 => { c.thrm2 = v },
+        1022 => { c.thrm3 = v },
         1023 => { c.hid15 = v },
         _ => {},
     }
@@ -331,12 +401,11 @@ priv fn exec_op19(mut c: Cpu, insn: u32) {
             set_cr_field(mut c, crfd, val)
         },
         16 => {
-            // bclr[l]
+            // bclr[l]: LK=1 updates LR unconditionally (even when branch is not taken)
             let target = c.lr & 0xfffffffc
-            if branch_cond_taken(mut c, crbd, crba) {
-                if (insn & 1) != 0 { c.lr = c.npc }
-                c.npc = target
-            }
+            let taken = branch_cond_taken(mut c, crbd, crba)
+            if (insn & 1) != 0 { c.lr = c.npc }
+            if taken { c.npc = target }
         },
         33 => { set_cr_bit(mut c, crbd, (get_cr_bit(c, crba) | get_cr_bit(c, crbb)) ^ 1) }, // crnor
         50 => {
@@ -344,7 +413,7 @@ priv fn exec_op19(mut c: Cpu, insn: u32) {
             if !check_supervisor(mut c) { return }
             let old_ir_dr = c.msr & (MSR_IR | MSR_DR | MSR_PR)
             c.msr = (c.msr & 0xffff0000) | (c.srr1 & 0x0000ff73)
-            c.msr &= MSR_MASK
+            c.msr &= if c.is_601 { MSR_MASK } else { MSR_MASK_604 }
             if (c.msr & (MSR_IR | MSR_DR | MSR_PR)) != old_ir_dr {
                 // Keep TLB valid (tags include PR); no flush required.
             }
@@ -359,12 +428,11 @@ priv fn exec_op19(mut c: Cpu, insn: u32) {
         417 => { set_cr_bit(mut c, crbd, get_cr_bit(c, crba) | (get_cr_bit(c, crbb) ^ 1)) }, // crorc
         449 => { set_cr_bit(mut c, crbd, get_cr_bit(c, crba) | get_cr_bit(c, crbb)) }, // cror
         528 => {
-            // bcctr[l] (BO bit 2 is ignored; does not decrement CTR)
+            // bcctr[l] (BO bit 2 is ignored; does not decrement CTR; LK=1 updates LR unconditionally)
             let target = c.ctr & 0xfffffffc
-            if branch_cond_taken(mut c, crbd | 4, crba) {
-                if (insn & 1) != 0 { c.lr = c.npc }
-                c.npc = target
-            }
+            let taken = branch_cond_taken(mut c, crbd | 4, crba)
+            if (insn & 1) != 0 { c.lr = c.npc }
+            if taken { c.npc = target }
         },
         _ => { take_exception(mut c, EXC_PROGRAM, SRR1_PROG_ILL) },
     }
@@ -1012,13 +1080,15 @@ priv fn exec_op31(mut c: Cpu, mut b: Bus, insn: u32) {
         146 => {
             // mtmsr
             if !check_supervisor(mut c) { return }
-            c.msr = c.gpr[rd] & MSR_MASK
+            c.msr = c.gpr[rd] & (if c.is_601 { MSR_MASK } else { MSR_MASK_604 })
         },
         150 => {
-            // stwcx.
+            // stwcx.: on PowerPC 601/603/604/750 (Book II), succeeds whenever a reservation
+            // is held (regardless of whether ea matches lwarx's address; Apple's ROM/OS atomic
+            // queue enqueue uses lwarx(head) + stwcx.(tail)).
             let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
             let so: u32 = if (c.xer & XER_SO) != 0 { 1 } else { 0 }
-            if c.reserve_valid && c.reserve_addr == (ea & 0xfffffffc) {
+            if c.reserve_valid {
                 if mem_write32(mut c, mut b, ea, c.gpr[rd]) {
                     c.reserve_valid = false
                     set_cr_field(mut c, 0, 2 | so)
@@ -1102,6 +1172,22 @@ priv fn exec_op31(mut c: Cpu, mut b: Bus, insn: u32) {
             let ea = std.u32.wrapping_add(ea_ra_or_zero(c, ra), c.gpr[rb])
             if mem_read16(mut c, mut b, ea) is .Some(v) { c.gpr[rd] = sext16(v) }
         },
+        370 => {
+            // tlbia (PowerPC 604/750)
+            if !check_supervisor(mut c) { return }
+            tlb_flush_all(mut c)
+        },
+        371 => {
+            // mftb rD, TBR (268 = TBL, 269 = TBU)
+            let tbr = ((rb.to_u32()) << 5) | ra.to_u32()
+            if tbr == 268 {
+                c.gpr[rd] = (c.tb & 0xffffffff).to_u32()
+            } else if tbr == 269 {
+                c.gpr[rd] = ((c.tb >> 32) & 0xffffffff).to_u32()
+            } else {
+                take_exception(mut c, EXC_PROGRAM, SRR1_PROG_ILL)
+            }
+        },
         375 => {
             // lhaux
             let ea = std.u32.wrapping_add(c.gpr[ra], c.gpr[rb])
@@ -1173,6 +1259,10 @@ priv fn exec_op31(mut c: Cpu, mut b: Bus, insn: u32) {
             let res: u32 = if sh >= 32 { 0 } else { c.gpr[rd] >> sh }
             c.gpr[ra] = res
             if rc { update_cr0(mut c, res) }
+        },
+        566 => {
+            // tlbsync (PowerPC 604/750)
+            if !check_supervisor(mut c) { return }
         },
         567 => {
             // lfsux
@@ -1327,34 +1417,52 @@ priv fn exec_op31(mut c: Cpu, mut b: Bus, insn: u32) {
 
 priv fn advance_timers(mut c: Cpu, mut b: Bus) {
     b.cycles += 1
-    // PowerPC 601 RTCL ticks in 128ns increments (rollover at 1,000,000,000 ns -> RTCU += 1).
-    let next_rtcl = c.rtcl + 128
-    if next_rtcl >= 1000000000 {
-        c.rtcl = next_rtcl - 1000000000
-        c.rtcu = std.u32.wrapping_add(c.rtcu, 1)
-    } else {
-        c.rtcl = next_rtcl
-    }
-    // Decrementer: on PowerPC 601, DEC counts in nanoseconds (1 GHz nominal, 128ns ticks).
-    // On PDM machines, step DEC by model ns/instruction so Apple's booter measures true
-    // 6100/60 (<=60 MHz -> BoxFlag 0x45), 7100/66 (60..73 MHz -> 0x6A), and 8100/80 (73..100 MHz -> 0x3B).
-    let dec_step: u32 = if !b.is_pdm {
-        1
-    } else {
-        match b.pdm.model {
-            .PowerMac6100 => 16,
-            .PowerMac7100 => 13,
-            .PowerMac8100 => 11,
+    if c.is_601 {
+        // PowerPC 601 RTCL ticks in 128ns increments (rollover at 1,000,000,000 ns -> RTCU += 1).
+        let next_rtcl = c.rtcl + 128
+        if next_rtcl >= 1000000000 {
+            c.rtcl = next_rtcl - 1000000000
+            c.rtcu = std.u32.wrapping_add(c.rtcu, 1)
+        } else {
+            c.rtcl = next_rtcl
         }
-    }
-    let old_dec = c.dec
-    let new_dec = std.u32.wrapping_sub(old_dec, dec_step)
-    c.dec = new_dec
-    if (old_dec & 0x80000000) == 0 && (new_dec & 0x80000000) != 0 {
-        c.dec_pending = true
-    }
-    if b.is_pdm && (b.cycles & 63) == 0 {
-        b.irq_pending = pdm_sync(mut b.pdm, mut b.ram, b.cycles)
+        // Decrementer: on PowerPC 601, DEC counts in nanoseconds (1 GHz nominal, 128ns ticks).
+        // On PDM machines, step DEC by model ns/instruction so Apple's booter measures true
+        // 6100/60 (<=60 MHz -> BoxFlag 0x45), 7100/66 (60..73 MHz -> 0x6A), and 8100/80 (73..100 MHz -> 0x3B).
+        let dec_step: u32 = if !b.is_pdm {
+            1
+        } else {
+            match b.pdm.model {
+                .PowerMac6100 => 16,
+                .PowerMac7100 => 13,
+                .PowerMac8100 => 11,
+                _ => 16,
+            }
+        }
+        let old_dec = c.dec
+        let new_dec = std.u32.wrapping_sub(old_dec, dec_step)
+        c.dec = new_dec
+        if (old_dec & 0x80000000) == 0 && (new_dec & 0x80000000) != 0 {
+            c.dec_pending = true
+        }
+        if b.is_pdm && (b.cycles & 63) == 0 {
+            b.irq_pending = pdm_sync(mut b.pdm, mut b.ram, b.cycles)
+        }
+    } else {
+        // PowerPC 604/604e/750: 64-bit Time Base and Decrementer tick at bus_clk / 4 (12.53 MHz = 16 * VIA1).
+        // With TNT VIA1 at cycles/32, TB ticks every 2 cycles so TB/VIA1 = 16.
+        if !b.is_tnt || (b.cycles & 1) == 0 {
+            c.tb += 1
+            let old_dec = c.dec
+            let new_dec = std.u32.wrapping_sub(old_dec, 1)
+            c.dec = new_dec
+            if (old_dec & 0x80000000) == 0 && (new_dec & 0x80000000) != 0 {
+                c.dec_pending = true
+            }
+        }
+        if b.is_tnt && (b.cycles & 63) == 0 {
+            b.irq_pending = tnt_sync(mut b.tnt, mut b.ram, b.cycles)
+        }
     }
 }
 
@@ -1417,10 +1525,11 @@ pub fn step(mut c: Cpu, mut b: Bus) {
         14 => { c.gpr[rd] = std.u32.wrapping_add(ea_ra_or_zero(c, ra), simm) }, // addi / li
         15 => { c.gpr[rd] = std.u32.wrapping_add(ea_ra_or_zero(c, ra), uimm << 16) }, // addis / lis
         16 => {
-            // bc[l][a]
+            // bc[l][a]: LK=1 updates LR unconditionally (even when branch is not taken)
             let bd = sext16(insn & 0xfffc)
-            if branch_cond_taken(mut c, rd.to_u32(), ra.to_u32()) {
-                if (insn & 1) != 0 { c.lr = c.npc }
+            let taken = branch_cond_taken(mut c, rd.to_u32(), ra.to_u32())
+            if (insn & 1) != 0 { c.lr = c.npc }
+            if taken {
                 c.npc = if (insn & 2) != 0 { bd } else { std.u32.wrapping_add(c.pc, bd) }
             }
         },

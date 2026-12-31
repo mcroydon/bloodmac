@@ -1,0 +1,484 @@
+namespace macppc
+
+// Clean-room Apple MESH (Macintosh Enhanced SCSI Hardware, 343S1146) Fast SCSI-2 controller.
+// Mapped at 0xF3010000 (stride 0x10) inside Grand Central & Heathrow, paired with DBDMA channel 0.
+// Reuses macplus.Scsi multi-ID hard disk & CD-ROM target engine.
+
+pub const MESH_INTR_CMD_DONE: u32 = 0x01
+pub const MESH_INTR_EXCEPTION: u32 = 0x02
+pub const MESH_INTR_ERROR: u32 = 0x04
+
+pub const MESH_EXC_SEL_TO: u32 = 0x01
+pub const MESH_EXC_PHASE_MM: u32 = 0x02
+
+pub const MESH_BS0_IO: u32 = 0x01
+pub const MESH_BS0_CD: u32 = 0x02
+pub const MESH_BS0_MSG: u32 = 0x04
+pub const MESH_BS0_ATN: u32 = 0x08
+pub const MESH_BS0_REQ: u32 = 0x10
+
+pub const MESH_BS1_BSY: u32 = 0x40
+pub const MESH_BS1_RST: u32 = 0x80
+
+pub struct Mesh {
+    count_lo: u32 = 0,
+    count_hi: u32 = 0,
+    fifo: [u8; 16] = [0; 16],
+    fifo_head: u64 = 0,
+    fifo_cnt: u64 = 0,
+    sequence: u32 = 0,
+    bus_status0: u32 = 0,
+    bus_status1: u32 = 0,
+    exception: u32 = 0,
+    error: u32 = 0,
+    intr_mask: u32 = 0,
+    interrupt: u32 = 0,
+    source_id: u32 = 7,
+    dest_id: u32 = 0,
+    sync_param: u32 = 2,
+    sel_timeout: u32 = 0,
+    selected: bool = false,
+    dma_pending: bool = false,
+}
+
+pub fn mesh_irq(m: Mesh) -> bool {
+    (m.interrupt & m.intr_mask & 0x07) != 0
+}
+
+priv fn mesh_fifo_push(mut m: Mesh, v: u8) {
+    if m.fifo_cnt < 16 {
+        let tail = (m.fifo_head + m.fifo_cnt) & 15
+        m.fifo[tail] = v
+        m.fifo_cnt += 1
+    }
+}
+
+priv fn mesh_fifo_pop(mut m: Mesh) -> u8 {
+    if m.fifo_cnt == 0 { return 0 }
+    let v = m.fifo[m.fifo_head]
+    m.fifo_head = (m.fifo_head + 1) & 15
+    m.fifo_cnt -= 1
+    v
+}
+
+priv fn mesh_fifo_flush(mut m: Mesh) {
+    m.fifo_head = 0
+    m.fifo_cnt = 0
+}
+
+priv fn mesh_sync_bus_status(mut m: Mesh, s: macplus.Scsi) {
+    if !m.selected || s.phase == 0 {
+        m.bus_status0 = 0
+        m.bus_status1 = 0
+        return
+    }
+    let phase_bits: u32 = match s.phase {
+        1 => 0,                                         // DataOut
+        2 => MESH_BS0_IO,                               // DataIn
+        3 => MESH_BS0_CD,                               // Command
+        4 => MESH_BS0_CD | MESH_BS0_IO,                 // Status
+        5 => MESH_BS0_MSG | MESH_BS0_CD,                // MsgOut
+        6 => MESH_BS0_MSG | MESH_BS0_CD | MESH_BS0_IO,  // MsgIn
+        _ => 0,
+    }
+    let req: u32 = if s.target_req { MESH_BS0_REQ } else { 0 }
+    m.bus_status0 = (m.bus_status0 & MESH_BS0_ATN) | phase_bits | req
+    m.bus_status1 = if s.target_bsy { MESH_BS1_BSY } else { 0 }
+}
+
+priv fn mesh_get_count(m: Mesh) -> u32 {
+    let c = ((m.count_hi & 0xff) << 8) | (m.count_lo & 0xff)
+    if c == 0 { 65536 } else { c }
+}
+
+priv fn mesh_set_count(mut m: Mesh, c: u32) {
+    m.count_lo = c & 0xff
+    m.count_hi = (c >> 8) & 0xff
+}
+
+priv fn mesh_pump_data_in_dma(mut m: Mesh, mut s: macplus.Scsi, mut dbdma: Dbdma, mut ram: Vec<u8>) {
+    let rem = mesh_get_count(m)
+    while rem > 0 && s.phase == 2 {
+        let desc = dbdma_fetch(mut dbdma, 10, mut ram)
+        if !desc.ready || (desc.cmd != DBDMA_CMD_INPUT_MORE && desc.cmd != DBDMA_CMD_INPUT_LAST) {
+            break
+        }
+        let n = if desc.req_count < rem { desc.req_count } else { rem }
+        let moved: u32 = 0
+        for i in 0..n.to_u64() {
+            if s.phase != 2 { break }
+            let byte = macplus.scsi_esp_recv_byte(mut s)
+            let dst = desc.phy_addr.to_u64() + i
+            if dst < ram.len() { ram[dst] = byte }
+            moved += 1
+        }
+        rem -= moved
+        dbdma_finish(mut dbdma, 10, mut ram, desc, desc.req_count - moved)
+        if moved == 0 { break }
+    }
+    mesh_set_count(mut m, rem)
+}
+
+priv fn mesh_pump_data_out_dma(mut m: Mesh, mut s: macplus.Scsi, mut dbdma: Dbdma, mut ram: Vec<u8>) {
+    let rem = mesh_get_count(m)
+    while rem > 0 && s.phase == 1 {
+        let desc = dbdma_fetch(mut dbdma, 10, mut ram)
+        if !desc.ready || (desc.cmd != DBDMA_CMD_OUTPUT_MORE && desc.cmd != DBDMA_CMD_OUTPUT_LAST) {
+            break
+        }
+        let n = if desc.req_count < rem { desc.req_count } else { rem }
+        let moved: u32 = 0
+        for i in 0..n.to_u64() {
+            if s.phase != 1 { break }
+            let src = desc.phy_addr.to_u64() + i
+            let byte: u8 = if src < ram.len() { ram[src] } else { 0 }
+            macplus.scsi_esp_send_byte(mut s, byte)
+            moved += 1
+        }
+        rem -= moved
+        dbdma_finish(mut dbdma, 10, mut ram, desc, desc.req_count - moved)
+        if moved == 0 { break }
+    }
+    mesh_set_count(mut m, rem)
+}
+
+pub fn mesh_pump_dma(mut m: Mesh, mut s: macplus.Scsi, mut dbdma: Dbdma, mut ram: Vec<u8>) {
+    if !m.dma_pending {
+        let _ = dbdma_fetch(mut dbdma, 10, mut ram)
+        return
+    }
+    let cmd = m.sequence & 0x0f
+    if cmd == 6 && s.phase == 2 {
+        mesh_pump_data_in_dma(mut m, mut s, mut dbdma, mut ram)
+        let rem = ((m.count_hi & 0xff) << 8) | (m.count_lo & 0xff)
+        if rem == 0 || s.phase != 2 {
+            m.dma_pending = false
+            m.interrupt |= MESH_INTR_CMD_DONE
+            mesh_sync_bus_status(mut m, s)
+        }
+    } else if cmd == 5 && s.phase == 1 {
+        mesh_pump_data_out_dma(mut m, mut s, mut dbdma, mut ram)
+        let rem = ((m.count_hi & 0xff) << 8) | (m.count_lo & 0xff)
+        if rem == 0 || s.phase != 1 {
+            m.dma_pending = false
+            m.interrupt |= MESH_INTR_CMD_DONE
+            mesh_sync_bus_status(mut m, s)
+        }
+    }
+}
+
+priv fn mesh_exec_sequence(mut m: Mesh, mut s: macplus.Scsi, mut dbdma: Dbdma, mut ram: Vec<u8>, seq: u32) {
+    m.sequence = seq
+    m.dma_pending = false
+    let cmd = seq & 0x0f
+    let use_dma = (seq & 0x80) != 0
+    let atn = (seq & 0x20) != 0
+    if atn { m.bus_status0 |= MESH_BS0_ATN } else { m.bus_status0 &= MESH_BS0_ATN ^ 0xffffffff }
+
+    match cmd {
+        1 => {
+            // ARBITRATE
+            m.exception = 0
+            m.error = 0
+            m.interrupt |= MESH_INTR_CMD_DONE
+        },
+        2 => {
+            // SELECT
+            m.exception = 0
+            m.error = 0
+            let tid = (m.dest_id & 7).to_u64()
+            if macplus.scsi_esp_select(mut s, tid, atn) {
+                m.selected = true
+                mesh_sync_bus_status(mut m, s)
+                m.interrupt |= MESH_INTR_CMD_DONE
+            } else {
+                m.selected = false
+                m.bus_status0 = 0
+                m.bus_status1 = 0
+                m.exception |= MESH_EXC_SEL_TO
+                m.interrupt |= MESH_INTR_CMD_DONE | MESH_INTR_EXCEPTION
+            }
+        },
+        3 => {
+            // COMMAND (send CDB bytes from FIFO or DBDMA)
+            if s.phase != 3 {
+                m.exception |= MESH_EXC_PHASE_MM
+                m.interrupt |= MESH_INTR_CMD_DONE | MESH_INTR_EXCEPTION
+            } else if use_dma {
+                let rem = mesh_get_count(m)
+                while rem > 0 && s.phase == 3 {
+                    let desc = dbdma_fetch(mut dbdma, 10, mut ram)
+                    if !desc.ready { break }
+                    let n = if desc.req_count < rem { desc.req_count } else { rem }
+                    let moved: u32 = 0
+                    for i in 0..n.to_u64() {
+                        if s.phase != 3 { break }
+                        let src = desc.phy_addr.to_u64() + i
+                        let byte: u8 = if src < ram.len() { ram[src] } else { 0 }
+                        macplus.scsi_esp_send_byte(mut s, byte)
+                        moved += 1
+                    }
+                    rem -= moved
+                    dbdma_finish(mut dbdma, 10, mut ram, desc, desc.req_count - moved)
+                    if moved == 0 { break }
+                }
+                mesh_set_count(mut m, rem)
+                m.interrupt |= MESH_INTR_CMD_DONE
+            } else {
+                let rem = mesh_get_count(m)
+                while rem > 0 && m.fifo_cnt > 0 && s.phase == 3 {
+                    let b = mesh_fifo_pop(mut m)
+                    macplus.scsi_esp_send_byte(mut s, b)
+                    rem -= 1
+                }
+                mesh_set_count(mut m, rem)
+                if rem == 0 || s.phase != 3 {
+                    m.interrupt |= MESH_INTR_CMD_DONE
+                }
+            }
+            mesh_sync_bus_status(mut m, s)
+        },
+        4 => {
+            // STATUS (read status byte into FIFO or DBDMA)
+            if s.phase != 4 {
+                m.exception |= MESH_EXC_PHASE_MM
+                m.interrupt |= MESH_INTR_CMD_DONE | MESH_INTR_EXCEPTION
+            } else {
+                let st = macplus.scsi_esp_recv_byte(mut s)
+                if use_dma {
+                    let desc = dbdma_fetch(mut dbdma, 10, mut ram)
+                    if desc.ready && desc.req_count > 0 && desc.phy_addr.to_u64() < ram.len() {
+                        ram[desc.phy_addr.to_u64()] = st
+                        dbdma_finish(mut dbdma, 10, mut ram, desc, desc.req_count - 1)
+                    }
+                } else {
+                    mesh_fifo_push(mut m, st)
+                }
+                mesh_set_count(mut m, 0)
+                m.interrupt |= MESH_INTR_CMD_DONE
+            }
+            mesh_sync_bus_status(mut m, s)
+        },
+        5 => {
+            // DATA_OUT
+            if s.phase != 1 {
+                m.exception |= MESH_EXC_PHASE_MM
+                m.interrupt |= MESH_INTR_CMD_DONE | MESH_INTR_EXCEPTION
+            } else if use_dma {
+                mesh_pump_data_out_dma(mut m, mut s, mut dbdma, mut ram)
+                let rem = ((m.count_hi & 0xff) << 8) | (m.count_lo & 0xff)
+                if rem == 0 || s.phase != 1 {
+                    m.interrupt |= MESH_INTR_CMD_DONE
+                } else {
+                    m.dma_pending = true
+                }
+            } else {
+                let rem = mesh_get_count(m)
+                while rem > 0 && m.fifo_cnt > 0 && s.phase == 1 {
+                    let b = mesh_fifo_pop(mut m)
+                    macplus.scsi_esp_send_byte(mut s, b)
+                    rem -= 1
+                }
+                mesh_set_count(mut m, rem)
+                if rem == 0 || s.phase != 1 { m.interrupt |= MESH_INTR_CMD_DONE }
+            }
+            mesh_sync_bus_status(mut m, s)
+        },
+        6 => {
+            // DATA_IN
+            if s.phase != 2 {
+                m.exception |= MESH_EXC_PHASE_MM
+                m.interrupt |= MESH_INTR_CMD_DONE | MESH_INTR_EXCEPTION
+            } else if use_dma {
+                mesh_pump_data_in_dma(mut m, mut s, mut dbdma, mut ram)
+                let rem = ((m.count_hi & 0xff) << 8) | (m.count_lo & 0xff)
+                if rem == 0 || s.phase != 2 {
+                    m.interrupt |= MESH_INTR_CMD_DONE
+                } else {
+                    m.dma_pending = true
+                }
+            } else {
+                let rem = mesh_get_count(m)
+                while rem > 0 && m.fifo_cnt < 16 && s.phase == 2 {
+                    mesh_fifo_push(mut m, macplus.scsi_esp_recv_byte(mut s))
+                    rem -= 1
+                }
+                mesh_set_count(mut m, rem)
+                if (rem == 0 && m.fifo_cnt == 0) || (s.phase != 2 && m.fifo_cnt == 0) {
+                    m.interrupt |= MESH_INTR_CMD_DONE
+                }
+            }
+            mesh_sync_bus_status(mut m, s)
+        },
+        7 => {
+            // MSG_OUT
+            if s.phase == 5 {
+                let rem = mesh_get_count(m)
+                while rem > 0 && m.fifo_cnt > 0 && s.phase == 5 {
+                    let b = mesh_fifo_pop(mut m)
+                    macplus.scsi_esp_send_byte(mut s, b)
+                    rem -= 1
+                }
+                // If FIFO had no byte yet, consume remaining via default IDENTIFY 0x80
+                if s.phase == 5 && rem > 0 {
+                    macplus.scsi_esp_send_byte(mut s, 0x80)
+                    rem -= 1
+                }
+                mesh_set_count(mut m, rem)
+            }
+            m.interrupt |= MESH_INTR_CMD_DONE
+            mesh_sync_bus_status(mut m, s)
+        },
+        8 => {
+            // MSG_IN
+            if s.phase != 6 {
+                m.exception |= MESH_EXC_PHASE_MM
+                m.interrupt |= MESH_INTR_CMD_DONE | MESH_INTR_EXCEPTION
+            } else {
+                let msg = macplus.scsi_esp_recv_byte(mut s)
+                if use_dma {
+                    let desc = dbdma_fetch(mut dbdma, 10, mut ram)
+                    if desc.ready && desc.req_count > 0 && desc.phy_addr.to_u64() < ram.len() {
+                        ram[desc.phy_addr.to_u64()] = msg
+                        dbdma_finish(mut dbdma, 10, mut ram, desc, desc.req_count - 1)
+                    }
+                } else {
+                    mesh_fifo_push(mut m, msg)
+                }
+                mesh_set_count(mut m, 0)
+                m.interrupt |= MESH_INTR_CMD_DONE
+            }
+            mesh_sync_bus_status(mut m, s)
+        },
+        9 => {
+            // BUS_FREE: if target already disconnected (phase 0), complete cleanly (CMD_DONE only).
+            // If target is still asserting BSY/REQ for another phase, do NOT disconnect:
+            // raise PHASE_MM + CMD_DONE so the driver reads BUS_STATUS0 for the next phase!
+            if !m.selected || s.phase == 0 {
+                macplus.scsi_reset_bus(mut s)
+                m.selected = false
+                m.bus_status0 = 0
+                m.bus_status1 = 0
+                m.interrupt |= MESH_INTR_CMD_DONE
+            } else {
+                mesh_sync_bus_status(mut m, s)
+                m.exception |= MESH_EXC_PHASE_MM
+                m.interrupt |= MESH_INTR_CMD_DONE | MESH_INTR_EXCEPTION
+            }
+        },
+        10 | 11 | 12 | 13 => {
+            // EN_PARITY / DIS_PARITY / EN_RESELECT / DIS_RESELECT
+        },
+        14 => {
+            // RESET_MESH
+            mesh_fifo_flush(mut m)
+            macplus.scsi_reset_bus(mut s)
+            m.selected = false
+            m.bus_status0 = 0
+            m.bus_status1 = 0
+            m.exception = 0
+            m.error = 0
+            m.count_lo = 0
+            m.count_hi = 0
+            m.interrupt = MESH_INTR_CMD_DONE
+        },
+        15 => {
+            // FLUSH_FIFO
+            mesh_fifo_flush(mut m)
+        },
+        _ => {},
+    }
+}
+
+pub fn mesh_read8(mut m: Mesh, mut s: macplus.Scsi, off: u32) -> u32 {
+    let reg = (off >> 4) & 0x0f
+    match reg {
+        0 => m.count_lo,
+        1 => m.count_hi,
+        2 => {
+            let v = mesh_fifo_pop(mut m).to_u32()
+            // Refill PIO DATA_IN FIFO if bytes remain; fire CMD_DONE once FIFO drains at end of count/phase.
+            if (m.sequence & 0x8f) == 6 {
+                let rem = ((m.count_hi & 0xff) << 8) | (m.count_lo & 0xff)
+                if rem > 0 && s.phase == 2 && m.fifo_cnt < 16 {
+                    mesh_fifo_push(mut m, macplus.scsi_esp_recv_byte(mut s))
+                    let nrem = rem - 1
+                    mesh_set_count(mut m, nrem)
+                }
+                let rem_after = ((m.count_hi & 0xff) << 8) | (m.count_lo & 0xff)
+                if m.fifo_cnt == 0 && (rem_after == 0 || s.phase != 2) {
+                    m.interrupt |= MESH_INTR_CMD_DONE
+                    mesh_sync_bus_status(mut m, s)
+                }
+            }
+            v
+        },
+        3 => m.sequence,
+        4 => m.bus_status0,
+        5 => m.bus_status1,
+        6 => m.fifo_cnt.to_u32(),
+        7 => m.exception,
+        8 => m.error,
+        9 => m.intr_mask,
+        10 => m.interrupt,
+        11 => m.source_id,
+        12 => m.dest_id,
+        13 => m.sync_param,
+        14 => 0xe2, // MESH chip ID
+        15 => m.sel_timeout,
+        _ => 0,
+    }
+}
+
+pub fn mesh_write8(mut m: Mesh, mut s: macplus.Scsi, mut dbdma: Dbdma, mut ram: Vec<u8>, off: u32, val: u32) {
+    let reg = (off >> 4) & 0x0f
+    let v = val & 0xff
+    match reg {
+        0 => { m.count_lo = v },
+        1 => { m.count_hi = v },
+        2 => {
+            mesh_fifo_push(mut m, v.to_u8())
+            // Drain PIO COMMAND / DATA_OUT / MSG_OUT if sequence is active
+            let scmd = m.sequence & 0x8f
+            if scmd == 3 || scmd == 5 || scmd == 7 {
+                let rem = ((m.count_hi & 0xff) << 8) | (m.count_lo & 0xff)
+                let want_phase: u64 = if scmd == 3 { 3 } else if scmd == 5 { 1 } else { 5 }
+                while rem > 0 && m.fifo_cnt > 0 && s.phase == want_phase {
+                    let b = mesh_fifo_pop(mut m)
+                    macplus.scsi_esp_send_byte(mut s, b)
+                    rem -= 1
+                }
+                mesh_set_count(mut m, rem)
+                if rem == 0 || s.phase != want_phase {
+                    m.interrupt |= MESH_INTR_CMD_DONE
+                    mesh_sync_bus_status(mut m, s)
+                }
+            }
+        },
+        3 => { mesh_exec_sequence(mut m, mut s, mut dbdma, mut ram, v) },
+        4 => { m.bus_status0 = v },
+        5 => {
+            if (v & MESH_BS1_RST) != 0 {
+                macplus.scsi_reset_bus(mut s)
+                m.selected = false
+                m.bus_status0 = 0
+                m.bus_status1 = MESH_BS1_RST
+            } else {
+                m.bus_status1 = v
+            }
+        },
+        7 => { m.exception &= v ^ 0xff },
+        8 => { m.error &= v ^ 0xff },
+        9 => { m.intr_mask = v & 0x07 },
+        10 => {
+            m.interrupt &= v ^ 0xff
+            if (v & MESH_INTR_EXCEPTION) != 0 { m.exception = 0 }
+            if (v & MESH_INTR_ERROR) != 0 { m.error = 0 }
+        },
+        11 => { m.source_id = v & 7 },
+        12 => { m.dest_id = v & 7 },
+        13 => { m.sync_param = v },
+        15 => { m.sel_timeout = v },
+        _ => {},
+    }
+}

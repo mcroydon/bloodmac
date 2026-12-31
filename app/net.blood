@@ -823,3 +823,50 @@ test "End-to-end Power Macintosh 6100 MACE DMA exchanges ARP and DHCP with NatRo
         assert (macppc.phys_read8(mut b, 0x50f2a008) & 0x20) == 0
     }
 }
+
+test "End-to-end Power Macintosh 7500 MACE DBDMA exchanges DHCP with NatRouter" {
+    let b = macppc.new_tnt_bus(.PowerMac7500, 1048576, Vec.filled(4096, 0))
+    let r = new_nat_router(true)
+    // 1. Verify MACE Am79C940 chip ID at Grand Central 0xF3011000 & PROM checksum at 0xF3019000
+    assert macppc.phys_read8(mut b, 0xf3011100) == 0x40
+    assert macppc.phys_read8(mut b, 0xf3011110) == 0x09
+    let xsum: u32 = 0
+    for i in 0..8 {
+        xsum ^= macppc.phys_read8(mut b, 0xf3019000 + (i.to_u32() << 4))
+    }
+    assert xsum == 0xff
+    // 2. Enable MACE TX/RX (MACCC=0x03) and stage DHCP DISCOVER via DBDMA ch 2 (0xF3008200)
+    macppc.phys_write8(mut b, 0xf30110d0, 0x03)
+    let pmac = b.tnt.mace.mac
+    let dp: Vec<u8> = Vec.filled(260, 0)
+    dp[0] = 1; dp[1] = 1; dp[2] = 6; wr32(mut dp, 4, 0x7500cafe)
+    for i in 0..6 { dp[28 + i] = pmac[i] }
+    dp[236] = 99; dp[237] = 130; dp[238] = 83; dp[239] = 99
+    dp[240] = 53; dp[241] = 1; dp[242] = 1; dp[243] = 255
+    let disc = build_udp_frame(mut r, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 0, 68, 0xffffffff, 67, dp.view_of())
+    for i in 0..6 { disc[6 + i] = pmac[i] }
+    for i in 0..disc.len() { b.ram[0x40000 + i] = disc[i] }
+    macppc.dbdma_ram_write32_le(mut b.ram, 0x30000, (macppc.DBDMA_CMD_OUTPUT_LAST << 28) | (3 << 20) | disc.len().to_u32())
+    macppc.dbdma_ram_write32_le(mut b.ram, 0x30004, 0x40000)
+    macppc.dbdma_ram_write32_le(mut b.ram, 0x30010, macppc.DBDMA_CMD_STOP << 28)
+    macppc.phys_write32(mut b, 0xf300820c, std.u32.swap_bytes(0x30000))
+    macppc.phys_write32(mut b, 0xf3008200, std.u32.swap_bytes((macppc.DBDMA_RUN << 16) | macppc.DBDMA_RUN))
+    let p_tx = macppc.mace_take_tx(mut b.tnt.mace)
+    assert p_tx.len() == 1 && p_tx[0].len() == disc.len()
+    // 3. Program DBDMA ch 3 (0xF3008300) RX descriptor and deliver NatRouter DHCP OFFER
+    macppc.dbdma_ram_write32_le(mut b.ram, 0x31000, (macppc.DBDMA_CMD_INPUT_LAST << 28) | (3 << 20) | 1536)
+    macppc.dbdma_ram_write32_le(mut b.ram, 0x31004, 0x50000)
+    macppc.dbdma_ram_write32_le(mut b.ram, 0x31010, macppc.DBDMA_CMD_STOP << 28)
+    macppc.phys_write32(mut b, 0xf300830c, std.u32.swap_bytes(0x31000))
+    macppc.phys_write32(mut b, 0xf3008300, std.u32.swap_bytes((macppc.DBDMA_RUN << 16) | macppc.DBDMA_RUN))
+    let offer = nat_handle_local(mut r, p_tx[0].view_of())
+    assert offer is .Some(_)
+    if offer is .Some(rep) {
+        assert macppc.mace_push_rx(mut b.tnt.mace, rep.view_of())
+        macppc.tnt_deliver_mace_rx(mut b.tnt, mut b.ram)
+        b.irq_pending = macppc.tnt_update_irqs(mut b.tnt)
+        // Verify BOOTP reply = 2, offered IP = NAT_GUEST_IP, and Grand Central DBDMA ch 3 IRQ bit 3
+        assert b.ram[0x50000 + 42] == 2 && rd32(b.ram.view_of(), 0x50000 + 42 + 16) == NAT_GUEST_IP
+        assert (b.tnt.gc_levels & macppc.GC_IRQ_DMA_ENET_RX) != 0
+    }
+}

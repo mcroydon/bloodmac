@@ -1,0 +1,234 @@
+namespace macppc
+
+// Clean-room Apple Descriptor-Based DMA (DBDMA) controller for Grand Central & Heathrow.
+// 16 channels, each at stride 0x100 bytes in the I/O ASIC (0xF3008000..0xF3008FFF).
+// All DBDMA registers and 16-byte RAM command descriptors are little-endian.
+
+pub const DBDMA_RUN: u32 = 0x8000
+pub const DBDMA_PAUSE: u32 = 0x4000
+pub const DBDMA_FLUSH: u32 = 0x2000
+pub const DBDMA_WAKE: u32 = 0x1000
+pub const DBDMA_DEAD: u32 = 0x0800
+pub const DBDMA_ACTIVE: u32 = 0x0400
+pub const DBDMA_BT: u32 = 0x0100
+
+pub const DBDMA_CMD_OUTPUT_MORE: u32 = 0
+pub const DBDMA_CMD_OUTPUT_LAST: u32 = 1
+pub const DBDMA_CMD_INPUT_MORE: u32 = 2
+pub const DBDMA_CMD_INPUT_LAST: u32 = 3
+pub const DBDMA_CMD_STORE_QUAD: u32 = 4
+pub const DBDMA_CMD_LOAD_QUAD: u32 = 5
+pub const DBDMA_CMD_NOP: u32 = 6
+pub const DBDMA_CMD_STOP: u32 = 7
+
+@derive(Copy)
+pub struct DbdmaChannel {
+    status: u32 = 0,
+    cmd_ptr: u32 = 0,
+    intr_sel: u32 = 0,
+    branch_sel: u32 = 0,
+    wait_sel: u32 = 0,
+    irq: bool = false,
+}
+
+pub struct Dbdma {
+    ch: [DbdmaChannel; 16] = [DbdmaChannel {}; 16],
+}
+
+pub fn dbdma_ram_read32_le(ram: [u8], addr: u32) -> u32 {
+    let a = addr.to_u64()
+    if a + 3 >= ram.len() { return 0 }
+    ram[a].to_u32()
+        | (ram[a + 1].to_u32() << 8)
+        | (ram[a + 2].to_u32() << 16)
+        | (ram[a + 3].to_u32() << 24)
+}
+
+pub fn dbdma_ram_write32_le(mut ram: Vec<u8>, addr: u32, v: u32) {
+    let a = addr.to_u64()
+    if a + 3 >= ram.len() { return }
+    ram[a] = (v & 255).to_u8()
+    ram[a + 1] = ((v >> 8) & 255).to_u8()
+    ram[a + 2] = ((v >> 16) & 255).to_u8()
+    ram[a + 3] = ((v >> 24) & 255).to_u8()
+}
+
+pub fn dbdma_ram_write16_le(mut ram: Vec<u8>, addr: u32, v: u32) {
+    let a = addr.to_u64()
+    if a + 1 >= ram.len() { return }
+    ram[a] = (v & 255).to_u8()
+    ram[a + 1] = ((v >> 8) & 255).to_u8()
+}
+
+priv fn dbdma_cond_met(sel: u32, status: u32, cond: u32) -> bool {
+    if cond == 0 { return false }
+    if cond == 3 { return true }
+    let mask = (sel >> 16) & 0xff
+    let val = sel & 0xff
+    let matched = (status & mask) == (val & mask)
+    if cond == 1 { matched } else { !matched }
+}
+
+pub fn dbdma_read32(d: Dbdma, off: u32) -> u32 {
+    let idx = ((off >> 8) & 15).to_u64()
+    let reg = off & 0xff
+    let c = d.ch[idx]
+    match reg {
+        0x00 | 0x04 => c.status,
+        0x08 => 0, // commandPtrHi
+        0x0c => c.cmd_ptr,
+        0x10 => c.intr_sel,
+        0x14 => c.branch_sel,
+        0x18 => c.wait_sel,
+        _ => 0,
+    }
+}
+
+pub fn dbdma_write32(mut d: Dbdma, off: u32, val: u32) {
+    let idx = ((off >> 8) & 15).to_u64()
+    let reg = off & 0xff
+    match reg {
+        0x00 => {
+            // ChannelControl: upper 16 bits = mask, lower 16 bits = value.
+            // Writable bits: RUN(15), PAUSE(14), FLUSH(13), WAKE(12), S0..S7(0..7).
+            let mask = (val >> 16) & 0xf0ff
+            let bits = val & mask
+            let cur = d.ch[idx].status
+            let next = (cur & (mask ^ 0xffffffff)) | bits
+            // Clearing RUN clears ACTIVE, FLUSH, WAKE, DEAD, BT.
+            if (next & DBDMA_RUN) == 0 {
+                d.ch[idx].status = next & 0x40ff
+                d.ch[idx].irq = false
+            } else if (next & DBDMA_PAUSE) != 0 {
+                // Setting PAUSE deactivates the channel while keeping RUN set.
+                d.ch[idx].status = next & ((DBDMA_ACTIVE | DBDMA_FLUSH | DBDMA_WAKE) ^ 0xffffffff)
+            } else {
+                // Activate when RUN transitions 0->1, WAKE is written 1, or PAUSE transitions 1->0;
+                // otherwise preserve current ACTIVE (e.g. stay inactive after a STOP descriptor).
+                let start = (cur & DBDMA_RUN) == 0 || (bits & DBDMA_WAKE) != 0 || (cur & DBDMA_PAUSE) != 0
+                let active: u32 = if start { DBDMA_ACTIVE } else { cur & DBDMA_ACTIVE }
+                d.ch[idx].status = (next & ((DBDMA_DEAD | DBDMA_FLUSH | DBDMA_WAKE | DBDMA_ACTIVE) ^ 0xffffffff)) | active
+            }
+        },
+        0x0c => {
+            if (d.ch[idx].status & (DBDMA_RUN | DBDMA_ACTIVE)) == 0 {
+                d.ch[idx].cmd_ptr = val & 0xfffffff0
+            }
+        },
+        0x10 => { d.ch[idx].intr_sel = val },
+        0x14 => { d.ch[idx].branch_sel = val },
+        0x18 => { d.ch[idx].wait_sel = val },
+        _ => {},
+    }
+}
+
+// Execute non-data commands (NOP, STORE_QUAD, LOAD_QUAD, STOP) and return
+// (has_data_cmd, cmd, phy_addr, req_count, raw_w0, cmd_dep) if ready for data I/O.
+@derive(Copy)
+pub struct DbdmaDesc {
+    ready: bool = false,
+    cmd: u32 = 0,
+    phy_addr: u32 = 0,
+    req_count: u32 = 0,
+    intr_cond: u32 = 0,
+    branch_cond: u32 = 0,
+    cmd_dep: u32 = 0,
+}
+
+pub fn dbdma_fetch(mut d: Dbdma, ch_idx: u64, mut ram: Vec<u8>) -> DbdmaDesc {
+    for _ in 0..32 {
+        let st = d.ch[ch_idx].status
+        if (st & DBDMA_RUN) == 0 || (st & DBDMA_PAUSE) != 0 || (st & DBDMA_ACTIVE) == 0 {
+            return DbdmaDesc {}
+        }
+        let ptr = d.ch[ch_idx].cmd_ptr
+        if ptr.to_u64() + 16 > ram.len() {
+            d.ch[ch_idx].status = (st & (DBDMA_ACTIVE ^ 0xffffffff)) | DBDMA_DEAD
+            return DbdmaDesc {}
+        }
+        let w0 = dbdma_ram_read32_le(ram.view_of(), ptr)
+        let phy_addr = dbdma_ram_read32_le(ram.view_of(), ptr + 4)
+        let cmd_dep = dbdma_ram_read32_le(ram.view_of(), ptr + 8)
+        let req_count = w0 & 0xffff
+        let cmd = (w0 >> 28) & 15
+        let intr_cond = (w0 >> 20) & 3
+        let branch_cond = (w0 >> 18) & 3
+        if cmd == DBDMA_CMD_STOP {
+            let xfer_st = (d.ch[ch_idx].status & 0xffff) | DBDMA_ACTIVE
+            dbdma_ram_write32_le(mut ram, ptr + 12, xfer_st << 16)
+            d.ch[ch_idx].status &= DBDMA_ACTIVE ^ 0xffffffff
+            if dbdma_cond_met(d.ch[ch_idx].intr_sel, d.ch[ch_idx].status, intr_cond) {
+                d.ch[ch_idx].irq = true
+            }
+            return DbdmaDesc {}
+        }
+        if cmd == DBDMA_CMD_NOP {
+            let branched = dbdma_cond_met(d.ch[ch_idx].branch_sel, d.ch[ch_idx].status, branch_cond)
+            let xfer_st = (d.ch[ch_idx].status & 0xffff) | (if branched { DBDMA_BT } else { 0 })
+            dbdma_ram_write32_le(mut ram, ptr + 12, xfer_st << 16)
+            if dbdma_cond_met(d.ch[ch_idx].intr_sel, d.ch[ch_idx].status, intr_cond) {
+                d.ch[ch_idx].irq = true
+            }
+            d.ch[ch_idx].cmd_ptr = if branched { cmd_dep & 0xfffffff0 } else { std.u32.wrapping_add(ptr, 16) }
+            continue
+        }
+        if cmd == DBDMA_CMD_STORE_QUAD {
+            let cnt = req_count & 7
+            let a = phy_addr.to_u64()
+            if cnt == 4 && a + 3 < ram.len() {
+                dbdma_ram_write32_le(mut ram, phy_addr, cmd_dep)
+            } else if cnt == 2 && a + 1 < ram.len() {
+                dbdma_ram_write16_le(mut ram, phy_addr, cmd_dep)
+            } else if cnt == 1 && a < ram.len() {
+                ram[a] = (cmd_dep & 255).to_u8()
+            }
+            dbdma_ram_write32_le(mut ram, ptr + 12, (d.ch[ch_idx].status & 0xffff) << 16)
+            if dbdma_cond_met(d.ch[ch_idx].intr_sel, d.ch[ch_idx].status, intr_cond) {
+                d.ch[ch_idx].irq = true
+            }
+            d.ch[ch_idx].cmd_ptr = std.u32.wrapping_add(ptr, 16)
+            continue
+        }
+        if cmd == DBDMA_CMD_LOAD_QUAD {
+            let cnt = req_count & 7
+            let a = phy_addr.to_u64()
+            let loaded: u32 = if cnt == 4 && a + 3 < ram.len() {
+                dbdma_ram_read32_le(ram.view_of(), phy_addr)
+            } else if cnt == 2 && a + 1 < ram.len() {
+                ram[a].to_u32() | (ram[a + 1].to_u32() << 8)
+            } else if cnt == 1 && a < ram.len() {
+                ram[a].to_u32()
+            } else {
+                0
+            }
+            dbdma_ram_write32_le(mut ram, ptr + 8, loaded)
+            dbdma_ram_write32_le(mut ram, ptr + 12, (d.ch[ch_idx].status & 0xffff) << 16)
+            if dbdma_cond_met(d.ch[ch_idx].intr_sel, d.ch[ch_idx].status, intr_cond) {
+                d.ch[ch_idx].irq = true
+            }
+            d.ch[ch_idx].cmd_ptr = std.u32.wrapping_add(ptr, 16)
+            continue
+        }
+        return DbdmaDesc {
+            ready: true,
+            cmd,
+            phy_addr,
+            req_count,
+            intr_cond,
+            branch_cond,
+            cmd_dep,
+        }
+    }
+    DbdmaDesc {}
+}
+
+pub fn dbdma_finish(mut d: Dbdma, ch_idx: u64, mut ram: Vec<u8>, desc: DbdmaDesc, res_count: u32) {
+    let ptr = d.ch[ch_idx].cmd_ptr
+    let branched = dbdma_cond_met(d.ch[ch_idx].branch_sel, d.ch[ch_idx].status, desc.branch_cond)
+    let xfer_st = (d.ch[ch_idx].status & 0xffff) | (if branched { DBDMA_BT } else { 0 })
+    dbdma_ram_write32_le(mut ram, ptr + 12, (xfer_st << 16) | (res_count & 0xffff))
+    if dbdma_cond_met(d.ch[ch_idx].intr_sel, d.ch[ch_idx].status, desc.intr_cond) {
+        d.ch[ch_idx].irq = true
+    }
+    d.ch[ch_idx].cmd_ptr = if branched { desc.cmd_dep & 0xfffffff0 } else { std.u32.wrapping_add(ptr, 16) }
+}

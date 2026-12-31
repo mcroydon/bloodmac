@@ -1,10 +1,11 @@
 # Bloodmac backlog
 
-Bloodmac covers **32 classic Macintosh models** across 1984–1994 (128K through
+Bloodmac covers **34 classic Macintosh models** across 1984–1996 (128K through
 Color Classic II, PowerBook 100/140/170/520c/540c, Macintosh IIfx, **Quadra 700 /
-650 / 800 / 900 / 950**, and **Power Macintosh 6100 / 7100 / 8100**; System 1.0
-through **Mac OS 8.1**, up to 128 MiB RAM and 24-bit Millions of Colors; see
-[ROADMAP.md](ROADMAP.md)). Upcoming work is organized by track:
+650 / 800 / 900 / 950**, **Power Macintosh 6100 / 7100 / 8100**, and **Power
+Macintosh 7500 / 8500**; System 1.0 through **Mac OS 9.1**, up to 128 MiB RAM
+and 32-bit Millions of Colors; see [ROADMAP.md](ROADMAP.md)). Upcoming work is
+organized by track:
 
 ## Track 3 (complete) — Portables & Macintosh IIfx
 
@@ -105,12 +106,23 @@ through **Mac OS 8.1**, up to 128 MiB RAM and 24-bit Millions of Colors; see
   `.iso` CD-ROM discovery, and pinned Mac OS 8.1 Finder + SWIM3 floppy
   regressions (`tools/pm6100-test.sh`).
 
-## Track 9 (`0.4.0`) — PCI Power Macintosh & Mac OS 8.6–9.1
+## Track 9 (complete — `0.4.0`) — PCI Power Macintosh & Mac OS 8.6–9.1
 
-- [ ] **PowerPC 604 / 750 (G3) & PCI Power Macintosh** — add split IBAT/DBAT
-  604/G3 CPU/MMU support, Bandit PCI host bridge, Grand Central / Heathrow I/O,
-  MESH SCSI, DBDMA, and boot Power Macintosh 7500 / 8500 / 9500 / G3 to
-  **Mac OS 8.6 – 9.1**.
+- [x] **PowerPC 604 CPU/MMU & TNT PCI Power Macintosh 7500 / 8500** — split
+  IBAT/DBAT 604 CPU/MMU (`mftb`/`tlbia`/`tlbsync`, Book II `lwarx`/`stwcx.`,
+  unconditional `LR` on untaken `bcl*`), Hammerhead, Bandit PCI, Chaos VCI,
+  Control/RaDACal live CRTC 32-bit video (13"/16"), Grand Central I/O ASIC,
+  16-ch DBDMA, MESH internal Fast SCSI-2 + Curio 53C94 external/CD-ROM SCSI,
+  CUDA, SWIM3 DBDMA floppies, MACE DBDMA Ethernet (`--eth-nat` & AFP 2.2),
+  AWACS DBDMA audio, 8 KiB NVRAM, save/load state, Native Launcher, and pinned
+  **Mac OS 7.5.3 / 8.1 / 8.6 / 9.1** 32-bit Platinum Finder regressions
+  (`tools/pm7500-test.sh`).
+
+## Track 10 — Beige G3 (Gossamer) / PCI Graphics & Mac OS 9.2.2
+
+- [ ] **Power Macintosh 9500 (Tsunami) & Power Macintosh G3 (Gossamer)** — dual
+  Bandit / Grackle PCI bridges, ATI Mach64 / Rage II+ PCI video, PowerPC 750
+  (G3) + Heathrow I/O ASIC, IDE/ATA storage, and Mac OS 9.2.2.
 
 ## Track 2 (complete — `0.2.0`) — 68040 Quadra family (Mac OS 7.5.3 – 8.1)
 

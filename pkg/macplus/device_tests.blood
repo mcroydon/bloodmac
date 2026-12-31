@@ -853,3 +853,26 @@ test "PowerBook 100 bus map, 640x400 LCD, RAM sizes, and save/load state" {
     assert load_state(mut c2, mut b2, snap)
     assert c2.pc == c.pc && read_byte(mut b2, 0xfa8000, 5)? == 0x80
 }
+
+test "read-only raw HFS CD-ROM wrapper sets write-protect flags, _SCSIRead selector, and rejects WRITE" {
+    let raw: Vec<u8> = Vec.filled(4096, 0)
+    raw[0] = 0x4c; raw[1] = 0x4b       // "LK" boot blocks
+    raw[1024] = 0x42; raw[1025] = 0x44 // "BD" HFS MDB
+    assert is_raw_hfs_volume(raw.view_of())
+    let wrapped = wrap_raw_hfs_scsi_mode(raw.view_of(), true)
+    assert wrapped.len() == 4096 + 4096
+    // Read-only driver flags and _SCSIRead (5) selector (not _SCSIRBlind 8)
+    assert wrapped[2048 + 0x26] == 0x4d && wrapped[2048 + 0x27] == 0x20
+    assert wrapped[2048 + 0x50] == 0x80 && wrapped[2048 + 0x51] == 0x08
+    assert wrapped[2048 + 0x7c] == 0x4d && wrapped[2048 + 0x7d] == 0x00
+    assert wrapped[2048 + 0x208] == 0x00 && wrapped[2048 + 0x209] == 0x05
+    // Mount via mount_scsi_cdrom_at -> marked readonly, WRITE(10) returns CHECK CONDITION / Data Protect
+    let s = Scsi {}
+    mount_scsi_cdrom_at(mut s, 3, raw.view_of())
+    assert s.targets[3].readonly && s.targets[3].kind == .Disk
+    assert scsi_esp_select(mut s, 3, false)
+    // Send WRITE(10) LBA 8 count 1: 2A 00 00 00 00 08 00 00 01 00
+    let cdb: [u8; 10] = [0x2a, 0, 0, 0, 0, 8, 0, 0, 1, 0]
+    for b in cdb { scsi_esp_send_byte(mut s, b) }
+    assert s.phase == 4 && s.status == 2 && s.targets[3].sense_key == 7 && s.targets[3].sense_asc == 0x27
+}

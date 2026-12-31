@@ -12,6 +12,12 @@ pub enum Model {
     PowerMac6100,
     PowerMac7100,
     PowerMac8100,
+    PowerMac7500,
+    PowerMac8500,
+}
+
+pub fn is_tnt_model(m: Model) -> bool {
+    m == .PowerMac7500 || m == .PowerMac8500
 }
 
 pub struct Pdm {
@@ -127,6 +133,7 @@ priv fn pdm_machine_id(m: Model) -> u32 {
         .PowerMac6100 => 0xa55a3011,
         .PowerMac7100 => 0xa55a3012,
         .PowerMac8100 => 0xa55a3013,
+        _ => 0xa55a3011,
     }
 }
 
@@ -454,6 +461,7 @@ pub fn pdm_read8(mut p: Pdm, pa: u32, cycles: u64) -> u32 {
                 .PowerMac6100 => 0x11,
                 .PowerMac7100 => 0x12,
                 .PowerMac8100 => 0x13,
+                _ => 0x11,
             },
             _ => 0,
         }

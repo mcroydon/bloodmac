@@ -341,3 +341,146 @@ pub fn swim3_tick(mut s: Swim3, mut d: macplus.Drive, mut ram: Vec<u8>, model: M
         s.control &= 0xf7
     }
 }
+
+// Grand Central / Heathrow DBDMA channel 1 SWIM3 floppy tick for TNT PCI Power Macs.
+pub fn swim3_tick_dbdma(mut s: Swim3, mut d: macplus.Drive, mut dbdma: Dbdma, mut ram: Vec<u8>, cycles: u64) {
+    if s.pending_op == 0 || cycles < s.pending_due { return }
+    let op = s.pending_op
+    s.pending_op = 0
+    if op == 3 {
+        s.timer = 0
+        s.intr |= 0x01 // TIMER_DONE
+        return
+    }
+    if op == 1 {
+        let steps = s.nseek.to_u64()
+        if d.down {
+            if d.track >= steps { d.track -= steps } else { d.track = 0 }
+        } else {
+            d.track += steps
+            if d.track > 79 { d.track = 79 }
+        }
+        s.nseek = 0
+        s.control &= 0x7f
+        s.intr |= 0x02 // STEP_DONE
+        return
+    }
+    let head = ((s.control >> 5) & 1).to_u64()
+    let internal = (s.control & 0x02) != 0
+    if !internal || d.media.is_empty() || d.raw.is_empty() {
+        s.error |= 0x01
+        s.control &= 0xf7
+        s.intr |= 0x10 // ERROR
+        return
+    }
+    let count = swim3_sectors_on_track(d)
+    let dma_active = (dbdma.ch[1].status & (DBDMA_RUN | DBDMA_ACTIVE)) == (DBDMA_RUN | DBDMA_ACTIVE)
+    if s.nsect > 0 && dma_active {
+        let is_write = (s.control & 0x10) != 0
+        let is_gcr = (s.setup & 0x04) != 0
+        let sec = s.sector.to_u64()
+        let ok = true
+        let n = s.nsect.to_u64()
+        let sector_bytes: u64 = if is_gcr && !is_write { 704 } else { 512 }
+        // Build or consume contiguous byte stream across DBDMA ch 1 descriptors.
+        if !is_write {
+            let src_bytes: Vec<u8> = Vec.with_capacity(n * sector_bytes)
+            for k in 0..n {
+                let cur_sec = sec + k
+                if is_gcr {
+                    let m_opt = swim3_gcr_media_offset(d, d.track, head, cur_sec)
+                    if m_opt is .Some(m_off) {
+                        for i in 0..704 { src_bytes.push(swim3_gcr_decode6(d.media[m_off + i])) }
+                        d.reads += 1
+                        s.csect = cur_sec.to_u32() & 0x7f
+                    } else {
+                        ok = false
+                        break
+                    }
+                } else {
+                    let off_opt = swim3_sector_offset(d, d.track, head, cur_sec)
+                    if off_opt is .Some(off) {
+                        for i in 0..512 { src_bytes.push(d.raw[off + i]) }
+                        d.reads += 1
+                        s.csect = cur_sec.to_u32() & 0x7f
+                    } else {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            let pos: u64 = 0
+            while pos < src_bytes.len() {
+                let desc = dbdma_fetch(mut dbdma, 1, mut ram)
+                if !desc.ready || (desc.cmd != DBDMA_CMD_INPUT_MORE && desc.cmd != DBDMA_CMD_INPUT_LAST) {
+                    break
+                }
+                let avail = src_bytes.len() - pos
+                let take = if desc.req_count.to_u64() < avail { desc.req_count.to_u64() } else { avail }
+                for i in 0..take {
+                    let dst = desc.phy_addr.to_u64() + i
+                    if dst < ram.len() { ram[dst] = src_bytes[pos + i] }
+                }
+                pos += take
+                dbdma_finish(mut dbdma, 1, mut ram, desc, desc.req_count - take.to_u32())
+                if take == 0 { break }
+            }
+        } else {
+            let need = n * 512
+            let dst_bytes: Vec<u8> = Vec.with_capacity(need)
+            while dst_bytes.len() < need {
+                let desc = dbdma_fetch(mut dbdma, 1, mut ram)
+                if !desc.ready || (desc.cmd != DBDMA_CMD_OUTPUT_MORE && desc.cmd != DBDMA_CMD_OUTPUT_LAST) {
+                    break
+                }
+                let rem = need - dst_bytes.len()
+                let take = if desc.req_count.to_u64() < rem { desc.req_count.to_u64() } else { rem }
+                for i in 0..take {
+                    let src = desc.phy_addr.to_u64() + i
+                    dst_bytes.push(if src < ram.len() { ram[src] } else { 0 })
+                }
+                dbdma_finish(mut dbdma, 1, mut ram, desc, desc.req_count - take.to_u32())
+                if take == 0 { break }
+            }
+            for k in 0..n {
+                let cur_sec = sec + k
+                if (k + 1) * 512 <= dst_bytes.len() {
+                    let payload = dst_bytes.slice(k * 512, (k + 1) * 512)
+                    if !macplus.write_sector_raw(mut d, d.track, head, cur_sec, payload.view_of()) {
+                        ok = false
+                        break
+                    }
+                    s.csect = cur_sec.to_u32() & 0x7f
+                } else {
+                    ok = false
+                    break
+                }
+            }
+        }
+        s.ctrack = ((head << 7) | (d.track & 0x7f)).to_u32()
+        s.cside = if d.high_density { 0x02 } else if d.sides == 1 { 0x02 } else { 0x22 }
+        s.nsect = 0
+        s.control &= 0xf7
+        if ok {
+            s.error = 0
+            s.intr |= 0x08 // SECTOR_DONE
+        } else {
+            s.error |= 0x02
+            s.intr |= 0x18 // ERROR | SECTOR_DONE
+        }
+        return
+    }
+    // Read ID (address mark)
+    if (s.intr_enable & 0x04) != 0 {
+        let sec_id = if d.high_density { (s.cur_sector % 18) + 1 } else { s.cur_sector % count }
+        s.cur_sector = (s.cur_sector + 1) % count
+        s.ctrack = ((head << 7) | (d.track & 0x7f)).to_u32()
+        s.csect = sec_id.to_u32() & 0x7f
+        s.cside = if d.high_density { 0x02 } else if d.sides == 1 { 0x02 } else { 0x22 }
+        s.error = 0
+        s.control &= 0xf7
+        s.intr |= 0x04 // ID_READ
+        return
+    }
+    s.control &= 0xf7
+}

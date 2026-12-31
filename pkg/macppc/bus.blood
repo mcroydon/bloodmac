@@ -18,6 +18,8 @@ pub struct Bus {
     irq_pending: bool = false,
     is_pdm: bool = false,
     pdm: Pdm = Pdm {},
+    is_tnt: bool = false,
+    tnt: Tnt = Tnt {},
 }
 
 pub fn new_bus(ram_bytes: u64, move rom: Vec<u8>) -> Bus {
@@ -39,6 +41,20 @@ pub fn new_pdm_bus(model: Model, ram_bytes: u64, move rom: Vec<u8>) -> Bus {
         rom_size,
         is_pdm: true,
         pdm: new_pdm(model, ram_bytes),
+    }
+}
+
+pub fn new_tnt_bus(model: Model, ram_bytes: u64, move rom: Vec<u8>) -> Bus {
+    let rom_size = rom.len()
+    Bus {
+        ram: Vec.filled(ram_bytes, 0),
+        ram_size: ram_bytes,
+        rom: move rom,
+        rom_size,
+        rom_base: PDM_ROM_ALIAS,
+        rom_alias: PDM_ROM_ALIAS,
+        is_tnt: true,
+        tnt: new_tnt(model, ram_bytes),
     }
 }
 
@@ -87,6 +103,11 @@ pub fn phys_read8(mut b: Bus, pa: u32) -> u32 {
         b.irq_pending = pdm_update_irq(mut b.pdm)
         return v
     }
+    if b.is_tnt && pa >= 0x80000000 && pa < 0xffc00000 {
+        let v = tnt_read8(mut b.tnt, pa, b.cycles)
+        b.irq_pending = tnt_update_irqs(mut b.tnt)
+        return v
+    }
     0
 }
 
@@ -110,6 +131,11 @@ pub fn phys_read16(mut b: Bus, pa: u32) -> u32 {
             b.irq_pending = pdm_update_irq(mut b.pdm)
             return v
         }
+    }
+    if b.is_tnt && pa >= 0x80000000 && pa < 0xffc00000 {
+        let v = tnt_read16(mut b.tnt, pa, b.cycles)
+        b.irq_pending = tnt_update_irqs(mut b.tnt)
+        return v
     }
     let hi = phys_read8(mut b, pa)
     let lo = phys_read8(mut b, std.u32.wrapping_add(pa, 1))
@@ -159,6 +185,11 @@ pub fn phys_read32(mut b: Bus, pa: u32) -> u32 {
             return v
         }
     }
+    if b.is_tnt && pa >= 0x80000000 && pa < 0xffc00000 {
+        let v = tnt_read32(mut b.tnt, pa, b.cycles)
+        b.irq_pending = tnt_update_irqs(mut b.tnt)
+        return v
+    }
     let b0 = phys_read8(mut b, pa)
     let b1 = phys_read8(mut b, std.u32.wrapping_add(pa, 1))
     let b2 = phys_read8(mut b, std.u32.wrapping_add(pa, 2))
@@ -190,6 +221,9 @@ pub fn phys_write8(mut b: Bus, pa: u32, v: u32) {
             mace_deliver_rx(mut b.pdm.mace, mut b.ram, b.pdm.dma_base, b.pdm.model)
         }
         b.irq_pending = pdm_update_irq(mut b.pdm)
+    } else if b.is_tnt && pa >= 0x80000000 && pa < 0xffc00000 {
+        tnt_write8(mut b.tnt, mut b.ram, pa, v, b.cycles)
+        b.irq_pending = tnt_update_irqs(mut b.tnt)
     }
 }
 
@@ -215,6 +249,11 @@ pub fn phys_write16(mut b: Bus, pa: u32, v: u32) {
             b.irq_pending = pdm_update_irq(mut b.pdm)
             return
         }
+    }
+    if b.is_tnt && pa >= 0x80000000 && pa < 0xffc00000 {
+        tnt_write16(mut b.tnt, mut b.ram, pa, v, b.cycles)
+        b.irq_pending = tnt_update_irqs(mut b.tnt)
+        return
     }
     phys_write8(mut b, pa, (v >> 8) & 255)
     phys_write8(mut b, std.u32.wrapping_add(pa, 1), v & 255)
@@ -244,6 +283,11 @@ pub fn phys_write32(mut b: Bus, pa: u32, v: u32) {
             b.irq_pending = pdm_update_irq(mut b.pdm)
             return
         }
+    }
+    if b.is_tnt && pa >= 0x80000000 && pa < 0xffc00000 {
+        tnt_write32(mut b.tnt, mut b.ram, pa, v, b.cycles)
+        b.irq_pending = tnt_update_irqs(mut b.tnt)
+        return
     }
     phys_write8(mut b, pa, (v >> 24) & 255)
     phys_write8(mut b, std.u32.wrapping_add(pa, 1), (v >> 16) & 255)
