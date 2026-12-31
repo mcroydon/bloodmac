@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.4.1
+
+- Optimize **PowerPC 604 & 601 interpreter hot path** (`pkg/macppc/bus.blood`,
+  `pkg/macppc/mmu.blood`, `pkg/macppc/cpu.blood`, `pkg/macppc/ppc_tests.blood`):
+  - Pre-decoded `rom32: Vec<u32>` ROM word table, bypassed PDM RAM bank
+    remapping on TNT physical accesses, and added resolved RAM/ROM page base
+    arrays (`itlb_base`, `dtlb_r_ram`, `dtlb_w_ram`) on the 256-entry I-TLB and
+    D-TLB so Apple's 512 KiB 68k-emulator threaded-code table and data accesses
+    hit RAM/ROM inline without re-walking `phys_read*`/`phys_write*`.
+  - Fused `step_core` + `advance_timers` directly into `run`, hoisted
+    loop-invariant machine flags (`is_601`/`is_tnt`/`is_pdm`/`pdm_dec_step`),
+    cached `msr` and TLB tag base per instruction, extracted cold opcodes into
+    `exec_cold_op` and cold `exec_op31`, made `sext16`/`sext8`/`ea_ra_or_zero`
+    branchless, and inlined `bctr`/`blr`/`bctrl`, fast-path `bc`, hot `op 31`
+    opcodes, and DTLB-hit `lhz`/`lhzu`.
+  - Raises release throughput on Apple Silicon from `~68–76 MIPS` to
+    **`107–117 MIPS`** on Power Macintosh 7500/8500 (~1.08–1.17× a 100 MHz
+    PowerPC 604) and **`138.6 MIPS`** on Power Macintosh 6100/7100/8100 (~2.3×
+    a 60 MHz PowerPC 601), while keeping all 23 PowerPC boot SHA-256 hashes
+    100% bit-exact.
+- Optimize **Control/RaDACal framebuffer rendering** (`pkg/macppc/tnt.blood`):
+  - Hoisted 8/16/32-bit pixel depth dispatch and per-row VRAM bounds checks out
+    of the inner pixel loop in `tnt_screen_rgba`.
+- Add **zero-copy SCSI CD-ROM & disk mounting** (`pkg/macplus/scsi.blood`,
+  `app/window.blood`, `app/main.blood`):
+  - Added `mount_scsi_cdrom_owned_at` and `mount_scsi_disk_owned_at` so owned
+    `Vec<u8>` images move directly into `ScsiTarget.data` without copying up to
+    641 MiB byte-by-byte at startup, reducing launch time and cutting peak RAM
+    on Mac OS 8.6 / 9.1 CD boots by ~640 MiB.
+
 ## 0.4.0
 
 - Add **PowerPC 604 CPU & MMU** (`pkg/macppc/cpu.blood`, `pkg/macppc/mmu.blood`):

@@ -1169,37 +1169,88 @@ pub fn tnt_screen_rgba(t: Tnt, mut dst: Vec<u8>) {
         else if pitch >= w * 2 { 1 }
         else { 0 }
     let stride = if pitch >= w { pitch } else if depth == 2 { w * 4 } else if depth == 1 { w * 2 } else { w }
+    let vlen = t.vram.len()
     let di: u64 = 0
-    for y in 0..h {
-        let row = base + y * stride
-        for x in 0..w {
-            if depth == 2 {
-                let p = row + x * 4
-                if p + 3 < t.vram.len() {
-                    dst[di] = t.vram[p + 1]
-                    dst[di + 1] = t.vram[p + 2]
+    if depth == 2 {
+        for y in 0..h {
+            let row = base + y * stride
+            if row + w * 4 <= vlen {
+                for x in 0..w {
+                    let p = row + x * 4
+                    dst[di + 3] = 255
                     dst[di + 2] = t.vram[p + 3]
+                    dst[di + 1] = t.vram[p + 2]
+                    dst[di] = t.vram[p + 1]
+                    di += 4
                 }
-            } else if depth == 1 {
-                let p = row + x * 2
-                let pix = if p + 1 < t.vram.len() { (t.vram[p].to_u32() << 8) | t.vram[p + 1].to_u32() } else { 0 }
-                let r5 = (pix >> 10) & 31
-                let g5 = (pix >> 5) & 31
-                let b5 = pix & 31
-                dst[di] = ((r5 << 3) | (r5 >> 2)).to_u8()
-                dst[di + 1] = ((g5 << 3) | (g5 >> 2)).to_u8()
-                dst[di + 2] = ((b5 << 3) | (b5 >> 2)).to_u8()
             } else {
-                let p = row + x
-                let ci = if p < t.vram.len() { t.vram[p].to_u64() * 3 } else { 0 }
-                if ci + 2 < 768 {
-                    dst[di] = t.clut[ci]
-                    dst[di + 1] = t.clut[ci + 1]
-                    dst[di + 2] = t.clut[ci + 2]
+                for x in 0..w {
+                    let p = row + x * 4
+                    if p + 3 < vlen {
+                        dst[di] = t.vram[p + 1]
+                        dst[di + 1] = t.vram[p + 2]
+                        dst[di + 2] = t.vram[p + 3]
+                    }
+                    dst[di + 3] = 255
+                    di += 4
                 }
             }
-            dst[di + 3] = 255
-            di += 4
+        }
+    } else if depth == 1 {
+        for y in 0..h {
+            let row = base + y * stride
+            if row + w * 2 <= vlen {
+                for x in 0..w {
+                    let p = row + x * 2
+                    let lo = t.vram[p + 1].to_u32()
+                    let pix = (t.vram[p].to_u32() << 8) | lo
+                    let r5 = (pix >> 10) & 31
+                    let g5 = (pix >> 5) & 31
+                    let b5 = pix & 31
+                    dst[di + 3] = 255
+                    dst[di + 2] = ((b5 << 3) | (b5 >> 2)).to_u8()
+                    dst[di + 1] = ((g5 << 3) | (g5 >> 2)).to_u8()
+                    dst[di] = ((r5 << 3) | (r5 >> 2)).to_u8()
+                    di += 4
+                }
+            } else {
+                for x in 0..w {
+                    let p = row + x * 2
+                    let pix = if p + 1 < vlen { (t.vram[p].to_u32() << 8) | t.vram[p + 1].to_u32() } else { 0 }
+                    let r5 = (pix >> 10) & 31
+                    let g5 = (pix >> 5) & 31
+                    let b5 = pix & 31
+                    dst[di + 3] = 255
+                    dst[di + 2] = ((b5 << 3) | (b5 >> 2)).to_u8()
+                    dst[di + 1] = ((g5 << 3) | (g5 >> 2)).to_u8()
+                    dst[di] = ((r5 << 3) | (r5 >> 2)).to_u8()
+                    di += 4
+                }
+            }
+        }
+    } else {
+        for y in 0..h {
+            let row = base + y * stride
+            if row + w <= vlen {
+                for x in 0..w {
+                    let ci = t.vram[row + x].to_u64() * 3
+                    dst[di + 3] = 255
+                    dst[di + 2] = t.clut[ci + 2]
+                    dst[di + 1] = t.clut[ci + 1]
+                    dst[di] = t.clut[ci]
+                    di += 4
+                }
+            } else {
+                for x in 0..w {
+                    let p = row + x
+                    let ci = if p < vlen { t.vram[p].to_u64() * 3 } else { 0 }
+                    dst[di + 3] = 255
+                    dst[di + 2] = t.clut[ci + 2]
+                    dst[di + 1] = t.clut[ci + 1]
+                    dst[di] = t.clut[ci]
+                    di += 4
+                }
+            }
         }
     }
 }

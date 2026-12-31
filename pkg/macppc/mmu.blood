@@ -14,6 +14,9 @@ pub const SRR1_ISI_MISS: u32 = 0x40000000
 pub const SRR1_ISI_NOEXEC: u32 = 0x10000000
 pub const SRR1_ISI_PROT: u32 = 0x08000000
 
+priv const TLB_NON_MEM: u64 = 0xffffffffffffffff
+priv const TLB_ROM_FLAG: u64 = 0x4000000000000000
+
 @derive(Copy)
 pub enum TranslateResult {
     Hit(u32),
@@ -32,6 +35,49 @@ pub fn tlb_flush_all(mut c: Cpu) {
             c.dtlb_w_tag[i] = 0
         }
     }
+}
+
+priv fn page_ram_base(b: Bus, pa_page: u32) -> u64 {
+    let a = if !b.is_pdm {
+        pa_page.to_u64()
+    } else if b.ram_size <= 8388608 || pa_page < 8388608 {
+        pa_page.to_u64()
+    } else {
+        pdm_ram_index(true, b.pdm.model, b.ram_size, pa_page)
+    }
+    if a + 4096 <= b.ram_size { a } else { TLB_NON_MEM }
+}
+
+priv fn page_read_base(b: Bus, pa_page: u32) -> u64 {
+    let r = page_ram_base(b, pa_page)
+    if r != TLB_NON_MEM { return r }
+    if b.rom_size >= 4096 {
+        let raw = pa_page.to_u64()
+        let rb = b.rom_base.to_u64()
+        if raw >= rb && (raw - rb) + 4096 <= b.rom_size {
+            return TLB_ROM_FLAG | (raw - rb)
+        }
+        let ra = b.rom_alias.to_u64()
+        if ra != rb && raw >= ra && (raw - ra) + 4096 <= b.rom_size {
+            return TLB_ROM_FLAG | (raw - ra)
+        }
+    }
+    TLB_NON_MEM
+}
+
+priv fn page_exec_base(b: Bus, pa_page: u32) -> u64 {
+    if b.rom_size >= 4096 {
+        let raw = pa_page.to_u64()
+        let rb = b.rom_base.to_u64()
+        if raw >= rb && (raw - rb) + 4096 <= b.rom_size {
+            return TLB_ROM_FLAG | ((raw - rb) >> 2)
+        }
+        let ra = b.rom_alias.to_u64()
+        if ra != rb && raw >= ra && (raw - ra) + 4096 <= b.rom_size {
+            return TLB_ROM_FLAG | ((raw - ra) >> 2)
+        }
+    }
+    page_ram_base(b, pa_page)
 }
 
 priv fn pp_allows_read(key: bool, pp: u32) -> bool {
@@ -178,8 +224,10 @@ pub fn translate_exec(mut c: Cpu, mut b: Bus, ea: u32) -> TranslateResult {
         .None => htab_walk(c, mut b, ea, is_user, 0),
     }
     if res is .Hit(pa) {
+        let pa_page = pa & 0xfffff000
         c.itlb_tag[slot] = tag
-        c.itlb_pa[slot] = pa & 0xfffff000
+        c.itlb_pa[slot] = pa_page
+        c.itlb_base[slot] = page_exec_base(b, pa_page)
     }
     res
 }
@@ -200,8 +248,10 @@ pub fn translate_read(mut c: Cpu, mut b: Bus, ea: u32) -> TranslateResult {
         .None => htab_walk(c, mut b, ea, is_user, 1),
     }
     if res is .Hit(pa) {
+        let pa_page = pa & 0xfffff000
         c.dtlb_r_tag[slot] = tag
-        c.dtlb_r_pa[slot] = pa & 0xfffff000
+        c.dtlb_r_pa[slot] = pa_page
+        c.dtlb_r_ram[slot] = page_read_base(b, pa_page)
     }
     res
 }
@@ -222,10 +272,14 @@ pub fn translate_write(mut c: Cpu, mut b: Bus, ea: u32) -> TranslateResult {
         .None => htab_walk(c, mut b, ea, is_user, 2),
     }
     if res is .Hit(pa) {
+        let pa_page = pa & 0xfffff000
+        let rbase = page_ram_base(b, pa_page)
         c.dtlb_w_tag[slot] = tag
-        c.dtlb_w_pa[slot] = pa & 0xfffff000
+        c.dtlb_w_pa[slot] = pa_page
+        c.dtlb_w_ram[slot] = rbase
         c.dtlb_r_tag[slot] = tag
-        c.dtlb_r_pa[slot] = pa & 0xfffff000
+        c.dtlb_r_pa[slot] = pa_page
+        c.dtlb_r_ram[slot] = if rbase != TLB_NON_MEM { rbase } else { page_read_base(b, pa_page) }
     }
     res
 }
@@ -254,7 +308,7 @@ priv fn raise_dsi_write(mut c: Cpu, ea: u32, res: TranslateResult) {
     take_exception(mut c, EXC_DSI, 0)
 }
 
-pub fn mem_read8(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
+priv fn mem_read8_slow(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
     let res = translate_read(mut c, mut b, ea)
     if res is .Hit(pa) {
         return .Some(phys_read8(mut b, pa))
@@ -263,7 +317,25 @@ pub fn mem_read8(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
     .None
 }
 
-pub fn mem_read16(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
+pub fn mem_read8(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
+    if (c.msr & MSR_DR) != 0 {
+        let vpn = (ea >> 12).to_u64()
+        let slot = vpn & 255
+        let tag = c.tlb_gen | ((c.msr & MSR_PR).to_u64() << 6) | vpn
+        if c.dtlb_r_tag[slot] == tag {
+            let rbase = c.dtlb_r_ram[slot]
+            if rbase < TLB_ROM_FLAG {
+                return .Some(b.ram[rbase + (ea & 0xfff).to_u64()].to_u32())
+            }
+            if rbase != TLB_NON_MEM {
+                return .Some(b.rom[(rbase ^ TLB_ROM_FLAG) + (ea & 0xfff).to_u64()].to_u32())
+            }
+        }
+    }
+    mem_read8_slow(mut c, mut b, ea)
+}
+
+priv fn mem_read16_slow(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
     if (ea & 0xfff) <= 0xffe {
         let res = translate_read(mut c, mut b, ea)
         if res is .Hit(pa) {
@@ -272,13 +344,37 @@ pub fn mem_read16(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
         raise_dsi_read(mut c, ea, res)
         return .None
     }
-    // Cross-page 16-bit read
     let .Some(b0) = mem_read8(mut c, mut b, ea) else { return .None }
     let .Some(b1) = mem_read8(mut c, mut b, std.u32.wrapping_add(ea, 1)) else { return .None }
     .Some((b0 << 8) | b1)
 }
 
-pub fn mem_read32(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
+pub fn mem_read16(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
+    let po = (ea & 0xfff).to_u64()
+    if (c.msr & MSR_DR) != 0 && po <= 0xffe {
+        let vpn = (ea >> 12).to_u64()
+        let slot = vpn & 255
+        let tag = c.tlb_gen | ((c.msr & MSR_PR).to_u64() << 6) | vpn
+        if c.dtlb_r_tag[slot] == tag {
+            let rbase = c.dtlb_r_ram[slot]
+            if rbase < TLB_ROM_FLAG {
+                let a = rbase + po
+                let lo = b.ram[a + 1].to_u32()
+                let hi = b.ram[a].to_u32()
+                return .Some((hi << 8) | lo)
+            }
+            if rbase != TLB_NON_MEM {
+                let off = (rbase ^ TLB_ROM_FLAG) + po
+                let lo = b.rom[off + 1].to_u32()
+                let hi = b.rom[off].to_u32()
+                return .Some((hi << 8) | lo)
+            }
+        }
+    }
+    mem_read16_slow(mut c, mut b, ea)
+}
+
+priv fn mem_read32_slow(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
     if (ea & 0xfff) <= 0xffc {
         let res = translate_read(mut c, mut b, ea)
         if res is .Hit(pa) {
@@ -287,12 +383,41 @@ pub fn mem_read32(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
         raise_dsi_read(mut c, ea, res)
         return .None
     }
-    // Cross-page 32-bit read
     let .Some(b0) = mem_read8(mut c, mut b, ea) else { return .None }
     let .Some(b1) = mem_read8(mut c, mut b, std.u32.wrapping_add(ea, 1)) else { return .None }
     let .Some(b2) = mem_read8(mut c, mut b, std.u32.wrapping_add(ea, 2)) else { return .None }
     let .Some(b3) = mem_read8(mut c, mut b, std.u32.wrapping_add(ea, 3)) else { return .None }
     .Some((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+}
+
+pub fn mem_read32(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
+    let po = (ea & 0xfff).to_u64()
+    if (c.msr & MSR_DR) != 0 && po <= 0xffc {
+        let vpn = (ea >> 12).to_u64()
+        let slot = vpn & 255
+        let tag = c.tlb_gen | ((c.msr & MSR_PR).to_u64() << 6) | vpn
+        if c.dtlb_r_tag[slot] == tag {
+            let rbase = c.dtlb_r_ram[slot]
+            if rbase < TLB_ROM_FLAG {
+                let a = rbase + po
+                let b3 = b.ram[a + 3].to_u32()
+                let b2 = b.ram[a + 2].to_u32()
+                let b1 = b.ram[a + 1].to_u32()
+                let b0 = b.ram[a].to_u32()
+                return .Some((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+            }
+            if rbase != TLB_NON_MEM {
+                let off = (rbase ^ TLB_ROM_FLAG) + po
+                if (off & 3) == 0 { return .Some(b.rom32[off >> 2]) }
+                let b3 = b.rom[off + 3].to_u32()
+                let b2 = b.rom[off + 2].to_u32()
+                let b1 = b.rom[off + 1].to_u32()
+                let b0 = b.rom[off].to_u32()
+                return .Some((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+            }
+        }
+    }
+    mem_read32_slow(mut c, mut b, ea)
 }
 
 pub fn mem_read64(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u64> {
@@ -309,7 +434,7 @@ pub fn mem_read64(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u64> {
     .Some((hi.to_u64() << 32) | lo.to_u64())
 }
 
-pub fn mem_write8(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
+priv fn mem_write8_slow(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
     let res = translate_write(mut c, mut b, ea)
     if res is .Hit(pa) {
         phys_write8(mut b, pa, v)
@@ -319,7 +444,23 @@ pub fn mem_write8(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
     false
 }
 
-pub fn mem_write16(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
+pub fn mem_write8(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
+    if (c.msr & MSR_DR) != 0 {
+        let vpn = (ea >> 12).to_u64()
+        let slot = vpn & 255
+        let tag = c.tlb_gen | ((c.msr & MSR_PR).to_u64() << 6) | vpn
+        if c.dtlb_w_tag[slot] == tag {
+            let rbase = c.dtlb_w_ram[slot]
+            if rbase < TLB_ROM_FLAG {
+                b.ram[rbase + (ea & 0xfff).to_u64()] = (v & 255).to_u8()
+                return true
+            }
+        }
+    }
+    mem_write8_slow(mut c, mut b, ea, v)
+}
+
+priv fn mem_write16_slow(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
     if (ea & 0xfff) <= 0xffe {
         let res = translate_write(mut c, mut b, ea)
         if res is .Hit(pa) {
@@ -333,7 +474,26 @@ pub fn mem_write16(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
     mem_write8(mut c, mut b, std.u32.wrapping_add(ea, 1), v & 255)
 }
 
-pub fn mem_write32(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
+pub fn mem_write16(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
+    let po = (ea & 0xfff).to_u64()
+    if (c.msr & MSR_DR) != 0 && po <= 0xffe {
+        let vpn = (ea >> 12).to_u64()
+        let slot = vpn & 255
+        let tag = c.tlb_gen | ((c.msr & MSR_PR).to_u64() << 6) | vpn
+        if c.dtlb_w_tag[slot] == tag {
+            let rbase = c.dtlb_w_ram[slot]
+            if rbase < TLB_ROM_FLAG {
+                let a = rbase + po
+                b.ram[a + 1] = (v & 255).to_u8()
+                b.ram[a] = ((v >> 8) & 255).to_u8()
+                return true
+            }
+        }
+    }
+    mem_write16_slow(mut c, mut b, ea, v)
+}
+
+priv fn mem_write32_slow(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
     if (ea & 0xfff) <= 0xffc {
         let res = translate_write(mut c, mut b, ea)
         if res is .Hit(pa) {
@@ -347,6 +507,27 @@ pub fn mem_write32(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
     if !mem_write8(mut c, mut b, std.u32.wrapping_add(ea, 1), (v >> 16) & 255) { return false }
     if !mem_write8(mut c, mut b, std.u32.wrapping_add(ea, 2), (v >> 8) & 255) { return false }
     mem_write8(mut c, mut b, std.u32.wrapping_add(ea, 3), v & 255)
+}
+
+pub fn mem_write32(mut c: Cpu, mut b: Bus, ea: u32, v: u32) -> bool {
+    let po = (ea & 0xfff).to_u64()
+    if (c.msr & MSR_DR) != 0 && po <= 0xffc {
+        let vpn = (ea >> 12).to_u64()
+        let slot = vpn & 255
+        let tag = c.tlb_gen | ((c.msr & MSR_PR).to_u64() << 6) | vpn
+        if c.dtlb_w_tag[slot] == tag {
+            let rbase = c.dtlb_w_ram[slot]
+            if rbase < TLB_ROM_FLAG {
+                let a = rbase + po
+                b.ram[a + 3] = (v & 255).to_u8()
+                b.ram[a + 2] = ((v >> 8) & 255).to_u8()
+                b.ram[a + 1] = ((v >> 16) & 255).to_u8()
+                b.ram[a] = ((v >> 24) & 255).to_u8()
+                return true
+            }
+        }
+    }
+    mem_write32_slow(mut c, mut b, ea, v)
 }
 
 pub fn mem_write64(mut c: Cpu, mut b: Bus, ea: u32, v: u64) -> bool {
@@ -363,7 +544,7 @@ pub fn mem_write64(mut c: Cpu, mut b: Bus, ea: u32, v: u64) -> bool {
     mem_write32(mut c, mut b, std.u32.wrapping_add(ea, 4), (v & 0xffffffff).to_u32())
 }
 
-pub fn fetch_insn(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
+pub fn fetch_insn_miss(mut c: Cpu, mut b: Bus, ea: u32) -> Option<u32> {
     let res = translate_exec(mut c, mut b, ea)
     if res is .Hit(pa) {
         return .Some(phys_read32(mut b, pa))

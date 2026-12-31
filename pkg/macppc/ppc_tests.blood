@@ -339,7 +339,7 @@ test "PPC 601 MMU: 601 Unified BATs, HTAB primary/secondary, protection, and TLB
     c.msr = MSR_IR | MSR_DR
     c.sr[3] |= 0x10000000
     tlb_flush_all(mut c)
-    let f = fetch_insn(mut c, mut b, 0x30005000)
+    let f = fetch_insn_miss(mut c, mut b, 0x30005000)
     assert f is .None
     assert c.npc == EXC_ISI
     assert (c.srr1 & SRR1_ISI_NOEXEC) != 0
@@ -465,10 +465,7 @@ test "PPC 601 FPU rounding modes, FPSCR ops, NaN compares, and dcbz" {
 
 test "PPC 601 end-to-end ROM boot with BAT, virtual loop, sc, Decrementer, and rfi" {
     // 64 KiB RAM + 16 KiB ROM mapped at 0xFFF00000 (reset vector 0xFFF00100)
-    let rom = Vec.filled(16384, 0)
-    let b = new_bus(65536, move rom)
-    b.rom_alias = 0xfff00000
-    b.rom_base = 0x40000000
+    let rom: Vec<u8> = Vec.filled(16384, 0)
 
     let c = reset_cpu()
     assert c.pc == 0xfff00100
@@ -493,10 +490,10 @@ test "PPC 601 end-to-end ROM boot with BAT, virtual loop, sc, Decrementer, and r
     for i in 0..11 {
         let off = 0x100 + i * 4
         let v = prog[i]
-        b.rom[off] = ((v >> 24) & 255).to_u8()
-        b.rom[off + 1] = ((v >> 16) & 255).to_u8()
-        b.rom[off + 2] = ((v >> 8) & 255).to_u8()
-        b.rom[off + 3] = (v & 255).to_u8()
+        rom[off] = ((v >> 24) & 255).to_u8()
+        rom[off + 1] = ((v >> 16) & 255).to_u8()
+        rom[off + 2] = ((v >> 8) & 255).to_u8()
+        rom[off + 3] = (v & 255).to_u8()
     }
 
     // Syscall handler at ROM offset 0xC00 (EA 0xFFF00C00): addi r3, r3, 100; rfi
@@ -507,10 +504,10 @@ test "PPC 601 end-to-end ROM boot with BAT, virtual loop, sc, Decrementer, and r
     for i in 0..2 {
         let off = 0xc00 + i * 4
         let v = sc_handler[i]
-        b.rom[off] = ((v >> 24) & 255).to_u8()
-        b.rom[off + 1] = ((v >> 16) & 255).to_u8()
-        b.rom[off + 2] = ((v >> 8) & 255).to_u8()
-        b.rom[off + 3] = (v & 255).to_u8()
+        rom[off] = ((v >> 24) & 255).to_u8()
+        rom[off + 1] = ((v >> 16) & 255).to_u8()
+        rom[off + 2] = ((v >> 8) & 255).to_u8()
+        rom[off + 3] = (v & 255).to_u8()
     }
 
     // Decrementer handler at ROM offset 0x900 (EA 0xFFF00900): addi r20, r20, 1; rfi
@@ -521,11 +518,14 @@ test "PPC 601 end-to-end ROM boot with BAT, virtual loop, sc, Decrementer, and r
     for i in 0..2 {
         let off = 0x900 + i * 4
         let v = dec_handler[i]
-        b.rom[off] = ((v >> 24) & 255).to_u8()
-        b.rom[off + 1] = ((v >> 16) & 255).to_u8()
-        b.rom[off + 2] = ((v >> 8) & 255).to_u8()
-        b.rom[off + 3] = (v & 255).to_u8()
+        rom[off] = ((v >> 24) & 255).to_u8()
+        rom[off + 1] = ((v >> 16) & 255).to_u8()
+        rom[off + 2] = ((v >> 8) & 255).to_u8()
+        rom[off + 3] = (v & 255).to_u8()
     }
+    let b = new_bus(65536, move rom)
+    b.rom_alias = 0xfff00000
+    b.rom_base = 0x40000000
 
     // Arm Decrementer for 5 steps with EE=1
     c.msr = MSR_EP | MSR_EE

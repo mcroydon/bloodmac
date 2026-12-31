@@ -206,6 +206,24 @@ pub fn wrap_raw_hfs_scsi_mode(data: [u8], readonly: bool) -> Vec<u8> {
     out
 }
 
+pub fn mount_scsi_disk_owned_at(mut s: Scsi, id: u64, move data: Vec<u8>) {
+    if id >= 7 || data.is_empty() { return }
+    ensure_targets(mut s)
+    let copy: Vec<u8> = if is_raw_hfs_volume(data.view_of()) {
+        wrap_raw_hfs_scsi(data.view_of())
+    } else {
+        move data
+    }
+    s.targets[id] = ScsiTarget { kind: .Disk, data: move copy, block_size: 512 }
+    s.has_targets = true
+    if id == 0 {
+        s.dirty = false
+        s.reads = 0
+        s.writes = 0
+    }
+    scsi_reset_bus(mut s)
+}
+
 pub fn mount_scsi_disk_at(mut s: Scsi, id: u64, data: [u8]) {
     if id >= 7 || data.is_empty() { return }
     ensure_targets(mut s)
@@ -237,6 +255,19 @@ pub fn mount_scsi_disk_at_with_overlay(mut s: Scsi, id: u64, data: [u8], overlay
 
 pub fn mount_scsi_disk_with_overlay(mut s: Scsi, data: [u8], overlay: [u8]) {
     mount_scsi_disk_at_with_overlay(mut s, 0, data, overlay)
+}
+
+pub fn mount_scsi_cdrom_owned_at(mut s: Scsi, id: u64, move data: Vec<u8>) {
+    if id >= 7 || data.is_empty() { return }
+    ensure_targets(mut s)
+    if is_raw_hfs_volume(data.view_of()) {
+        let wrapped = wrap_raw_hfs_scsi_mode(data.view_of(), true)
+        s.targets[id] = ScsiTarget { kind: .Disk, data: move wrapped, block_size: 512, readonly: true }
+    } else {
+        s.targets[id] = ScsiTarget { kind: .CdRom, data: move data, block_size: 2048 }
+    }
+    s.has_targets = true
+    scsi_reset_bus(mut s)
 }
 
 pub fn mount_scsi_cdrom_at(mut s: Scsi, id: u64, data: [u8]) {
