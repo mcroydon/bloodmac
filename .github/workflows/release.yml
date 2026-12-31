@@ -10,7 +10,7 @@ jobs:
   macos-arm64:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@11d5960a326750d145ebedb7248e0b92a86780d14c8c211
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: python3 scripts/source.py --archive
       - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211
       - run: |
