@@ -753,6 +753,20 @@ pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, Cursor
     let sh = ui.Window.open(780.0, 540.0, "Bloodmac $VERSION — Classic Macintosh Launcher", .Dark, .Standard { min_w_pt: 680.0, min_h_pt: 460.0 })
     if !sh.is_open() { std.sys.Stdio.eprintln("Could not open the Bloodmac launcher window"); return 2 }
     let scene = ui.Scene.open<LauncherMsg>(256, 780.0, 540.0)
+    let shot_path = std.sys.Env.var("BLOODMAC_LAUNCHER_SHOT") ?? ""
+    if !shot_path.is_empty() {
+        scene.invalidate()
+        let kind = scene.step_host_with(st, mut sh, draw_launcher)
+        let size = sh.pixel_size()
+        let pixels: Vec<u8> = Vec.filled(size.w.to_u64() * size.h.to_u64() * 4, 0)
+        let _ = sh.present_offscreen(mut scene, kind, true)
+        let n = sh.read_pixels(mut pixels)
+        sh.close()
+        std.sys.Stdio.write_out("size=${size.w}x${size.h} bytes=$n\n")?
+        if n == 0 || n != pixels.len() { return 1 }
+        std.sys.Fs.write(shot_path, pixels)?
+        return 0
+    }
     let events = Vec.filled(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     loop {
         scene.invalidate()

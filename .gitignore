@@ -45,6 +45,9 @@ private/
 *.tar
 *.pbm
 *.png
+!/docs/launcher.png
+!/docs/mac128k-system10.png
+!/docs/pm8500-macos91.png
 !/docs/se30-finder.png
 *.bgra
 *.wav
