@@ -18,7 +18,7 @@ README_SCREENSHOTS = {
 ALLOWED = set("""
 .gitattributes .gitignore .githooks/pre-commit .github/workflows/ci.yml .github/workflows/release.yml
 AGENTS.md BACKLOG.md CHANGELOG.md LICENSE README.md ROADMAP.md THIRD-PARTY-NOTICES.md
-workspace.blood package.lock play.command scripts/build.sh scripts/bundle-macos.sh scripts/make-icon.py scripts/source.py
+workspace.blood package.lock play.command scripts/build.sh scripts/bundle-macos.sh scripts/make-icon.py scripts/release-macos.sh scripts/source.py
 app/afp.blood app/audio.m app/cursor.m app/hostio.m app/launcher.blood app/main.blood app/net.blood app/package.blood app/vectors.blood app/window.blood
 tools/boot-test.sh tools/cc-test.sh tools/cc2-test.sh tools/classic-test.sh tools/classic2-test.sh tools/conformance.py tools/early-test.sh tools/extra.sha256 tools/fdhd-test.sh tools/iici-test.sh tools/iicx-test.sh tools/iifx-test.sh tools/iisi-test.sh tools/iix-test.sh tools/lc2-test.sh tools/lc3-test.sh tools/mac2-test.sh tools/model-test.sh tools/pb-test.sh tools/pb100-test.sh tools/pb500-test.sh tools/pm6100-test.sh tools/pm7500-test.sh tools/q700-test.sh tools/q800-test.sh tools/q900-test.sh tools/scsi-test.sh tools/se-test.sh tools/se30-test.sh tools/sys7-test.sh tools/ui-test.sh tools/video824-test.sh
 """.split())

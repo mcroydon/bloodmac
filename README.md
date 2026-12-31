@@ -89,12 +89,11 @@ For a more mature, daily-driver classic Mac emulator, try
 Download the latest **`Bloodmac-<version>-macos-arm64.dmg`** (or `.zip`) from
 **GitHub Releases**, drag `Bloodmac.app` to `/Applications`, and double-click to
 open the native 34-model Classic Macintosh Launcher. `Bloodmac.app` is
-self-contained (zero third-party dynamic libraries), registers `.rom`, `.dsk`,
-`.img`, `.image`, `.hfv`, `.hda`, `.iso`, `.toast`, and `.cdr` file
-associations, and saves screenshots to `~/Desktop` and quick snapshots under
-`~/Library/Caches/bloodmac`. Because releases are ad-hoc signed, clear the
-quarantine attribute (`xattr -dr com.apple.quarantine /Applications/Bloodmac.app`)
-or use **System Settings → Privacy & Security → Open Anyway** on first launch.
+self-contained (zero third-party dynamic libraries), Developer ID signed,
+notarized, and stapled for macOS Gatekeeper, registers `.rom`, `.dsk`, `.img`,
+`.image`, `.hfv`, `.hda`, `.iso`, `.toast`, and `.cdr` file associations, and
+saves screenshots to `~/Desktop` and quick snapshots under
+`~/Library/Caches/bloodmac`.
 
 ### Building from Source
 
@@ -109,11 +108,12 @@ sh scripts/build.sh
 ```
 
 To build a standalone macOS `.app` bundle (plus optional `.zip` and `.dmg`
-release archives with SHA-256 checksums):
+release archives with SHA-256 checksums, Developer ID signing, and notarization):
 
 ```sh
-sh scripts/bundle-macos.sh            # creates target/Bloodmac.app
+sh scripts/bundle-macos.sh            # creates ad-hoc signed target/Bloodmac.app
 sh scripts/bundle-macos.sh --zip --dmg
+sh scripts/release-macos.sh           # Developer ID sign, notarize, staple & upload to GitHub Release
 ```
 
 Or double-click `play.command` on macOS. The **Native Machine Launcher**
