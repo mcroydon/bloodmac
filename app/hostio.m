@@ -377,6 +377,30 @@ uint64_t bloodmac_pick_file(void) {
     return (uint64_t)g_pick_out_len;
 }
 
+uint64_t bloodmac_pick_cdrom(void) {
+    g_pick_out_len = 0;
+    if (![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseFiles = YES;
+        panel.canChooseDirectories = NO;
+        panel.allowsMultipleSelection = NO;
+        panel.title = @"Insert CD-ROM Image (.iso / .toast / .cdr)";
+        panel.prompt = @"Insert CD";
+        if ([panel runModal] == NSModalResponseOK && panel.URL != nil && panel.URL.path != nil) {
+            const char *utf8 = [panel.URL.path UTF8String];
+            if (utf8 != NULL) {
+                size_t len = strlen(utf8);
+                if (len > 0 && len < sizeof(g_pick_out)) {
+                    memcpy(g_pick_out, utf8, len);
+                    g_pick_out_len = (uint32_t)len;
+                }
+            }
+        }
+    }
+    return (uint64_t)g_pick_out_len;
+}
+
 static int nat_ip_blocked(uint32_t ip) {
     uint8_t a = (uint8_t)(ip >> 24);
     uint8_t b = (uint8_t)((ip >> 16) & 0xff);

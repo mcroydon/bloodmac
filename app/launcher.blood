@@ -40,6 +40,9 @@ priv enum LauncherMsg {
     CycleRam,
     CycleMonitor,
     CycleDisk,
+    CycleCdrom,
+    CreateBlankHd,
+    ToggleWritableHd,
     ToggleNat,
     CycleShare,
     TogglePersist,
@@ -53,6 +56,7 @@ priv struct LauncherCfg {
     ram_mb: u64 = 16,
     monitor: u64 = 13,
     eth_nat: bool = true,
+    writable_hd: bool = true,
     share_mode: u64 = 0, // 0=Off, 1=Desktop, 2=Downloads
     persist_state: bool = false,
 }
@@ -66,10 +70,14 @@ priv struct LauncherState {
     ram_idx: u64 = 0,
     mon_idx: u64 = 0,
     disk_idx: u64 = 0,
+    cd_idx: u64 = 0, // 0 = none, 1+ = index+1 into st.disks where is_cdrom
     eth_nat: bool = true,
+    writable_hd: bool = true,
     share_mode: u64 = 0,
     persist_state: bool = false,
     want_pick_dir: bool = false,
+    want_create_hd: bool = false,
+    status_msg: str = "",
     launched: bool = false,
     cancelled: bool = false,
 }
@@ -457,6 +465,7 @@ priv fn parse_launcher_cfg(text: str) -> LauncherCfg {
         else if key == "ram_mb" { cfg.ram_mb = std.num.parse_u64(val) ?? cfg.ram_mb }
         else if key == "monitor" { cfg.monitor = std.num.parse_u64(val) ?? cfg.monitor }
         else if key == "eth_nat" { cfg.eth_nat = val == "1" || val == "true" }
+        else if key == "writable_hd" { cfg.writable_hd = val == "1" || val == "true" }
         else if key == "share" { cfg.share_mode = (std.num.parse_u64(val) ?? 0) % 3 }
         else if key == "persist" { cfg.persist_state = val == "1" || val == "true" }
     }
@@ -465,8 +474,9 @@ priv fn parse_launcher_cfg(text: str) -> LauncherCfg {
 
 priv fn format_launcher_cfg(cfg: LauncherCfg) -> str {
     let nat_s = if cfg.eth_nat { "1" } else { "0" }
+    let whd_s = if cfg.writable_hd { "1" } else { "0" }
     let per_s = if cfg.persist_state { "1" } else { "0" }
-    "media_dir=${cfg.media_dir}\nmachine=${cfg.machine_id}\nram_mb=${cfg.ram_mb}\nmonitor=${cfg.monitor}\neth_nat=$nat_s\nshare=${cfg.share_mode}\npersist=$per_s\n"
+    "media_dir=${cfg.media_dir}\nmachine=${cfg.machine_id}\nram_mb=${cfg.ram_mb}\nmonitor=${cfg.monitor}\neth_nat=$nat_s\nwritable_hd=$whd_s\nshare=${cfg.share_mode}\npersist=$per_s\n"
 }
 
 priv fn sync_selected_defaults(mut st: LauncherState) {
@@ -474,6 +484,25 @@ priv fn sync_selected_defaults(mut st: LauncherState) {
     st.ram_idx = p.default_ram_idx
     st.mon_idx = p.default_mon_idx
     st.disk_idx = best_disk_for(p, st.disks.view_of())
+    st.cd_idx = 0
+}
+
+priv fn overlay_path_for(disk_path: str) -> str {
+    "$disk_path.bmov"
+}
+
+priv fn create_blank_hd_in(media_dir: str) -> Option<str> needs { std.sys.Fs } {
+    for n in 1..20 {
+        let fname = if n == 1 { "Macintosh HD.img" } else { "Macintosh HD ${n}.img" }
+        let full = "$media_dir/$fname"
+        if !file_exists(full) {
+            let vol = macplus.build_blank_hfs_volume("Macintosh HD", 128)
+            let w = try std.sys.Fs.write(full, vol)
+            if w is .Ok(_) { return .Some(move full) }
+            return .None
+        }
+    }
+    .None
 }
 
 priv fn on_launcher_msg(mut st: LauncherState, move msg: LauncherMsg, move cmds: ui.Cmds<LauncherMsg>) -> ui.Cmds<LauncherMsg> {
@@ -500,11 +529,31 @@ priv fn on_launcher_msg(mut st: LauncherState, move msg: LauncherMsg, move cmds:
                     let cand = (st.disk_idx + step) % n
                     if disk_compatible(st.presets[st.selected], st.disks[cand]) {
                         st.disk_idx = cand
+                        if st.cd_idx > 0 && st.cd_idx - 1 == cand { st.cd_idx = 0 }
                         break
                     }
                 }
             }
         },
+        .CycleCdrom => {
+            let n = st.disks.len()
+            if n > 0 {
+                let start = st.cd_idx
+                let found: u64 = 0
+                for step in 1..=(n + 1) {
+                    let slot = (start + step) % (n + 1)
+                    if slot == 0 { found = 0; break }
+                    let idx = slot - 1
+                    if st.disks[idx].is_cdrom && idx != st.disk_idx {
+                        found = slot
+                        break
+                    }
+                }
+                st.cd_idx = found
+            }
+        },
+        .CreateBlankHd => { st.want_create_hd = true },
+        .ToggleWritableHd => { st.writable_hd = !st.writable_hd },
         .ToggleNat => { st.eth_nat = !st.eth_nat },
         .CycleShare => { st.share_mode = (st.share_mode + 1) % 3 },
         .TogglePersist => { st.persist_state = !st.persist_state },
@@ -588,6 +637,7 @@ priv fn draw_launcher(st: LauncherState, mut v: ui.View<LauncherMsg>) {
     let ram_label = if p.ram_mb.is_empty() { "Fixed" } else { "${p.ram_mb[st.ram_idx]} MB" }
     let mon_label = if p.monitors.is_empty() { "Built-in" } else { "${p.monitors[st.mon_idx]}\"" }
     let disk_label = if st.disk_idx < st.disks.len() { st.disks[st.disk_idx].label } else { "No Disk" }
+    let cd_label = if st.cd_idx > 0 && st.cd_idx - 1 < st.disks.len() { st.disks[st.cd_idx - 1].label } else { "None" }
     let share_label = if st.share_mode == 1 { "~/Desktop" } else if st.share_mode == 2 { "~/Downloads" } else { "Off" }
 
     v.row("launcher_root", ui.Box { h: .Fill, style: bg, pad: ui.Insets { top: TITLE_HEIGHT } }) { mut v =>
@@ -609,6 +659,9 @@ priv fn draw_launcher(st: LauncherState, mut v: ui.View<LauncherMsg>) {
                 v.row("mc_dir_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     v.text("mc_hdr", "ROM & BOOT MEDIA", hdr_st)
                     v.spacer("mc_dir_sp", .Fill, .Fixed { pt: 1.0 })
+                    if p.has_scsi {
+                        v.button_styled("btn_newhd", "New 128 MB HD", pill_btn, .CreateBlankHd)
+                    }
                     v.button_styled("btn_dir", "Choose Folder…", pill_btn, .PickMediaDir)
                 }
                 v.text("mc_dir_path", "Folder: ${display_dir(st.media_dir, st.home_dir)}", sub_st)
@@ -624,6 +677,15 @@ priv fn draw_launcher(st: LauncherState, mut v: ui.View<LauncherMsg>) {
                 v.row("mc_disk_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                     v.text("mc_disk_lbl", "Boot Disk:", label_st)
                     v.button_styled("btn_disk", disk_label, pill_btn, .CycleDisk)
+                }
+                if p.has_scsi {
+                    v.row("mc_cd_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                        v.text("mc_cd_lbl", "Extra CD:", label_st)
+                        v.button_styled("btn_cd", cd_label, if st.cd_idx != 0 { pill_on } else { pill_btn }, .CycleCdrom)
+                    }
+                }
+                if !st.status_msg.is_empty() {
+                    v.text("mc_status", st.status_msg, sub_st)
                 }
             }
             v.col("opts_card", ui.Box { style: card_bg, gap: 10.0 }) { mut v =>
@@ -647,6 +709,9 @@ priv fn draw_launcher(st: LauncherState, mut v: ui.View<LauncherMsg>) {
                     }
                 }
                 v.row("row_state", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    if p.has_scsi {
+                        v.button_styled("btn_whd", if st.writable_hd { "Writable HD Overlay: ON" } else { "Writable HD Overlay: Off" }, if st.writable_hd { pill_on } else { pill_btn }, .ToggleWritableHd)
+                    }
                     v.button_styled("btn_st", if st.persist_state { "Auto PRAM & Snapshot: ON" } else { "Auto PRAM & Snapshot: Off" }, if st.persist_state { pill_on } else { pill_btn }, .TogglePersist)
                 }
             }
@@ -746,6 +811,7 @@ pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, Cursor
             }
         }
         st.eth_nat = cfg.eth_nat
+        st.writable_hd = cfg.writable_hd
         st.share_mode = cfg.share_mode
         st.persist_state = cfg.persist_state
     }
@@ -813,12 +879,36 @@ pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, Cursor
                             ram_mb: cur_ram,
                             monitor: cur_mon,
                             eth_nat: st.eth_nat,
+                            writable_hd: st.writable_hd,
                             share_mode: st.share_mode,
                             persist_state: st.persist_state,
                         }
                         let wres = try std.sys.write_text(cfg_path, format_launcher_cfg(csave))
                         if wres is .Err(_) { std.sys.Stdio.eprintln("warning: could not save launcher preferences to $cfg_path") }
                     }
+                }
+            }
+            if st.want_create_hd {
+                st.want_create_hd = false
+                if create_blank_hd_in(st.media_dir) is .Some(created) {
+                    let prev_sel = st.selected
+                    let prev_ram = st.ram_idx
+                    let prev_mon = st.mon_idx
+                    let prev_boot = if st.disk_idx < st.disks.len() { st.disks[st.disk_idx].path.clone() } else { "" }
+                    rescan_media(mut st)
+                    st.selected = prev_sel
+                    st.ram_idx = prev_ram
+                    st.mon_idx = prev_mon
+                    // If a CD-ROM was selected as Boot Disk, keep the CD in Extra CD and mount the new HD on SCSI ID 0!
+                    let new_idx = for i in 0..st.disks.len() { if st.disks[i].path == created { break i } } else { st.disk_idx }
+                    let old_idx = for i in 0..st.disks.len() { if !prev_boot.is_empty() && st.disks[i].path == prev_boot { break i } } else { st.disks.len() }
+                    st.disk_idx = new_idx
+                    if old_idx < st.disks.len() && st.disks[old_idx].is_cdrom {
+                        st.cd_idx = old_idx + 1
+                    }
+                    st.status_msg = "Created blank HFS disk: ${display_dir(created, st.home_dir)}"
+                } else {
+                    st.status_msg = "Could not create blank HD in selected folder"
                 }
             }
         }
@@ -836,6 +926,7 @@ pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, Cursor
         ram_mb: sel_ram,
         monitor: sel_mon,
         eth_nat: st.eth_nat,
+        writable_hd: st.writable_hd,
         share_mode: st.share_mode,
         persist_state: st.persist_state,
     }
@@ -871,11 +962,22 @@ pub fn run_launcher(move base_opts: RunOpts) -> u8 needs { ui.WindowHost, Cursor
             if d.is_cdrom {
                 opts.scsi_mounts.push(ScsiMount { id: 3, path: d.path.clone(), cdrom: true })
             } else if d.is_scsi {
-                if opts.scsi_path.is_empty() { opts.scsi_path = d.path.clone() }
+                if opts.scsi_path.is_empty() {
+                    opts.scsi_path = d.path.clone()
+                    if st.writable_hd && opts.scsi_overlay_path.is_empty() {
+                        opts.scsi_overlay_path = overlay_path_for(d.path)
+                    }
+                }
             } else {
                 let loaded: Option<Vec<u8>> = try read_floppy(d.path)
                 if loaded is .Some(raw) { floppy_data = move raw }
             }
+        }
+    }
+    if p.has_scsi && st.cd_idx > 0 && st.cd_idx - 1 < st.disks.len() {
+        let cd = st.disks[st.cd_idx - 1]
+        if cd.is_cdrom && !cd.path.is_empty() {
+            opts.scsi_mounts.push(ScsiMount { id: 3, path: cd.path.clone(), cdrom: true })
         }
     }
     let rom_name = if !p.found_rom.is_empty() { p.found_rom } else { p.rom_file }
@@ -900,10 +1002,11 @@ test "launcher config round-trip and preset table sanity" {
     assert presets[4].id == "pm6100" && presets[4].is_ppc
     assert presets[5].id == "q950" && presets[5].has_eth && presets[5].is_mac30
     assert presets[33].id == "128k" && !presets[33].is_mac30
-    let cfg = LauncherCfg { media_dir: "/tmp/mac_roms", machine_id: "q700", ram_mb: 32, monitor: 16, eth_nat: true, share_mode: 2, persist_state: true }
+    let cfg = LauncherCfg { media_dir: "/tmp/mac_roms", machine_id: "q700", ram_mb: 32, monitor: 16, eth_nat: true, writable_hd: false, share_mode: 2, persist_state: true }
     let parsed = parse_launcher_cfg(format_launcher_cfg(cfg))
     assert parsed.media_dir == "/tmp/mac_roms" && parsed.machine_id == "q700" && parsed.ram_mb == 32 && parsed.monitor == 16
-    assert parsed.eth_nat && parsed.share_mode == 2 && parsed.persist_state
+    assert parsed.eth_nat && !parsed.writable_hd && parsed.share_mode == 2 && parsed.persist_state
+    assert overlay_path_for("/tmp/disk.img") == "/tmp/disk.img.bmov"
     assert display_dir("/Users/alice/MacROMs", "/Users/alice") == "~/MacROMs"
     assert rom_checksum_matches("pm7500", 4194304, 0x9630c68b)
     assert rom_checksum_matches("pm8500", 4194304, 0x9630c68b)

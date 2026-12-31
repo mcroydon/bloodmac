@@ -106,7 +106,7 @@ organized by track:
   `.iso` CD-ROM discovery, and pinned Mac OS 8.1 Finder + SWIM3 floppy
   regressions (`tools/pm6100-test.sh`).
 
-## Track 9 (complete — `0.4.0`) — PCI Power Macintosh & Mac OS 8.6–9.1
+## Track 9 (complete — `0.4.0` / `0.4.1`) — PCI Power Macintosh & Mac OS 8.6–9.1
 
 - [x] **PowerPC 604 CPU/MMU & TNT PCI Power Macintosh 7500 / 8500** — split
   IBAT/DBAT 604 CPU/MMU (`mftb`/`tlbia`/`tlbsync`, Book II `lwarx`/`stwcx.`,
@@ -117,12 +117,58 @@ organized by track:
   AWACS DBDMA audio, 8 KiB NVRAM, save/load state, Native Launcher, and pinned
   **Mac OS 7.5.3 / 8.1 / 8.6 / 9.1** 32-bit Platinum Finder regressions
   (`tools/pm7500-test.sh`).
+- [x] **PowerPC 604/601 interpreter hot-path optimizations (`0.4.1`)** —
+  pre-decoded `rom32`, 256-entry resolved I-TLB/D-TLB RAM/ROM page bases, fused
+  `run` loop, branchless `sext`/`ea_ra_or_zero`, inline `bctr`/`blr`/`bc`/hot
+  `op 31`/`lhz`/`lhzu`, Control scanline rendering, and zero-copy SCSI CD/disk
+  mounting (**107–117 MIPS** on PM7500/8500, **138.6 MIPS** on PM6100).
 
-## Track 10 — Beige G3 (Gossamer) / PCI Graphics & Mac OS 9.2.2
+## Track 10 (complete) — Daily-Driver Usability & Interactive Polish
 
-- [ ] **Power Macintosh 9500 (Tsunami) & Power Macintosh G3 (Gossamer)** — dual
-  Bandit / Grackle PCI bridges, ATI Mach64 / Rage II+ PCI video, PowerPC 750
-  (G3) + Heathrow I/O ASIC, IDE/ATA storage, and Mac OS 9.2.2.
+- [x] **Real-speed interactive PowerPC pacing** — decouple interactive PowerPC
+  VBL & AWACS cadence (`frame_cycles`) from headless regression probes so
+  interactive Power Mac 6100–8500 runs at ~60 MIPS (4× faster than the 15 MIPS
+  boot-probe rate) with accurate 60 Hz cursor blink and audio timing.
+- [x] **16-bit 44.1 kHz stereo CoreAudio** — upgrade `app/audio.m` to native
+  16-bit stereo 44.1 kHz PCM with lossless PowerPC AWACS stereo streaming and
+  smooth 2× interpolated upsampling for 8-bit 22 kHz Compact/68k sound.
+- [x] **Full extended keyboard support** — widen ADB held-key tracking to all
+  128 keycodes (`key_change_128` / `queue_adb_key_128`) so Forward Delete,
+  Home/End, Page Up/Down, Help, keypad keys, right modifiers, and F1–F4 pass
+  cleanly through ADB/Egret/CUDA/PMU/IOPs.
+- [x] **Persistent writable hard disks, blank HD creator & live CD-ROM swap** —
+  automatic per-disk `.bmov` writable SCSI overlays in the Launcher, separate
+  Hard Disk + Extra CD-ROM slots in the Launcher, a clean-room blank formatted
+  HFS hard disk creator (`New 128 MB HD` / `create-hd PATH [SIZE_MB]`), and
+  live `CD…` runtime CD-ROM mounting + drag-and-drop `.iso`/`.toast` support
+  in the interactive toolbar.
+
+## Track 11 (next) — PowerPC Deep Verification & Real-World Software Stress Test
+
+- [ ] **PowerPC 601/604 ISA & IEEE-754 FPU conformance suite** — differential /
+  vector test coverage for FPU (`fmadd`/`fnmsub`/FPSCR rounding/NaNs), `XER`
+  carry/overflow, rotate/mask (`rlwimi`/`rlwnm`), and 604 BAT/HTAB MMU edge
+  cases.
+- [ ] **SCSI Manager 4.3 driver & end-to-end Mac OS 8.6 / 9.1 writable HD
+  install, Open Transport & AFP verification** — add clean-room SCSI Manager
+  4.3 (`SCSIAction` / `Apple_Driver43`) support for multi-bus MESH Bus 1 raw
+  HFS disks under Mac OS 8.6/9.1, install Mac OS 9.1 onto a writable MESH hard
+  disk, verify Open Transport TCP/IP over `--eth-nat`, live two-way AFP 2.2
+  file sharing, and real Classic Mac apps/games under load.
+
+## Track 12 — Power Macintosh G3 (Beige "Gossamer") & Mac OS 9.2.2
+
+- [ ] **Power Macintosh 9500 (Tsunami) & Power Macintosh G3 (Gossamer)** —
+  PowerPC 750 (G3), dual Bandit / Grackle (MPC106) PCI bridges, PCI ATI 3D Rage
+  II+ / Rage Pro graphics (`1024×768` / `1280×1024` 32-bit), Heathrow I/O ASIC,
+  IDE/ATA DBDMA storage, and **Mac OS 9.2.2** (completing the entire 1984–2002
+  Classic Mac OS arc).
+
+## Track 13 — Standalone `Bloodmac.app` Bundle & GitHub Releases
+
+- [ ] **Standalone macOS `.app` bundle & release pipeline** — `scripts/bundle-macos.sh`
+  packaging `Bloodmac.app` (icon, `Info.plist`, `.rom`/`.dsk`/`.iso`/`.toast`
+  associations) and tagged Apple Silicon GitHub Release binaries.
 
 ## Track 2 (complete — `0.2.0`) — 68040 Quadra family (Mac OS 7.5.3 – 8.1)
 

@@ -9,7 +9,7 @@ import subprocess
 import tarfile
 
 README_SCREENSHOTS = {
-    "docs/launcher.png": "70a7cf9882665b0a9401e6b9127d8d97587e1cbc9147386d6713ef21ef831fa0",
+    "docs/launcher.png": "265f29aaa148b941d9a76e54fed02dc180eceb2fd1c566849eef94d7ba71f402",
     "docs/mac128k-system10.png": "43fadc982a2416de276c8b9c680cacb312d52bf77b6fd35bdd77a91026c4d859",
     "docs/pm8500-macos91.png": "1d2ebc62d1dc2fa119d474580333304dd2f0551a31bcbd4cd0fcffc0a6d7698b",
     "docs/se30-finder.png": "96beb687f9e43fc42eaf1d7a43b4134cf1808d2b8d3c0d8688f3aa7a33cb241b",
@@ -63,7 +63,7 @@ def checked_files():
 def archive(files):
     if ALLOWED != files.keys():
         raise SystemExit(f"Missing source: {sorted(ALLOWED - files.keys())}")
-    root = "bloodmac-0.4.1"
+    root = "bloodmac-0.4.2"
     path = Path("target") / f"{root}-source.tar.gz"
     path.parent.mkdir(exist_ok=True)
     with path.open("wb") as output:

@@ -192,6 +192,12 @@ pub fn wrap_raw_hfs_scsi_mode(data: [u8], readonly: bool) -> Vec<u8> {
         put_be16(mut out, 2048 + 0x124, 0x001e)
         put_be16(mut out, 2048 + 0x208, 0x0005) // Use _SCSIRead (5) instead of _SCSIRBlind (8) for Curio 53C94 compatibility
     }
+    // Non-bootable HFS volumes (no 'LK' boot blocks, e.g. blank HDs or share volumes) should
+    // always enable accRun diskEvt auto-mount even on SCSI ID 0 when booting from floppy/CD.
+    if data.len() >= 2 && (data[0] != 0x4c || data[1] != 0x4b) {
+        put_be16(mut out, 2048 + 0x2a, 0x4e71) // nop (was tst.w d5)
+        put_be16(mut out, 2048 + 0x2c, 0x4e71) // nop (was beq.s +12)
+    }
     put_be32(mut out, 2048 + 0x26e, vol_blocks)
     // Compute Apple SCSI driver checksum over 1024 bytes and store in pmBootCksum (Block 2 + 0x74).
     let cksum: u64 = 0

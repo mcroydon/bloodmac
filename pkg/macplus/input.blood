@@ -61,31 +61,58 @@ pub fn text_key_shifted(ch: u64) -> bool {
 
 pub fn host_key_to_adb(code: u64) -> u64 {
     match code {
+        54 => 55,  // Right Command -> ADB Command (0x37)
         59 => 54,  // Control -> ADB Control (0x36)
+        60 => 56,  // Right Shift -> ADB Shift (0x38)
+        61 => 58,  // Right Option -> ADB Option (0x3A)
+        62 => 54,  // Right Control -> ADB Control (0x36)
         123 => 59, // Left Arrow -> ADB Left (0x3B)
         124 => 60, // Right Arrow -> ADB Right (0x3C)
         125 => 61, // Down Arrow -> ADB Down (0x3D)
         126 => 62, // Up Arrow -> ADB Up (0x3E)
+        // Extended keys (Help=114, Home=115, PgUp=116, FwdDel=117, End=119, PgDn=121,
+        // F1-F15, and numeric keypad 65..92) match Apple Extended Keyboard II ADB codes directly.
         _ => code,
     }
+}
+
+pub fn key_change_128(mut b: Bus, mut held_lo: u64, mut held_hi: u64, code: u64, down: bool) {
+    let adb = b.model.is_se() || b.model == .PowerBook100
+    let mapped = if adb { host_key_to_adb(code) } else { code }
+    queue_key_128(mut b.keys, mut held_lo, mut held_hi, mapped, down, adb)
+}
+
+pub fn queue_adb_key_128(mut keys: Vec<u8>, mut held_lo: u64, mut held_hi: u64, code: u64, down: bool) {
+    queue_key_128(mut keys, mut held_lo, mut held_hi, host_key_to_adb(code), down, true)
 }
 
 pub fn key_change(mut b: Bus, mut held: u64, code: u64, down: bool) {
     let adb = b.model.is_se() || b.model == .PowerBook100
     let mapped = if adb { host_key_to_adb(code) } else { code }
-    queue_key(mut b.keys, mut held, mapped, down, adb)
+    if mapped > 63 { return }
+    let hi: u64 = 0
+    queue_key_128(mut b.keys, mut held, mut hi, mapped, down, adb)
 }
 
 pub fn queue_adb_key(mut keys: Vec<u8>, mut held: u64, code: u64, down: bool) {
-    queue_key(mut keys, mut held, host_key_to_adb(code), down, true)
+    let mapped = host_key_to_adb(code)
+    if mapped > 63 { return }
+    let hi: u64 = 0
+    queue_key_128(mut keys, mut held, mut hi, mapped, down, true)
 }
 
-priv fn queue_key(mut keys: Vec<u8>, mut held: u64, code: u64, down: bool, adb: bool) {
-    let limit: u64 = if adb { 63 } else { 58 }
+priv fn queue_key_128(mut keys: Vec<u8>, mut held_lo: u64, mut held_hi: u64, code: u64, down: bool, adb: bool) {
+    let limit: u64 = if adb { 127 } else { 58 }
     if code > limit || keys.len() >= 256 { return }
-    let mask: u64 = 1 << code
-    if ((held & mask) != 0) == down { return }
-    held ^= mask
+    if code < 64 {
+        let mask: u64 = 1 << code
+        if ((held_lo & mask) != 0) == down { return }
+        held_lo ^= mask
+    } else {
+        let mask: u64 = 1 << (code - 64)
+        if ((held_hi & mask) != 0) == down { return }
+        held_hi ^= mask
+    }
     keys.push((if adb { code + (if down { 0 } else { 128 }) }
         else { code * 2 + 1 + (if down { 0 } else { 128 }) }).to_u8())
 }

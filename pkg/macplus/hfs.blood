@@ -226,6 +226,17 @@ priv fn hfs_write_btree_header(mut vol: Vec<u8>, base: u64, depth: u64, root: u6
 
 // Build a complete, standards-compliant raw HFS volume image (ready for wrap_raw_hfs_scsi / mount_scsi_disk_at).
 pub fn build_hfs_volume(vol_name_in: str, files_in: [HfsFile]) -> Vec<u8> {
+    build_hfs_volume_sized(vol_name_in, files_in, 0)
+}
+
+// Build a pre-formatted blank writable HFS hard disk image of size_mb MiB (clamped to 4..240 MiB).
+pub fn build_blank_hfs_volume(vol_name_in: str, size_mb: u64) -> Vec<u8> {
+    let clamped = if size_mb < 4 { 4 } else if size_mb > 240 { 240 } else { size_mb }
+    let empty: Vec<HfsFile> = []
+    build_hfs_volume_sized(vol_name_in, empty.view_of(), clamped * 1048576)
+}
+
+priv fn build_hfs_volume_sized(vol_name_in: str, files_in: [HfsFile], min_bytes: u64) -> Vec<u8> {
     let raw_vn = Vec.with_capacity<u8>(vol_name_in.len())
     for i in 0..vol_name_in.len() { raw_vn.push(vol_name_in.byte(i)) }
     let vol_name = hfs_sanitize_name(raw_vn.view_of(), 27)
@@ -273,12 +284,12 @@ pub fn build_hfs_volume(vol_name_in: str, files_in: [HfsFile]) -> Vec<u8> {
         names[j] = move kn
     }
 
-    // Reserve allocation blocks for Extents B-Tree (1 alblk = 4 KiB = 8 nodes) and
-    // Catalog B-Tree (enough 4 KiB alblks for header + leaves + index nodes).
-    let ext_alblks: u64 = 1
+    // Reserve allocation blocks for Extents B-Tree and Catalog B-Tree.
+    let ext_alblks: u64 = if min_bytes > 0 { 8 } else { 1 }
     let max_leaves = (n_files + 2) / 2 + 2
     let cat_nodes_est = 1 + max_leaves + (max_leaves / 8) + 4
     let cat_alblks: u64 = (cat_nodes_est * 512 + al_blk_size - 1) / al_blk_size
+    if min_bytes > 0 && cat_alblks < 32 { cat_alblks = 32 }
     if cat_alblks < 2 { cat_alblks = 2 }
     let next_alblk = ext_alblks + cat_alblks
 
@@ -306,7 +317,10 @@ pub fn build_hfs_volume(vol_name_in: str, files_in: [HfsFile]) -> Vec<u8> {
     // Give at least 128 free allocation blocks (512 KiB) so Finder can create Desktop DB/DF cleanly!
     let used_alblks = next_alblk
     let total_alblks = used_alblks + 128
+    let min_alblks = min_bytes / al_blk_size
+    if total_alblks < min_alblks { total_alblks = min_alblks }
     if total_alblks < 256 { total_alblks = 256 }
+    if total_alblks > 65500 { total_alblks = 65500 }
     let vbm_sectors = (total_alblks + 4095) / 4096
     let al_blk_start_sec = 3 + vbm_sectors
     let total_sectors = al_blk_start_sec + total_alblks * (al_blk_size / 512) + 2
@@ -556,4 +570,26 @@ test "HFS volume builder produces valid MDB, bitmap, multi-leaf B-tree, MacBinar
     assert vol[cat_off + 8] == 1
     assert hfs_be16(vol.view_of(), cat_off + 14) >= 2
     assert hfs_be32(vol.view_of(), cat_off + 20) == 12
+}
+
+test "build_blank_hfs_volume creates pre-formatted writable HFS disk and extended ADB keys track 128 codes" {
+    let blank = build_blank_hfs_volume("Macintosh HD", 8)
+    assert blank.len() >= 8 * 1048576
+    assert is_raw_hfs_volume(blank.view_of())
+    assert hfs_be16(blank.view_of(), 1024) == 0x4244
+    let backup = blank.len() - 1024
+    assert hfs_be16(blank.view_of(), backup) == 0x4244
+    // Extended ADB keys (Forward Delete=117, Home=115, F1=122, Keypad 0=82, Right Shift=60 -> 56)
+    let keys: Vec<u8> = []
+    let lo: u64 = 0
+    let hi: u64 = 0
+    queue_adb_key_128(mut keys, mut lo, mut hi, 117, true)
+    queue_adb_key_128(mut keys, mut lo, mut hi, 117, true) // duplicate ignored
+    queue_adb_key_128(mut keys, mut lo, mut hi, 117, false)
+    queue_adb_key_128(mut keys, mut lo, mut hi, 115, true)
+    queue_adb_key_128(mut keys, mut lo, mut hi, 122, true)
+    queue_adb_key_128(mut keys, mut lo, mut hi, 82, true)
+    queue_adb_key_128(mut keys, mut lo, mut hi, 60, true)
+    assert keys.len() == 6
+    assert keys[0] == 117 && keys[1] == (117 + 128) && keys[2] == 115 && keys[3] == 122 && keys[4] == 82 && keys[5] == 56
 }

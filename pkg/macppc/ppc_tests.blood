@@ -943,3 +943,35 @@ test "PowerPC untaken bcl/bclrl/bcctrl LR update, Book II stwcx., DBDMA ACTIVE, 
     b.tnt.esp.drq = false
     assert (phys_read8(mut b, 0xf3008004) & 0x20) == 0
 }
+
+test "TNT and PDM frame_cycles scaling and 16-bit stereo AWACS audio capture" {
+    let rom: Vec<u8> = Vec.filled(4194304, 0)
+    let b = new_tnt_bus(.PowerMac8500, 16777216, move rom)
+    b.tnt.frame_cycles = 1000000
+    b.tnt.capture_audio = true
+    // VBL must not fire at 500,000 cycles when frame_cycles = 1,000,000, and must fire at 1,000,000
+    let _ = tnt_sync(mut b.tnt, mut b.ram, 500000)
+    assert !b.tnt.vbl_irq
+    let _ = tnt_sync(mut b.tnt, mut b.ram, 1000000)
+    assert b.tnt.vbl_irq
+
+    // Set up a DBDMA ch 8 (AWACS Audio Out) OUTPUT_LAST descriptor with 2 stereo 16-bit BE frames
+    let pcm: u32 = 0x2000
+    phys_write32(mut b, pcm, 0x12345678)     // L=0x1234, R=0x5678
+    phys_write32(mut b, pcm + 4, 0x9abcdef0) // L=0x9abc, R=0xdef0
+    let desc: u32 = 0x3000
+    // DBDMA descriptor is little-endian: word0 = (cmd << 12) | req_count; word1 = phy_addr
+    let w0: u32 = (DBDMA_CMD_OUTPUT_LAST << 28) | 8
+    phys_write32(mut b, desc, std.u32.swap_bytes(w0))
+    phys_write32(mut b, desc + 4, std.u32.swap_bytes(pcm))
+    phys_write32(mut b, desc + 8, 0)
+    phys_write32(mut b, desc + 12, 0)
+    b.tnt.dbdma.ch[8].cmd_ptr = desc
+    b.tnt.dbdma.ch[8].status = DBDMA_RUN | DBDMA_ACTIVE
+    b.tnt.snd_next_cycle = 1000000
+    let _ = tnt_sync(mut b.tnt, mut b.ram, 1000000)
+    assert b.tnt.audio16.len() == 2
+    assert b.tnt.audio16[0] == 0x56781234 && b.tnt.audio16[1] == 0xdef09abc
+    // Next sound tick scaled by 4x (1,048,576 cycles)
+    assert b.tnt.snd_next_cycle == 2048576
+}

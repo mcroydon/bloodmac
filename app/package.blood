@@ -1,6 +1,6 @@
 Package {
     name: "bloodmac"
-    version: "0.4.1"
+    version: "0.4.2"
     entry: "bloodmac.main"
     ffi: .Some { value: Ffi {
         symbols: [
@@ -8,6 +8,7 @@ Package {
             "bloodmac_drop_poll",
             "bloodmac_drop_byte",
             "bloodmac_audio_push8",
+            "bloodmac_audio_push16_stereo",
             "bloodmac_audio_close",
             "bloodmac_serial_open_pty",
             "bloodmac_serial_open_tcp",
@@ -30,6 +31,7 @@ Package {
             "bloodmac_pick_folder",
             "bloodmac_pick_folder_byte",
             "bloodmac_pick_file",
+            "bloodmac_pick_cdrom",
             "bloodmac_nat_dns_ip",
             "bloodmac_nat_buf_reset",
             "bloodmac_nat_buf_push",

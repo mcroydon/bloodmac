@@ -284,6 +284,7 @@ priv fn load_tnt_state(mut c: Cpu, mut b: Bus, data: [u8]) -> bool {
     b.tnt.keys.clear()
     b.tnt.key_index = 0
     b.tnt.audio.clear()
+    b.tnt.audio16.clear()
     true
 }
 
@@ -549,5 +550,7 @@ pub fn load_state(mut c: Cpu, mut b: Bus, data: [u8]) -> bool {
     if !r.ok { return false }
     b.pdm.keys.clear()
     b.pdm.key_index = 0
+    b.pdm.audio.clear()
+    b.pdm.audio16.clear()
     true
 }

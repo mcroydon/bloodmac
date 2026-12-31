@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.4.2
+
+- Add **real-speed interactive PowerPC pacing** (`pkg/macppc/tnt.blood`,
+  `pkg/macppc/pdm.blood`, `app/window.blood`):
+  - Decoupled interactive Power Macintosh `frame_cycles` (`1,000,000`
+    insns/frame = **60 MIPS**, 4× faster than the 15 MIPS headless probe rate)
+    with synchronized 60 Hz VBL, AWACS audio cadence, snapshot frame numbering,
+    and boot-turbo framing while keeping all 23 PowerPC headless boot
+    regressions 100% bit-exact.
+- Upgrade **CoreAudio output to 16-bit 44.1 kHz stereo** (`app/audio.m`,
+  `app/package.blood`, `app/window.blood`, `pkg/macppc/tnt.blood`,
+  `pkg/macppc/pdm.blood`, `pkg/macppc/state.blood`):
+  - Native signed 16-bit stereo 44.1 kHz `AudioQueue` (`bloodmac_audio_push16_stereo`)
+    for lossless PowerPC AWACS stereo playback, with smooth 2× linearly
+    interpolated upsampling for 8-bit 22 kHz Compact/68k sound.
+- Add **full 128-key extended ADB keyboard support** (`pkg/macplus/input.blood`,
+  `app/window.blood`):
+  - Widened held-key tracking to 128 bits (`key_change_128` / `queue_adb_key_128`),
+    passing Forward Delete, Home, End, Page Up/Down, Help, numeric keypad
+    (`65..92`), F1–F4, and right-side modifiers cleanly through
+    ADB/Egret/CUDA/PMU/IOP controllers.
+- Add **persistent writable hard disks, blank HFS HD creator & live CD-ROM
+  swapping** (`pkg/macplus/hfs.blood`, `pkg/macplus/scsi.blood`, `app/hostio.m`,
+  `app/launcher.blood`, `app/window.blood`, `app/main.blood`):
+  - **Writable HD Overlay: ON** toggle in the Launcher automatically persists
+    SCSI hard disk writes to `<disk>.bmov` without modifying the base image.
+  - **New 128 MB HD** button in the Launcher + `create-hd PATH [SIZE_MB]` CLI
+    subcommand (`build_blank_hfs_volume`), plus automatic `accRun` auto-mount
+    for non-bootable HFS volumes on SCSI ID 0.
+  - Secondary **Extra CD** slot in the Launcher plus live **`CD…`** toolbar
+    picker (`bloodmac_pick_cdrom`) and drag-and-drop `.iso`/`.toast`/`.cdr`
+    CD-ROM mounting in the interactive window.
+- Update [README.md](README.md) with the refreshed [docs/launcher.png](docs/launcher.png),
+  1984 Macintosh 128K (System 1.0) & 1995 Power Macintosh 8500 (Mac OS 9.1)
+  screenshots, and updated [BACKLOG.md](BACKLOG.md) Tracks 10–13.
+
 ## 0.4.1
 
 - Optimize **PowerPC 604 & 601 interpreter hot path** (`pkg/macppc/bus.blood`,

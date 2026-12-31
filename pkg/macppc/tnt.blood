@@ -48,6 +48,7 @@ pub struct Tnt {
     rad_regs: [u8; 64] = [0; 64],
     clut: [u8; 768] = [0; 768],
     monitor_inches: u64 = 13,
+    frame_cycles: u64 = 250000,
     vbl_last: u64 = 0,
     vbl_irq: bool = false,
     // Grand Central interrupt controller (0xF3000020..2F)
@@ -103,6 +104,7 @@ pub struct Tnt {
     awacs_bswap: u32 = 0,
     capture_audio: bool = false,
     audio: Vec<u8> = [],
+    audio16: Vec<u32> = [],
     snd_next_cycle: u64 = 0,
     // Diagnostics
     last_io_addr: u32 = 0,
@@ -434,27 +436,23 @@ priv fn tnt_sound_tick(mut t: Tnt, mut ram: Vec<u8>, cycles: u64) {
         return
     }
     if cycles < t.snd_next_cycle { return }
-    t.snd_next_cycle = cycles + 262144
+    let snd_period = (t.frame_cycles * 262144) / 250000
+    t.snd_next_cycle = cycles + snd_period
     if out_active {
         let desc = dbdma_fetch(mut t.dbdma, 8, mut ram)
         if desc.ready {
             if desc.cmd == DBDMA_CMD_OUTPUT_MORE || desc.cmd == DBDMA_CMD_OUTPUT_LAST {
                 if t.capture_audio && desc.req_count >= 4 {
                     let frames = desc.req_count.to_u64() / 4
-                    let step: u64 = 2 // 44.1 kHz -> 22.05 kHz
                     let f: u64 = 0
-                    while f < frames && t.audio.len() < 32768 {
+                    while f < frames && t.audio16.len() < 32768 {
                         let off = desc.phy_addr.to_u64() + f * 4
                         if off + 3 < ram.len() {
-                            let s_l = ((ram[off].to_u32() << 8) | ram[off + 1].to_u32())
-                            let s_r = ((ram[off + 2].to_u32() << 8) | ram[off + 3].to_u32())
-                            let il: i64 = if (s_l & 0x8000) != 0 { s_l.to_i64() - 65536 } else { s_l.to_i64() }
-                            let ir: i64 = if (s_r & 0x8000) != 0 { s_r.to_i64() - 65536 } else { s_r.to_i64() }
-                            let mono = ((il + ir) / 512) + 128
-                            let clamped = if mono < 0 { 0 } else if mono > 255 { 255 } else { mono }
-                            t.audio.push(clamped.to_u8())
+                            let s_l = (ram[off].to_u32() << 8) | ram[off + 1].to_u32()
+                            let s_r = (ram[off + 2].to_u32() << 8) | ram[off + 3].to_u32()
+                            t.audio16.push(s_l | (s_r << 16))
                         }
-                        f += step
+                        f += 1
                     }
                 }
                 dbdma_finish(mut t.dbdma, 8, mut ram, desc, 0)
@@ -584,7 +582,7 @@ pub fn tnt_sync(mut t: Tnt, mut ram: Vec<u8>, cycles: u64) -> bool {
     swim3_tick_dbdma(mut t.swim3, mut t.drive, mut t.dbdma, mut ram, cycles)
     tnt_pump_mace_tx(mut t, mut ram)
     tnt_deliver_mace_rx(mut t, mut ram)
-    if cycles >= t.vbl_last + 250000 {
+    if cycles >= t.vbl_last + t.frame_cycles {
         t.vbl_last = cycles
         t.vbl_irq = true
     } else if !t.vbl_irq && (cycles & 0x3ff) == 0 {
@@ -1276,6 +1274,7 @@ pub fn tnt_screen_ppm(t: Tnt) -> Vec<u8> {
 pub fn tnt_hard_reset(mut c: Cpu, mut b: Bus) {
     let model = b.tnt.model
     let mon = b.tnt.monitor_inches
+    let fc = b.tnt.frame_cycles
     let cap_audio = b.tnt.capture_audio
     let pram = mac30.egret_save_pram(b.tnt.cuda)
     let nvram_copy = b.tnt.nvram
@@ -1286,6 +1285,7 @@ pub fn tnt_hard_reset(mut c: Cpu, mut b: Bus) {
     macplus.scsi_reset_bus(mut scsi_ext)
     let fresh = new_tnt(model, b.ram_size)
     fresh.monitor_inches = mon
+    fresh.frame_cycles = fc
     fresh.capture_audio = cap_audio
     mac30.egret_load_pram(mut fresh.cuda, pram)
     fresh.nvram = nvram_copy

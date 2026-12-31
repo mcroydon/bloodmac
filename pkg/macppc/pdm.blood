@@ -65,6 +65,7 @@ pub struct Pdm {
     video_sense: u32 = 8,
     video_vbl_ctrl: u32 = 0,
     video_last_vbl: u64 = 0,
+    frame_cycles: u64 = 250000,
     monitor_inches: u64 = 13,
     // AMIC DMA registers (0x50F31000, 0x50F32000)
     dma_base: u32 = 0,
@@ -83,6 +84,7 @@ pub struct Pdm {
     snd_next_cycle: u64 = 0,
     capture_audio: bool = false,
     audio: Vec<u8> = [],
+    audio16: Vec<u32> = [],
     // MACE Ethernet controller (0x50F0A000), PROM (0x50F08000) & AMIC TX/RX DMA
     mace: Mace = new_mace(),
     // SWIM3 floppy controller (0x50F16000, stride 0x200) & AMIC Floppy DMA (0x50F32060..68)
@@ -305,8 +307,8 @@ priv fn pdm_sound_period(p: Pdm) -> (u64, u64, u64) {
     let rate_bits = p.snd_out_ctrl & 0x06
     let rate: u64 = if rate_bits == 0x04 { 44100 } else if rate_bits == 0x02 { 29400 } else { 22050 }
     let step: u64 = if rate_bits == 0x04 { 2 } else { 1 }
-    // Calibrated to 60 Hz * 250,000 insns/frame = 15,000,000 insns/sec real-time audio cadence.
-    let period = (frames * 15000000) / rate
+    // Calibrated to 60 Hz * frame_cycles insns/frame real-time audio cadence.
+    let period = (frames * (p.frame_cycles * 60)) / rate
     (frames, step, if period < 10000 { 10000 } else { period })
 }
 
@@ -325,19 +327,29 @@ priv fn pdm_sound_tick(mut p: Pdm, ram: [u8], cycles: u64) {
     let buf_pa = std.u32.wrapping_add(p.dma_base & 0xffff0000, if p.snd_buf_cur == 0 { 0x10000 } else { 0x12000 })
     let base = pdm_ram_index(true, p.model, ram.len(), buf_pa)
     if p.capture_audio && base < ram.len() {
+        let rate_bits = p.snd_out_ctrl & 0x06
         let i: u64 = 0
-        while i < frames && p.audio.len() < 16384 {
+        while i < frames {
             let off = base + i * 4
             if off + 3 < ram.len() {
-                let l_u = (ram[off].to_u64() << 8) | ram[off + 1].to_u64()
-                let r_u = (ram[off + 2].to_u64() << 8) | ram[off + 3].to_u64()
-                let l_s: i64 = if l_u >= 32768 { l_u.to_i64() - 65536 } else { l_u.to_i64() }
-                let r_s: i64 = if r_u >= 32768 { r_u.to_i64() - 65536 } else { r_u.to_i64() }
-                let mix = ((l_s + r_s) / 512) + 128
-                let sample: u8 = if mix < 0 { 0 } else if mix > 255 { 255 } else { mix.to_u8() }
-                p.audio.push(sample)
+                let l_u = (ram[off].to_u32() << 8) | ram[off + 1].to_u32()
+                let r_u = (ram[off + 2].to_u32() << 8) | ram[off + 3].to_u32()
+                if p.audio16.len() < 32768 {
+                    let lr = l_u | (r_u << 16)
+                    p.audio16.push(lr)
+                    if rate_bits == 0x00 || (rate_bits == 0x02 && (i & 1) == 0) {
+                        if p.audio16.len() < 32768 { p.audio16.push(lr) }
+                    }
+                }
+                if (step == 1 || (i & 1) == 0) && p.audio.len() < 16384 {
+                    let l_s: i64 = if l_u >= 32768 { l_u.to_i64() - 65536 } else { l_u.to_i64() }
+                    let r_s: i64 = if r_u >= 32768 { r_u.to_i64() - 65536 } else { r_u.to_i64() }
+                    let mix = ((l_s + r_s) / 512) + 128
+                    let sample: u8 = if mix < 0 { 0 } else if mix > 255 { 255 } else { mix.to_u8() }
+                    p.audio.push(sample)
+                }
             }
-            i += step
+            i += 1
         }
     }
     p.snd_out_stat |= if p.snd_buf_cur == 0 { 0x40 } else { 0x80 }
@@ -352,8 +364,8 @@ pub fn pdm_sync(mut p: Pdm, mut ram: Vec<u8>, cycles: u64) -> bool {
     pdm_sound_tick(mut p, ram.view_of(), cycles)
     mace_deliver_rx(mut p.mace, mut ram, p.dma_base, p.model)
     swim3_tick(mut p.swim3, mut p.drive, mut ram, p.model, cycles)
-    // 60 Hz VBL tick (~250,000 instruction cycles per frame at emulated rate)
-    if cycles >= p.video_last_vbl + 250000 {
+    // 60 Hz VBL tick (frame_cycles instruction cycles per frame at emulated rate)
+    if cycles >= p.video_last_vbl + p.frame_cycles {
         p.video_last_vbl = cycles
         p.via1_ifr |= 0x02 // VIA1 CA1 60Hz VBL
         p.slot_ifr |= 0x40 // AMIC onboard video VBL slot bit
@@ -917,12 +929,16 @@ pub fn pdm_screen_ppm(b: Bus) -> Vec<u8> {
 pub fn pdm_hard_reset(mut c: Cpu, mut b: Bus) {
     let model = b.pdm.model
     let mon = b.pdm.monitor_inches
+    let fc = b.pdm.frame_cycles
+    let cap_audio = b.pdm.capture_audio
     let pram = mac30.egret_save_pram(b.pdm.cuda)
     let scsi0 = move b.pdm.scsi
     let scsi1 = move b.pdm.scsi1
     let drive = move b.pdm.drive
     b.pdm = new_pdm(model, b.ram_size)
     b.pdm.monitor_inches = mon
+    b.pdm.frame_cycles = fc
+    b.pdm.capture_audio = cap_audio
     mac30.egret_load_pram(mut b.pdm.cuda, pram.view_of())
     b.pdm.scsi = move scsi0
     b.pdm.scsi1 = move scsi1

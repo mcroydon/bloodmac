@@ -8,6 +8,7 @@ pub extern service CursorHost {
 
 pub extern service AudioHost {
     fn push8(packed: u64, count: u64) = "bloodmac_audio_push8";
+    fn push16_stereo(packed: u64, frames: u64) = "bloodmac_audio_push16_stereo";
     fn close() = "bloodmac_audio_close";
 }
 
@@ -33,6 +34,7 @@ pub extern service HostIo {
     fn pick_folder() -> u64 = "bloodmac_pick_folder";
     fn pick_folder_byte(index: u64) -> u64 = "bloodmac_pick_folder_byte";
     fn pick_file() -> u64 = "bloodmac_pick_file";
+    fn pick_cdrom() -> u64 = "bloodmac_pick_cdrom";
     fn nat_dns_ip() -> u64 = "bloodmac_nat_dns_ip";
     fn nat_buf_reset() = "bloodmac_nat_buf_reset";
     fn nat_buf_push(byte: u64) = "bloodmac_nat_buf_push";
@@ -70,6 +72,21 @@ priv fn stream_audio(samples: [u8]) needs { AudioHost } {
     }
 }
 
+priv fn stream_audio16(frames: [u32]) needs { AudioHost } {
+    let i: u64 = 0
+    let n = frames.len()
+    while i < n {
+        if i + 1 < n {
+            let packed = frames[i].to_u64() | (frames[i + 1].to_u64() << 32)
+            AudioHost.push16_stereo(packed, 2)
+            i += 2
+        } else {
+            AudioHost.push16_stereo(frames[i].to_u64(), 1)
+            i += 1
+        }
+    }
+}
+
 priv const TITLE_HEIGHT: f32 = 36.0
 priv const MAX_CLICKS: u64 = 64
 
@@ -79,6 +96,7 @@ priv enum ToolbarAction {
     TogglePause,
     ToggleTurbo,
     InsertFloppy,
+    InsertCdrom,
     SaveState,
     RestoreState,
     Screenshot,
@@ -96,6 +114,7 @@ priv struct Display {
     left: f32 = 0.0,
     top: f32 = TITLE_HEIGHT,
     show_bar: bool = false,
+    has_scsi: bool = true,
     paused: bool = false,
     turbo: bool = false,
     pending: ToolbarAction = .None,
@@ -152,6 +171,9 @@ priv fn draw_display(d: Display, mut v: ui.View<ToolbarAction>) {
             v.button_styled("tb_pause", if d.paused { "Resume" } else { "Pause" }, btn_pause, .TogglePause)
             v.button_styled("tb_turbo", if d.turbo { "Turbo ON" } else { "Turbo" }, btn_turbo, .ToggleTurbo)
             v.button_styled("tb_floppy", "Floppy…", btn, .InsertFloppy)
+            if d.has_scsi {
+                v.button_styled("tb_cd", "CD…", btn, .InsertCdrom)
+            }
             v.button_styled("tb_save", "Save", btn, .SaveState)
             v.button_styled("tb_load", "Restore", btn, .RestoreState)
             v.button_styled("tb_shot", "Shot", btn, .Screenshot)
@@ -326,7 +348,7 @@ priv fn follow(mut b: macplus.Bus, mut p: Pointer, mut c: macplus.Cpu) fails { m
 }
 
 priv trait WindowGuest {
-    fn key(mut g: Self, mut held: u64, code: u64, down: bool);
+    fn key(mut g: Self, mut held_lo: u64, mut held_hi: u64, code: u64, down: bool);
     fn release_mouse(mut g: Self);
     fn tick_frame(mut g: Self, mut pointer: Pointer, frame: u64) fails { macplus.Fault, mac30.Fault };
     fn pixels(mut g: Self, mut rgba: Vec<u8>);
@@ -334,9 +356,12 @@ priv trait WindowGuest {
     fn keymap(g: Self, index: u64) -> u8;
     fn set_audio_capture(mut g: Self, on: bool);
     fn drain_audio(mut g: Self, mut out: Vec<u8>);
+    fn drain_audio16(mut g: Self, mut out: Vec<u32>);
     fn drive_empty(g: Self) -> bool;
     fn eject_floppy(mut g: Self);
     fn insert_floppy(mut g: Self, data: [u8]);
+    fn supports_cdrom(g: Self) -> bool;
+    fn insert_cdrom(mut g: Self, move data: Vec<u8>);
     fn take_serial_tx(mut g: Self) -> Vec<u8>;
     fn push_serial_rx(mut g: Self, byte: u8);
     fn take_eth_tx(mut g: Self) -> Vec<Vec<u8>>;
@@ -345,6 +370,7 @@ priv trait WindowGuest {
     fn load_snapshot(mut g: Self, data: [u8]) -> bool;
     fn hard_reset(mut g: Self) fails { macplus.Fault, mac30.Fault };
     fn current_frame(g: Self) -> u64;
+    fn boot_turbo_frames(g: Self, ram_bytes: u64) -> u64;
     fn display_size(g: Self) -> (u64, u64);
 }
 
@@ -354,8 +380,8 @@ priv struct CompactGuest {
 }
 
 impl WindowGuest for CompactGuest {
-    fn key(mut g: CompactGuest, mut held: u64, code: u64, down: bool) {
-        macplus.key_change(mut g.bus, mut held, code, down)
+    fn key(mut g: CompactGuest, mut held_lo: u64, mut held_hi: u64, code: u64, down: bool) {
+        macplus.key_change_128(mut g.bus, mut held_lo, mut held_hi, code, down)
     }
     fn release_mouse(mut g: CompactGuest) { macplus.mouse_button(mut g.bus, false) }
     fn tick_frame(mut g: CompactGuest, mut pointer: Pointer, frame: u64) fails { macplus.Fault, mac30.Fault } {
@@ -387,9 +413,14 @@ impl WindowGuest for CompactGuest {
         for s in g.bus.audio.view_of() { out.push(s) }
         g.bus.audio.clear()
     }
+    fn drain_audio16(mut _g: CompactGuest, mut _out: Vec<u32>) {}
     fn drive_empty(g: CompactGuest) -> bool { g.bus.drive.media.is_empty() }
     fn eject_floppy(mut g: CompactGuest) { macplus.eject_disk(mut g.bus.drive) }
     fn insert_floppy(mut g: CompactGuest, data: [u8]) { macplus.insert_disk(mut g.bus.drive, data) }
+    fn supports_cdrom(g: CompactGuest) -> bool { g.bus.model.has_scsi() }
+    fn insert_cdrom(mut g: CompactGuest, move data: Vec<u8>) {
+        if g.bus.model.has_scsi() { macplus.mount_scsi_cdrom_owned_at(mut g.bus.scsi, 3, move data) }
+    }
     fn take_serial_tx(mut g: CompactGuest) -> Vec<u8> { macplus.scc_take_tx(mut g.bus.scc, true) }
     fn push_serial_rx(mut g: CompactGuest, byte: u8) { macplus.scc_push_rx(mut g.bus.scc, true, byte) }
     fn take_eth_tx(mut _g: CompactGuest) -> Vec<Vec<u8>> { [] }
@@ -403,6 +434,9 @@ impl WindowGuest for CompactGuest {
         let frame_cycles: u64 = if g.bus.model == .PowerBook100 { 260480 } else { 130240 }
         g.bus.cycles / frame_cycles
     }
+    fn boot_turbo_frames(_g: CompactGuest, ram_bytes: u64) -> u64 {
+        if ram_bytes >= 67108864 { 9000 } else if ram_bytes >= 33554432 { 6400 } else { 4400 }
+    }
     fn display_size(g: CompactGuest) -> (u64, u64) {
         if g.bus.model == .PowerBook100 { (640, 400) } else { (512, 342) }
     }
@@ -414,8 +448,8 @@ priv struct Se30Guest {
 }
 
 impl WindowGuest for Se30Guest {
-    fn key(mut g: Se30Guest, mut held: u64, code: u64, down: bool) {
-        macplus.queue_adb_key(mut g.bus.keys, mut held, code, down)
+    fn key(mut g: Se30Guest, mut held_lo: u64, mut held_hi: u64, code: u64, down: bool) {
+        macplus.queue_adb_key_128(mut g.bus.keys, mut held_lo, mut held_hi, code, down)
     }
     fn release_mouse(mut g: Se30Guest) {
         if g.bus.adb.button {
@@ -492,9 +526,14 @@ impl WindowGuest for Se30Guest {
         for s in g.bus.sound.audio.view_of() { out.push(s) }
         g.bus.sound.audio.clear()
     }
+    fn drain_audio16(mut _g: Se30Guest, mut _out: Vec<u32>) {}
     fn drive_empty(g: Se30Guest) -> bool { g.bus.drive.media.is_empty() }
     fn eject_floppy(mut g: Se30Guest) { macplus.eject_disk(mut g.bus.drive) }
     fn insert_floppy(mut g: Se30Guest, data: [u8]) { macplus.insert_disk(mut g.bus.drive, data) }
+    fn supports_cdrom(_g: Se30Guest) -> bool { true }
+    fn insert_cdrom(mut g: Se30Guest, move data: Vec<u8>) {
+        macplus.mount_scsi_cdrom_owned_at(mut g.bus.scsi, 3, move data)
+    }
     fn take_serial_tx(mut g: Se30Guest) -> Vec<u8> { macplus.scc_take_tx(mut g.bus.scc, true) }
     fn push_serial_rx(mut g: Se30Guest, byte: u8) { macplus.scc_push_rx(mut g.bus.scc, true, byte) }
     fn take_eth_tx(mut g: Se30Guest) -> Vec<Vec<u8>> {
@@ -518,6 +557,9 @@ impl WindowGuest for Se30Guest {
         mac30.hard_reset(mut g.cpu, mut g.bus)?
     }
     fn current_frame(g: Se30Guest) -> u64 { g.bus.cycles / 260480 }
+    fn boot_turbo_frames(_g: Se30Guest, ram_bytes: u64) -> u64 {
+        if ram_bytes >= 67108864 { 9000 } else if ram_bytes >= 33554432 { 6400 } else { 4400 }
+    }
     fn display_size(g: Se30Guest) -> (u64, u64) { (mac30.display_width(g.bus), mac30.display_height(g.bus)) }
 }
 
@@ -527,9 +569,9 @@ priv struct PpcGuest {
 }
 
 impl WindowGuest for PpcGuest {
-    fn key(mut g: PpcGuest, mut held: u64, code: u64, down: bool) {
-        if g.bus.is_tnt { macplus.queue_adb_key(mut g.bus.tnt.keys, mut held, code, down) }
-        else { macplus.queue_adb_key(mut g.bus.pdm.keys, mut held, code, down) }
+    fn key(mut g: PpcGuest, mut held_lo: u64, mut held_hi: u64, code: u64, down: bool) {
+        if g.bus.is_tnt { macplus.queue_adb_key_128(mut g.bus.tnt.keys, mut held_lo, mut held_hi, code, down) }
+        else { macplus.queue_adb_key_128(mut g.bus.pdm.keys, mut held_lo, mut held_hi, code, down) }
     }
     fn release_mouse(mut g: PpcGuest) {
         if g.bus.is_tnt {
@@ -586,7 +628,8 @@ impl WindowGuest for PpcGuest {
                 }
             }
         }
-        macppc.run(mut g.cpu, mut g.bus, 250000)
+        let step_n = if g.bus.is_tnt { g.bus.tnt.frame_cycles } else { g.bus.pdm.frame_cycles }
+        macppc.run(mut g.cpu, mut g.bus, step_n)
     }
     fn pixels(mut g: PpcGuest, mut rgba: Vec<u8>) {
         if g.bus.is_tnt { macppc.tnt_screen_rgba(g.bus.tnt, mut rgba) }
@@ -601,17 +644,21 @@ impl WindowGuest for PpcGuest {
         if g.bus.is_tnt {
             g.bus.tnt.capture_audio = on
             g.bus.tnt.audio.clear()
+            g.bus.tnt.audio16.clear()
         } else {
             g.bus.pdm.capture_audio = on
             g.bus.pdm.audio.clear()
+            g.bus.pdm.audio16.clear()
         }
     }
-    fn drain_audio(mut g: PpcGuest, mut out: Vec<u8>) {
+    fn drain_audio(mut _g: PpcGuest, mut _out: Vec<u8>) {}
+    fn drain_audio16(mut g: PpcGuest, mut out: Vec<u32>) {
         if g.bus.is_tnt {
-            for s in g.bus.tnt.audio.view_of() { out.push(s) }
-            g.bus.tnt.audio.clear()
+            for s in g.bus.tnt.audio16.view_of() { out.push(s) }
+            g.bus.tnt.audio16.clear()
         } else {
-            for s in g.bus.pdm.audio.view_of() { out.push(s) }
+            for s in g.bus.pdm.audio16.view_of() { out.push(s) }
+            g.bus.pdm.audio16.clear()
             g.bus.pdm.audio.clear()
         }
     }
@@ -623,6 +670,11 @@ impl WindowGuest for PpcGuest {
     }
     fn insert_floppy(mut g: PpcGuest, data: [u8]) {
         if g.bus.is_tnt { macplus.insert_disk(mut g.bus.tnt.drive, data) } else { macplus.insert_disk(mut g.bus.pdm.drive, data) }
+    }
+    fn supports_cdrom(_g: PpcGuest) -> bool { true }
+    fn insert_cdrom(mut g: PpcGuest, move data: Vec<u8>) {
+        if g.bus.is_tnt { macplus.mount_scsi_cdrom_owned_at(mut g.bus.tnt.scsi_ext, 3, move data) }
+        else { macplus.mount_scsi_cdrom_owned_at(mut g.bus.pdm.scsi, 3, move data) }
     }
     fn take_serial_tx(mut g: PpcGuest) -> Vec<u8> {
         if g.bus.is_tnt { macplus.scc_take_tx(mut g.bus.tnt.scc, true) } else { macplus.scc_take_tx(mut g.bus.pdm.scc, true) }
@@ -650,7 +702,15 @@ impl WindowGuest for PpcGuest {
         if g.bus.is_tnt { macppc.tnt_hard_reset(mut g.cpu, mut g.bus) }
         else { macppc.pdm_hard_reset(mut g.cpu, mut g.bus) }
     }
-    fn current_frame(g: PpcGuest) -> u64 { g.bus.cycles / 250000 }
+    fn current_frame(g: PpcGuest) -> u64 {
+        let fc = if g.bus.is_tnt { g.bus.tnt.frame_cycles } else { g.bus.pdm.frame_cycles }
+        if fc == 0 { 0 } else { g.bus.cycles / fc }
+    }
+    fn boot_turbo_frames(g: PpcGuest, ram_bytes: u64) -> u64 {
+        let fc = if g.bus.is_tnt { g.bus.tnt.frame_cycles } else { g.bus.pdm.frame_cycles }
+        let target_insns: u64 = if ram_bytes >= 67108864 { 2200000000 } else if ram_bytes >= 33554432 { 1800000000 } else { 1200000000 }
+        if fc == 0 { 4400 } else { target_insns / fc }
+    }
     fn display_size(g: PpcGuest) -> (u64, u64) {
         if g.bus.is_tnt { macppc.tnt_screen_size(g.bus.tnt) }
         else { (macppc.pdm_video_width(g.bus.pdm), macppc.pdm_video_height(g.bus.pdm)) }
@@ -1036,6 +1096,11 @@ pub fn play_macppc(model: macppc.Model, move rom: Vec<u8>, disk: [u8], check: st
     if opts.monitor_inches == 16 {
         if is_tnt { macppc.tnt_set_monitor(mut b.tnt, 16) } else { b.pdm.monitor_inches = 16 }
     }
+    if check.is_empty() {
+        // Real-speed interactive PowerPC pacing: 1,000,000 insns/frame (60 MIPS, 4x faster than
+        // 15 MIPS headless probe cadence) with calibrated 60 Hz VBL & 44.1 kHz stereo AWACS audio.
+        if is_tnt { b.tnt.frame_cycles = 1000000 } else { b.pdm.frame_cycles = 1000000 }
+    }
     if !opts.pram_path.is_empty() {
         let pram_in = read_optional(opts.pram_path, 4096)
         if !pram_in.is_empty() {
@@ -1151,17 +1216,19 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
     defer AudioHost.close()
     defer HostIo.close()
     let scene = ui.Scene.open<ToolbarAction>(64, init_w, init_h + TITLE_HEIGHT)
-    let d = Display { image: ui.ImageId.none(), guest_w, guest_h, w: init_w, h: init_h, show_bar: check.is_empty() }
+    let d = Display { image: ui.ImageId.none(), guest_w, guest_h, w: init_w, h: init_h, show_bar: check.is_empty(), has_scsi: guest.supports_cdrom() }
     let rgba: Vec<u8> = Vec.filled(guest_w * guest_h * 4, 255)
     let audio_buf: Vec<u8> = []
+    let audio16_buf: Vec<u32> = []
     let events = Vec.filled(128, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let p = Pointer { buttons: [] }
-    let held: u64 = 0
+    let held_lo: u64 = 0
+    let held_hi: u64 = 0
     let frame: u64 = guest.current_frame()
     let hd_check = !check.is_empty() && high_density
     let early_check = !check.is_empty() && early
     let deadline = std.perf.now_ns()
-    let boot_turbo_end: u64 = if ram_bytes >= 67108864 { 9000 } else if ram_bytes >= 33554432 { 6400 } else { 4400 }
+    let boot_turbo_end: u64 = guest.boot_turbo_frames(ram_bytes)
     let boot_turbo = frame < boot_turbo_end
     let turbo = boot_turbo
     let paused = false
@@ -1252,6 +1319,24 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                                 }
                                 deadline = std.perf.now_ns()
                             },
+                            .InsertCdrom => {
+                                let plen = HostIo.pick_cdrom()
+                                if plen > 0 {
+                                    let pbytes: Vec<u8> = Vec.with_capacity<u8>(plen)
+                                    for pi in 0..plen { pbytes.push(HostIo.pick_folder_byte(pi).to_u8()) }
+                                    let decoded = try std.text.from_utf8_slice(pbytes.view_of())
+                                    if decoded is .Ok(cpath) {
+                                        let cdata = read_optional(cpath, 734003200)
+                                        if !cdata.is_empty() {
+                                            guest.insert_cdrom(move cdata)
+                                            std.sys.Stdio.eprintln("inserted CD-ROM on SCSI ID 3: $cpath")
+                                        } else {
+                                            std.sys.Stdio.eprintln("ignoring $cpath: failed to read CD-ROM image")
+                                        }
+                                    }
+                                }
+                                deadline = std.perf.now_ns()
+                            },
                             .SaveState => {
                                 let w = try std.sys.Fs.write(state_path, guest.save_snapshot())
                                 if w is .Ok(_) { std.sys.Stdio.eprintln("saved snapshot to $state_path") }
@@ -1262,7 +1347,7 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                                 if !st.is_empty() && guest.load_snapshot(st) {
                                     frame = guest.current_frame()
                                     p.buttons.clear(); p.active = false; p.pressed = false
-                                    for code in 0..64 { guest.key(mut held, code, false) }
+                                    for code in 0..128 { guest.key(mut held_lo, mut held_hi, code, false) }
                                     boot_turbo = frame < boot_turbo_end
                                     turbo = boot_turbo
                                     guest.set_audio_capture(!paused && !turbo)
@@ -1290,7 +1375,7 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                                 guest.hard_reset()?
                                 frame = 0
                                 p.buttons.clear(); p.active = false; p.pressed = false
-                                for code in 0..64 { guest.key(mut held, code, false) }
+                                for code in 0..128 { guest.key(mut held_lo, mut held_hi, code, false) }
                                 paused = false
                                 boot_turbo = true
                                 turbo = true
@@ -1311,7 +1396,7 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                 guest.release_mouse()
                 p.active = false
                 p.pressed = false
-                for code in 0..64 { guest.key(mut held, code, false) }
+                for code in 0..128 { guest.key(mut held_lo, mut held_hi, code, false) }
             }
             if e.kind == 14 || e.kind == 7 || e.kind == 8 || e.kind == 18 {
                 if e.kind == 7 && !swaps.is_empty() && (e.b == 111 || (e.b == 14 && (e.mods & 5) == 5)) {
@@ -1341,7 +1426,7 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                     if !st.is_empty() && guest.load_snapshot(st) {
                         frame = guest.current_frame()
                         p.buttons.clear(); p.active = false; p.pressed = false
-                        for code in 0..64 { guest.key(mut held, code, false) }
+                        for code in 0..128 { guest.key(mut held_lo, mut held_hi, code, false) }
                         boot_turbo = frame < boot_turbo_end
                         turbo = boot_turbo
                         guest.set_audio_capture(!paused && !turbo)
@@ -1358,7 +1443,7 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                     guest.hard_reset()?
                     frame = 0
                     p.buttons.clear(); p.active = false; p.pressed = false
-                    for code in 0..64 { guest.key(mut held, code, false) }
+                    for code in 0..128 { guest.key(mut held_lo, mut held_hi, code, false) }
                     paused = false
                     boot_turbo = true
                     turbo = true
@@ -1397,14 +1482,14 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                     else { std.sys.Stdio.eprintln("warning: failed to save screenshot to $shot_path") }
                     continue
                 }
-                guest.key(mut held, 55, (e.mods & 1) != 0)
-                guest.key(mut held, 56, (e.mods & 2) != 0)
-                guest.key(mut held, 58, (e.mods & 4) != 0)
-                guest.key(mut held, 59, (e.mods & 8) != 0)
+                guest.key(mut held_lo, mut held_hi, 55, (e.mods & 1) != 0)
+                guest.key(mut held_lo, mut held_hi, 56, (e.mods & 2) != 0)
+                guest.key(mut held_lo, mut held_hi, 58, (e.mods & 4) != 0)
+                guest.key(mut held_lo, mut held_hi, 59, (e.mods & 8) != 0)
                 if e.kind == 8 && e.b > 0 {
-                    guest.key(mut held, macplus.text_key(e.b.to_u64()), true)
+                    guest.key(mut held_lo, mut held_hi, macplus.text_key(e.b.to_u64()), true)
                 } else if e.kind != 14 && e.b >= 0 {
-                    guest.key(mut held, e.b.to_u64(), e.kind == 7)
+                    guest.key(mut held_lo, mut held_hi, e.b.to_u64(), e.kind == 7)
                 }
             }
         }
@@ -1427,18 +1512,29 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                 for di in 0..drop_len { drop_bytes.push(CursorHost.drop_byte(di).to_u8()) }
                 let decoded = try std.text.from_utf8_slice(drop_bytes.view_of())
                 if decoded is .Ok(drop_path) {
-                    let loaded: Option<Vec<u8>> = try read_floppy(drop_path)
-                    if loaded is .Some(raw) {
-                        if raw.len() == base_disk_size || (superdrive && raw.len() == 1474560) {
-                            guest.insert_floppy(raw)
-                            had_disk = true
-                            empty_frames = 0
-                            std.sys.Stdio.eprintln("inserted dropped floppy: $drop_path")
+                    let low = std.text.ascii_lower_str(drop_path)
+                    if guest.supports_cdrom() && (low.ends_with(".iso") || low.ends_with(".toast") || low.ends_with(".cdr")) {
+                        let cdata = read_optional(drop_path, 734003200)
+                        if !cdata.is_empty() {
+                            guest.insert_cdrom(move cdata)
+                            std.sys.Stdio.eprintln("inserted dropped CD-ROM on SCSI ID 3: $drop_path")
                         } else {
-                            std.sys.Stdio.eprintln("ignoring dropped file $drop_path: incompatible floppy size")
+                            std.sys.Stdio.eprintln("ignoring dropped CD-ROM $drop_path: failed to read image")
                         }
                     } else {
-                        std.sys.Stdio.eprintln("ignoring dropped file $drop_path: not a valid floppy image")
+                        let loaded: Option<Vec<u8>> = try read_floppy(drop_path)
+                        if loaded is .Some(raw) {
+                            if raw.len() == base_disk_size || (superdrive && raw.len() == 1474560) {
+                                guest.insert_floppy(raw)
+                                had_disk = true
+                                empty_frames = 0
+                                std.sys.Stdio.eprintln("inserted dropped floppy: $drop_path")
+                            } else {
+                                std.sys.Stdio.eprintln("ignoring dropped file $drop_path: incompatible floppy size")
+                            }
+                        } else {
+                            std.sys.Stdio.eprintln("ignoring dropped file $drop_path: not a valid floppy or CD-ROM image")
+                        }
                     }
                 }
             }
@@ -1461,16 +1557,16 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
         }
         if se30 && !check.is_empty() {
             if frame == 8000 { std.sys.Fs.write("$check.selected", guest.capture())? }
-            if frame == 8200 { guest.key(mut held, 55, true) }
-            if frame == 8212 { guest.key(mut held, 31, true) } // Command-O opens the selected startup disk.
+            if frame == 8200 { guest.key(mut held_lo, mut held_hi, 55, true) }
+            if frame == 8212 { guest.key(mut held_lo, mut held_hi, 31, true) } // Command-O opens the selected startup disk.
             if frame == 8224 {
                 if (guest.keymap(6) & 128) == 0 || (guest.keymap(3) & 128) == 0 {
                     std.sys.Stdio.eprintln("Finder did not receive SE/30 Command-O")
                     return 1
                 }
-                guest.key(mut held, 31, false)
+                guest.key(mut held_lo, mut held_hi, 31, false)
             }
-            if frame == 8236 { guest.key(mut held, 55, false) }
+            if frame == 8236 { guest.key(mut held_lo, mut held_hi, 55, false) }
             if frame == 8248 && ((guest.keymap(6) & 128) != 0 || (guest.keymap(3) & 128) != 0) {
                 std.sys.Stdio.eprintln("Finder did not receive SE/30 key releases")
                 return 1
@@ -1482,13 +1578,13 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
             let code = macplus.text_key(111)
             let index = code / 8
             let mask: u8 = (1 << (code & 7)).to_u8()
-            if frame == 8000 { guest.key(mut held, code, true) }
+            if frame == 8000 { guest.key(mut held_lo, mut held_hi, code, true) }
             if frame == 8012 {
                 if (guest.keymap(index) & mask) == 0 {
                     std.sys.Stdio.eprintln("Finder did not receive the 128K key press")
                     return 1
                 }
-                guest.key(mut held, code, false)
+                guest.key(mut held_lo, mut held_hi, code, false)
             }
             if frame == 8024 && (guest.keymap(index) & mask) != 0 {
                 std.sys.Stdio.eprintln("Finder did not receive the 128K key release")
@@ -1499,8 +1595,8 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
             let sample = "hello from bloodmac"
             for i in 0..sample.len() {
                 let code = macplus.text_key(sample.byte(i).to_u64())
-                guest.key(mut held, code, true)
-                guest.key(mut held, code, false)
+                guest.key(mut held_lo, mut held_hi, code, true)
+                guest.key(mut held_lo, mut held_hi, code, false)
             }
         }
         frame += 1
@@ -1525,15 +1621,15 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
                 paste_code = macplus.text_key(ch)
                 paste_shift = macplus.text_key_shifted(ch)
                 if paste_code < 64 {
-                    if paste_shift { guest.key(mut held, 56, true) }
-                    guest.key(mut held, paste_code, true)
+                    if paste_shift { guest.key(mut held_lo, mut held_hi, 56, true) }
+                    guest.key(mut held_lo, mut held_hi, paste_code, true)
                     paste_phase = 1
                 } else {
                     paste_pos += 1
                 }
             } else {
-                guest.key(mut held, paste_code, false)
-                if paste_shift { guest.key(mut held, 56, false) }
+                guest.key(mut held_lo, mut held_hi, paste_code, false)
+                if paste_shift { guest.key(mut held_lo, mut held_hi, 56, false) }
                 paste_phase = 0
                 paste_pos += 1
                 if paste_pos >= paste_queue.len() {
@@ -1618,9 +1714,15 @@ priv fn play_window<G: WindowGuest>(mut guest: G, title: str, check: str, high_d
             let _ = sh.set_title(if paused { "$title [Paused]" } else { title })
         }
         if !turbo && check.is_empty() {
-            audio_buf.clear()
-            guest.drain_audio(mut audio_buf)
-            if !audio_buf.is_empty() { stream_audio(audio_buf) }
+            audio16_buf.clear()
+            guest.drain_audio16(mut audio16_buf)
+            if !audio16_buf.is_empty() {
+                stream_audio16(audio16_buf)
+            } else {
+                audio_buf.clear()
+                guest.drain_audio(mut audio_buf)
+                if !audio_buf.is_empty() { stream_audio(audio_buf) }
+            }
             let stamp = std.perf.now_ns()
             if deadline + 50000000 < stamp { deadline = stamp }
             deadline += 130240000000000 / 7833600
