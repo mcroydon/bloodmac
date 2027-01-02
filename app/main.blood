@@ -1,6 +1,6 @@
 namespace bloodmac
 
-priv const VERSION: str = "0.4.5"
+priv const VERSION: str = "0.4.6"
 priv const MAX_ROM_BYTES: u64 = 4194304
 priv const MAX_VIDEO_ROM_BYTES: u64 = 131072
 priv const MAX_FLOPPY_BYTES: u64 = 2097152

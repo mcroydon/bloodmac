@@ -97,9 +97,10 @@ saves screenshots to `~/Desktop` and quick snapshots under
 
 ### Building from Source
 
-Use **Blood 0.0.28** on Apple Silicon with macOS 15+ and Clang 16+.
-`blood pkg fetch` installs locked dependencies before the frozen build. If a
-newer launcher rejects the workspace pin, set `BLOOD_TOOLCHAIN=0.0.28`.
+Use **Blood 0.0.30** on Apple Silicon with macOS 15+ and Apple Clang 17+ (or
+upstream Clang 18+). `blood pkg fetch` installs locked dependencies before the
+frozen build. If a newer launcher rejects the workspace pin, set
+`BLOOD_TOOLCHAIN=0.0.30`.
 
 ```sh
 blood pkg fetch

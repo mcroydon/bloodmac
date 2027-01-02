@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.6
+
+- Upgrade workspace toolchain, `package.lock`, CI/Release workflows, and docs
+  to **Blood `0.0.30`** (`c28f09053cb2`, Apple Clang 17+ / Clang 18+ on
+  non-Windows arm64):
+  - Verified zero code regressions, `0` lint findings, `0` dead definitions,
+    `135/135` unit tests, and bit-exact ROM boot regressions across 68000,
+    68030, 68040, PowerPC 601, and PowerPC 604.
+  - Cross-core performance improved across all 6 benchmarks vs. Blood `0.0.28`
+    (68000 synthetic `-23.1%`, Plus Finder `-10.7%`, IIci 68030 `-27.8%`,
+    Quadra 800 68040 `-0.9%`, Power Mac 6100 PPC 601 `-1.8%`, Power Mac 7500
+    Mac OS 9.1 PPC 604 `-9.5%`).
+
 ## 0.4.5
 
 - Add **sparse 64 KiB demand-paged SCSI storage** (`pkg/macplus/scsi.blood`,
